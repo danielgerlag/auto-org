@@ -1,4 +1,5 @@
 using System.Collections;
+using System.Globalization;
 using System.Text.Json;
 
 namespace AutoOrg.Core;
@@ -33,26 +34,119 @@ public static class OrgValueTypes
 
     /// <summary>
     /// Converts <paramref name="value"/> to the kernel representation of <paramref name="typeName"/>:
-    /// Int → int (long beyond int range), Float → double, <c>Set&lt;T&gt;</c> → ordinal <c>HashSet&lt;string&gt;</c>,
+    /// Int → int (long beyond int range), Float → double, <c>Set&lt;T&gt;</c> → set of coerced members,
     /// <c>List&lt;T&gt;</c> → list of coerced elements, and a structured value in a Str/Id/Hash field → its compact JSON text.
     /// Values that cannot represent the type are returned unchanged.
     /// </summary>
     public static object? Coerce(object? value, string? typeName)
+        => Coerce(value, typeName, state: false);
+
+    public static object? CoerceState(object? value, string typeName)
+        => Coerce(value, typeName, state: true);
+
+    public static IEnumerable<object?> OrderedMembers(IEnumerable<object?> members)
+        => members.OrderBy(MemberText, StringComparer.Ordinal);
+
+    internal static string? MemberText(object? member) => member switch
+    {
+        null => null,
+        0d or 0f => "0",
+        IEnumerable and not string => StructuredText(member, sortKeys: true),
+        _ => Convert.ToString(member, CultureInfo.InvariantCulture)
+    };
+
+    private static string StructuredText(object value, bool sortKeys)
+    {
+        try
+        {
+            return JsonSerializer.Serialize(JsonProjection(value, sortKeys), CompactJson);
+        }
+        catch (Exception ex) when (ex is ArgumentException or JsonException or NotSupportedException)
+        {
+            throw new InvalidOperationException("Cannot represent structured value as JSON.", ex);
+        }
+    }
+
+    public static object? JsonProjection(object? value, bool sortKeys = false) => value switch
+    {
+        0d or 0f => 0.0,
+        IReadOnlyDictionary<string, object?> map => (sortKeys ? map.OrderBy(p => p.Key, StringComparer.Ordinal) : map.AsEnumerable())
+            .ToDictionary(p => p.Key, p => JsonProjection(p.Value, sortKeys), StringComparer.Ordinal),
+        ISet<string> or ISet<object?> => OrderedMembers((IEnumerable<object?>)value).Select(x => JsonProjection(x, sortKeys)).ToArray(),
+        IEnumerable items and not string => items.Cast<object?>().Select(x => JsonProjection(x, sortKeys)).ToArray(),
+        _ => value
+    };
+
+    // Nested collections and File descriptors are rebuilt on assignment and reload. Reference
+    // equality would count a repeated insertion as a new member every time.
+    private sealed class MemberComparer : IEqualityComparer<object?>
+    {
+        public static readonly MemberComparer Instance = new();
+        public new bool Equals(object? x, object? y) => x is IEnumerable and not string
+            ? y is IEnumerable and not string && MemberText(x) == MemberText(y)
+            : object.Equals(x, y);
+        public int GetHashCode(object? value) => value is IEnumerable and not string
+            ? StringComparer.Ordinal.GetHashCode(MemberText(value)!) : value?.GetHashCode() ?? 0;
+    }
+
+    internal static object LiteralSet(IEnumerable<object?> values)
+    {
+        var members = values.Select(x => x is 0d or 0f ? 0.0 : x).ToList();
+        return members.All(x => x is null or string)
+            ? members.Cast<string?>().ToHashSet(StringComparer.Ordinal)
+            : members.ToHashSet(MemberComparer.Instance);
+    }
+
+    public static object? CoerceSetMember(object? value, string typeName)
+        => TryGetElementType(OrgFile.UnwrapOptionalType(typeName), "Set", out var element)
+            ? CoerceState(value, element)
+            : throw new InvalidOperationException($"Cannot add a member to {typeName}.");
+
+    private static object? Coerce(object? value, string? typeName, bool state)
     {
         if (value is JsonElement je) value = FromJson(je);
         if (value is null || string.IsNullOrWhiteSpace(typeName)) return value;
         var type = OrgFile.UnwrapOptionalType(typeName);
-        if (TryGetElementType(type, "Set", out var setElement)) return CoerceSet(value, setElement);
-        if (TryGetElementType(type, "List", out var listElement))
-            return AsSequence(value) is { } items ? items.Select(item => Coerce(item, listElement)).ToList() : value;
-        return type switch
+        bool set = TryGetElementType(type, "Set", out var element);
+        if (set || TryGetElementType(type, "List", out element))
+        {
+            if (AsSequence(value) is not { } items)
+                return state ? throw new InvalidOperationException($"Expected a collection for {typeName}.") : value;
+            var members = items.Select(item => Coerce(item, element, state));
+            if (!set) return members.ToList();
+            return OrgFile.UnwrapOptionalType(element) switch
+            {
+                "Int" or "Int64" or "Float" or "Double" or "Decimal" or "Bool" => members.ToHashSet(),
+                "File" => members.ToHashSet(MemberComparer.Instance),
+                _ when element.Contains('<') => members.ToHashSet(MemberComparer.Instance),
+                _ => members.Select(x => x is null ? null : Convert.ToString(x, CultureInfo.InvariantCulture))
+                    .ToHashSet(StringComparer.Ordinal)
+            };
+        }
+        var result = type switch
         {
             "Int" or "Int64" => CoerceInt(value),
             "Float" or "Double" or "Decimal" => CoerceFloat(value),
             "File" => OrgFile.TryFromObject(value, out var file, out _) && file is not null ? file.ToDictionary() : value,
-            "Str" or "Id" or "Hash" when value is IEnumerable and not string => JsonSerializer.Serialize(value, CompactJson),
+            "Str" or "Id" or "Hash" when state && (ExprEvaluator.IsNumeric(value) || value is bool)
+                => Convert.ToString(value, CultureInfo.InvariantCulture),
+            "Str" or "Id" or "Hash" when value is IEnumerable and not string => StructuredText(value, sortKeys: false),
             _ => value
         };
+        if (!state) return result;
+        if (value is double d && !double.IsFinite(d) || value is float f && !float.IsFinite(f))
+            throw new InvalidOperationException($"Expected a finite number for {typeName}.");
+        bool valid = type switch
+        {
+            "Int" => result is int,
+            "Int64" => result is int or long,
+            "Float" or "Double" or "Decimal" => result is double number && double.IsFinite(number),
+            "Bool" => result is bool,
+            "Str" or "Id" or "Hash" => result is string,
+            "File" => OrgFile.TryFromObject(result, out _, out _),
+            _ => true
+        };
+        return valid ? result : throw new InvalidOperationException($"Cannot represent '{value}' as {typeName}.");
     }
 
     private static readonly JsonSerializerOptions CompactJson = new() { Encoder = System.Text.Encodings.Web.JavaScriptEncoder.UnsafeRelaxedJsonEscaping };
@@ -61,7 +155,13 @@ public static class OrgValueTypes
         => CoerceFields(values, decls.Select(d => (d.Name, d.TypeName)));
 
     public static Dictionary<string, object?> CoerceFields(IReadOnlyDictionary<string, object?> values, IEnumerable<StateFieldDecl> decls)
-        => CoerceFields(values, decls.Select(d => (d.Name, d.TypeName)));
+    {
+        var result = new Dictionary<string, object?>(values, StringComparer.Ordinal);
+        foreach (var field in decls)
+            if (values.TryGetValue(field.Name, out var value))
+                result[field.Name] = CoerceState(value, field.TypeName);
+        return result;
+    }
 
     /// <summary>Coerces declared fields to their types; undeclared fields only lose any <see cref="JsonElement"/> wrapper.</summary>
     public static Dictionary<string, object?> CoerceFields(IReadOnlyDictionary<string, object?> values, IEnumerable<(string Name, string TypeName)> decls)
@@ -153,18 +253,6 @@ public static class OrgValueTypes
         => value is string or IDictionary or IReadOnlyDictionary<string, object?> ? null
             : value is IEnumerable e ? e.Cast<object?>() : null;
 
-    // Set members are compared by their string form (ExprEvaluator `in`, `+=`, set literals), so elements are
-    // coerced to their declared type first and then rendered the same way the evaluator renders them.
-    private static object CoerceSet(object value, string elementType)
-    {
-        if (value is HashSet<string> { Comparer: var c } existing && ReferenceEquals(c, StringComparer.Ordinal)) return existing;
-        if (AsSequence(value) is not { } items) return value;
-        var set = new HashSet<string>(StringComparer.Ordinal);
-        foreach (var item in items)
-            if (Coerce(item, elementType)?.ToString() is { } member) set.Add(member);
-        return set;
-    }
-
     private static object CoerceInt(object value) => value switch
     {
         int => value,
@@ -176,6 +264,7 @@ public static class OrgValueTypes
 
     private static object CoerceFloat(object value) => value switch
     {
+        0d or 0f or 0m => 0.0,
         double => value,
         int i => (double)i,
         long l => (double)l,

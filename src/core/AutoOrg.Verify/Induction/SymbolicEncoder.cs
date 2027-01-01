@@ -419,8 +419,8 @@ internal sealed class SymbolicEncoder
 
     /// <summary>
     /// Runtime value types: `Int` values are 32-bit ints (int + int is `checked`; overflow aborts the turn), `Float`
-    /// (and `Double`/`Decimal`) decodes to double, but state defaults and assignments are not coerced. Track possible
-    /// boxed Int32 values separately because <see cref="ExprEvaluator"/> dispatches on runtime representation.
+    /// (and `Double`/`Decimal`) state stores finite doubles. Track possible boxed Int32 values in non-state
+    /// expressions separately because <see cref="ExprEvaluator"/> dispatches on runtime representation.
     /// Messages are assumed to carry values of their declared field types. Types whose runtime values the encoding
     /// cannot represent (<see cref="UnsupportedTypeReason"/>) are <see cref="SSort.Unsupported"/>, never strings.
     /// </summary>
@@ -444,6 +444,8 @@ internal sealed class SymbolicEncoder
         if (t == "Int64") return "type Int64 (the runtime keeps int-range values as checked ints and computes larger ones in doubles; not modelled)";
         if (t == "File") return "file descriptor type File (not modelled)";
         if (t.StartsWith("List<", StringComparison.Ordinal)) return $"list type {t} (not modelled)";
+        if (t.StartsWith("Set<", StringComparison.Ordinal) && t is not ("Set<Str>" or "Set<Id>" or "Set<Role>" or "Set<Hash>"))
+            return $"typed set {t} (only string elements are modelled)";
         return null;
     }
 
@@ -498,34 +500,28 @@ internal sealed class SymbolicEncoder
         {
             if (UnsupportedTypeReason(f.TypeName) is { } why)
                 throw new EncodingUnsupportedException($"state field {actor.Name}.{f.Name} has {why}");
-            st[f.Name] = SortOfType(f.TypeName) == SSort.Real && EvaluateDefault(actor, f) is int
-                ? SVal.Real(_s.Fresh($"{hint}.{f.Name}", Smt.Fp), mayBeInt: true)
-                : FreshOfType(f.TypeName, $"{hint}.{f.Name}");
+            var value = FreshOfType(f.TypeName, $"{hint}.{f.Name}");
+            if (value.Sort == SSort.Real) _s.Assert(Smt.IsFinite(value.Term));
+            st[f.Name] = value;
         }
         return st;
     }
 
     /// <summary>
-    /// The concrete initial state (field defaults, evaluated as <see cref="ActorInstanceState.CreateInitial"/> does), as
-    /// constants. Throws when a default lies outside the state space the encoding assumes for the declared type (the
-    /// runtime does not coerce defaults, so e.g. `n: Int = 1.5` starts as a double): the inductive step would then
-    /// reason about states the actor never starts from.
+    /// The kernel's coerced initial state as constants. Reject invalid or unrepresentable defaults.
     /// </summary>
     public Dictionary<string, SVal> InitialState(ActorDecl actor)
     {
+        ActorInstanceState initial;
+        try { initial = ActorInstanceState.CreateInitial(actor); }
+        catch (Exception ex) when (ex is OrgValueTypeException or InvalidOperationException or OverflowException)
+        {
+            throw new EncodingUnsupportedException($"default of {actor.Name} fails to evaluate ({ex.Message})");
+        }
         var st = new Dictionary<string, SVal>(StringComparer.Ordinal);
         foreach (var f in actor.StateFields)
-            st[f.Name] = Constant(EvaluateDefault(actor, f), f.TypeName, $"{actor.Name}.{f.Name} default");
+            st[f.Name] = Constant(initial.Fields[f.Name], f.TypeName, $"{actor.Name}.{f.Name} default");
         return st;
-    }
-
-    private static object? EvaluateDefault(ActorDecl actor, StateFieldDecl f)
-    {
-        try { return ExprEvaluator.Evaluate(f.DefaultValue, new Dictionary<string, object?>(StringComparer.Ordinal)); }
-        catch (Exception ex) when (ex is InvalidOperationException or OverflowException)
-        {
-            throw new EncodingUnsupportedException($"default of {actor.Name}.{f.Name} fails to evaluate ({ex.Message})");
-        }
     }
 
     private SVal Constant(object? v, string typeName, string what)
@@ -536,11 +532,11 @@ internal sealed class SymbolicEncoder
         {
             case SSort.Bool when v is bool b: return SVal.Bool(b ? "true" : "false");
             case SSort.Int when v is int i: return SVal.Int(Smt.Int(i), new IntShadow.Const(i));
-            case SSort.Real when v is int i: return SVal.Real(Smt.Num(i), mayBeInt: true);
-            case SSort.Real when v is double or float or decimal: return SVal.Real(Smt.Num(Convert.ToDouble(v, CultureInfo.InvariantCulture)));
+            case SSort.Real when v is double d && double.IsFinite(d): return SVal.Real(Smt.Num(d));
             case SSort.Str when v is string s: return SVal.Str(_s.Lit(s));
             case SSort.Set when v is IEnumerable<string> items:
                 var distinct = items.Distinct(StringComparer.Ordinal).ToList();
+                if (distinct.Any(x => x is null)) throw new EncodingUnsupportedException($"{what}: null set element");
                 var arr = distinct.Aggregate(Smt.EmptySet, (acc, e) => $"(store {acc} {_s.Lit(e)} true)");
                 return SVal.Set(arr, Smt.Int(distinct.Count));
             default:
@@ -728,8 +724,11 @@ internal sealed class SymbolicEncoder
 
             case SetLiteralExpr set:
             {
-                var elems = set.Elements.Select(e => ToStr(Encode(e, lookup, tunables))).ToList();
-                return SetOf(elems);
+                var elems = set.Elements.Select(e => Encode(e, lookup, tunables)).ToList();
+                if (elems.Any(x => x.Sort is not (SSort.Str or SSort.Int or SSort.Bool)) ||
+                    elems.Select(x => x.Sort).Distinct().Skip(1).Any())
+                    throw new EncodingUnsupportedException("set literal with non-string or mixed element representations");
+                return SetOf(elems.Select(ToStr).ToList());
             }
 
             case UnaryExpr { Op: "!" } un:
@@ -741,8 +740,9 @@ internal sealed class SymbolicEncoder
                 // `-oi` is unchecked in C#: -int.MinValue == int.MinValue.
                 if (v.Sort == SSort.Int)
                     return SVal.Int($"(bvneg {v.Term})", new IntShadow.Neg(v.Term, IntShadow.Of(v)));
-                // Keep both signs possible at int.MinValue without excluding NaN on an unevaluated path.
                 var d = ToDouble(v);
+                if (!v.MayBeInt) return SVal.Real($"(fp.neg {d})");
+                // A raw outbox term can stand for either representation at int.MinValue.
                 var wrap = Smt.And($"(fp.eq {d} {Smt.Num(int.MinValue)})", _s.Fresh("wrap", "Bool"));
                 return SVal.Real(Smt.Ite(wrap, d, $"(fp.neg {d})"), v.MayBeInt);
             }
@@ -1200,10 +1200,6 @@ internal sealed class SymbolicEncoder
             }
         }
         st = ExecBlock(handler.Body, st, "true", ctx);
-        // A subsequent turn starts from FreshState. It cannot forget a representation introduced by a write.
-        foreach (var (field, value) in st.Fields)
-            if (value.MayBeInt && !pre[field].MayBeInt)
-                throw new EncodingUnsupportedException($"assignment may store a boxed Int32 in double-only state field '{field}'");
         var untrusted = _untrusted;
         _untrusted = null;
         // Rollback preserves local state, but can consume a pending message or block progress.
@@ -1263,6 +1259,31 @@ internal sealed class SymbolicEncoder
         return st;
     }
 
+    private SVal ConvertDeclared(SVal v, string type, SSort target, string name)
+    {
+        if (target == SSort.Real && IsNumber(v))
+        {
+            var d = ToDouble(v);
+            return SVal.Real(Smt.Ite($"(fp.isZero {d})", Smt.Num(0), d));
+        }
+        if (target == SSort.Int && v.Sort == SSort.Real)
+        {
+            var d = ToDouble(v);
+            var i = _s.Define(name, Smt.Bv, $"((_ fp.to_sbv 32) RTZ {d})");
+            // Out-of-range fp.to_sbv is unspecified; no signed int can round-trip to that double.
+            AbortsWhen($"(not (fp.eq {Smt.IntToFp(i)} {d}))");
+            return SVal.Int(i);
+        }
+        if (type is "Str" or "Id" or "Hash" && (IsNumber(v) || v.Sort == SSort.Bool))
+        {
+            if (v.Sort == SSort.Real) ToDouble(v);
+            return SVal.Str(ToStr(v));
+        }
+        if (v.Sort != target || target == SSort.Unsupported)
+            throw new EncodingUnsupportedException($"assignment of a {v.Sort} value to '{name}' ({type})");
+        return v;
+    }
+
     private SymState Exec(ActorStmt stmt, SymState st, string pc, RunCtx ctx)
     {
         var env = EnvOf(st, ctx);
@@ -1292,8 +1313,12 @@ internal sealed class SymbolicEncoder
                 var next = st.Clone();
                 if (st.Fields.TryGetValue(asg.TargetField, out var current))
                 {
-                    if (asg.SetAdd && current.Sort == SSort.Set)
+                    var type = ctx.Actor.StateFields.First(f => f.Name == asg.TargetField).TypeName;
+                    if (asg.SetAdd && current.Sort != SSort.Set)
+                        throw new EncodingUnsupportedException($"set addition to non-set field '{asg.TargetField}'");
+                    if (asg.SetAdd)
                     {
+                        if (v.Sort == SSort.Real) ToDouble(v);
                         var elem = _s.Define($"{ctx.Prefix}.{asg.TargetField}.elem", Smt.StrSort, ToStr(v));
                         var arr = _s.Define($"{ctx.Prefix}.{asg.TargetField}", Smt.SortName(SSort.Set), $"(store {current.Term} {elem} true)");
                         var present = $"(select {current.Term} {elem})";
@@ -1305,9 +1330,7 @@ internal sealed class SymbolicEncoder
                     }
                     else
                     {
-                        if (v.Sort != current.Sort)
-                            throw new EncodingUnsupportedException(
-                                $"assignment of a {v.Sort} value to state field '{asg.TargetField}' ({current.Sort})");
+                        v = ConvertDeclared(v, type, current.Sort, $"{ctx.Prefix}.{asg.TargetField}");
                         next.Fields[asg.TargetField] = v;
                         if (next.Written.ContainsKey(asg.TargetField))
                         {
@@ -1436,7 +1459,17 @@ internal sealed class SymbolicEncoder
                 return Merge(c, t, e);
             }
 
-            case AppendMemoryStmt or CurateMemoryStmt or AssignRoleTaskStmt or EscalateStmt
+            case AssignRoleTaskStmt rt:
+            {
+                var task = _spec.RoleTaskDecls.FirstOrDefault(t => t.Name == rt.TaskName)
+                    ?? throw new EncodingUnsupportedException($"unknown task '{rt.TaskName}'");
+                // The context isn't actor state, but argument evaluation and conversion can abort the turn.
+                foreach (var (param, arg) in task.Params.Zip(rt.Args))
+                    ConvertDeclared(Encode(arg, env), param.TypeName, SortOfType(param.TypeName), $"{ctx.Prefix}.{rt.TaskName}.{param.Name}");
+                return st;
+            }
+
+            case AppendMemoryStmt or CurateMemoryStmt or EscalateStmt
                 or ScheduleTimerStmt or CancelTimerStmt or ScheduleReminderStmt or CancelReminderStmt:
                 return st; // outbox-only effects: no actor-state change
 

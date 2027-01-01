@@ -921,13 +921,13 @@ public sealed class ConservationProofTests
             (Send, "emit Credit(d.destination, d.amount) -> External"),
             ("require d.amount > 0", ""), (Send, "emit Credit(d.destination) -> Receiver"),
             (Retry, "stash_until false"), ("actor Receiver", "reentrant actor Receiver"),
-            ("conservation Balanced:", "invariant Cap: forall r in Receiver: r.credited < 42 conservation Balanced:"),
-            ("debited = 0", "debited: Int = 0.0")
+            ("conservation Balanced:", "invariant Cap: forall r in Receiver: r.credited < 42 conservation Balanced:")
         })
         {
             var ob = Prove(Source.Replace(from, to));
             Assert.True(ob.Status == InductionStatus.Unsupported, $"{from} -> {to}: {ob}");
         }
+        Assert.True(Prove(Source.Replace("debited = 0", "debited: Int = 0.0")).Holds);
     }
 
     [SmtSolverFact]

@@ -38,7 +38,12 @@ internal sealed class DecisionTools(OrgRuntimeConfig config, OrgEventLog events)
                     foreach (var p in dec.Params)
                         dEnv[p.Name] = ToolArguments.Extract(args, p.Name, p.TypeName);
                     var res = ExprEvaluator.EvaluateDecision(dec, dEnv, config.TunableOverrides, activation.Decisions);
-                    var formatted = res is IEnumerable<string> s ? "[" + string.Join(",", s) + "]" : res?.ToString() ?? "null";
+                    var formatted = res switch
+                    {
+                        ISet<object?> => JsonSerializer.Serialize(OrgValueTypes.JsonProjection(res)),
+                        IEnumerable<string> s => "[" + string.Join(",", s) + "]",
+                        _ => res?.ToString() ?? "null"
+                    };
                     events.EmitPacket(corrId, agent.Name, dec.Name, "sim_decide", "decide");
                     events.RecordFlight(corrId, $"Agent:{agent.Name}", "AGENT_DECIDE_SIM", $"{dec.Name} => {formatted}");
                     return ValueTask.FromResult<object?>(formatted);

@@ -494,6 +494,7 @@ public static partial class OrgModelChecker
                     var fstr = string.Join(", ", inst.Fields.Select(kv =>
                         kv.Value is IEnumerable<string> hs
                             ? $"{kv.Key}={{{string.Join(",", hs)}}}"
+                            : kv.Value is ISet<object?> ? $"{kv.Key}={TraceValue.Format(kv.Value)}"
                             : $"{kv.Key}={kv.Value}"));
                     var ledger = inst.EffectLedger is null ? "" : $" effects={FormatValue(inst.EffectLedger)}";
                     parts.Add($"{an}[{k}]({fstr}){ledger}");
@@ -559,12 +560,26 @@ public static partial class OrgModelChecker
             case float f: sb.Append(f.ToString("R", System.Globalization.CultureInfo.InvariantCulture)).Append('f'); break;
             case long l: sb.Append(l.ToString(System.Globalization.CultureInfo.InvariantCulture)).Append('L'); break;
             case decimal m: sb.Append(m.ToString(System.Globalization.CultureInfo.InvariantCulture)).Append('m'); break;
+            case ISet<object?> set:
+            {
+                var items = new List<string>(set.Count);
+                var item = new StringBuilder();
+                foreach (var member in set)
+                {
+                    AppendValue(item.Clear(), member, map);
+                    items.Add(item.ToString());
+                }
+                sb.Append('{');
+                AppendSorted(sb, items);
+                sb.Append('}');
+                break;
+            }
             case IEnumerable<string> set:
             {
-                var items = set.Select(x => map is null ? x : map(x)).ToList();
+                var items = set.Select(x => map is null || x is null ? x : map(x)).ToList();
                 items.Sort(StringComparer.Ordinal);
                 sb.Append('[');
-                foreach (var x in items) { AppendString(sb, x, null); sb.Append(','); }
+                foreach (var x in items) { AppendValue(sb, x, null); sb.Append(','); }
                 sb.Append(']');
                 break;
             }

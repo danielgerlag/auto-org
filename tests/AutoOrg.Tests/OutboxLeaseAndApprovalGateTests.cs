@@ -40,6 +40,29 @@ public sealed class OutboxLeaseAndApprovalGateTests
     }
 
     [Fact]
+    public async Task RecoveredGateRestoresDeclaredContextTypes()
+    {
+        var path = Path.GetFullPath($"gate-{Guid.NewGuid():N}");
+        var handler = new PendingDecision();
+        handler.Decision.SetResult(new RoleTaskResponse(new Dictionary<string, object?> { ["approved"] = true }, "lead"));
+        try
+        {
+            await using (var owner = Engine(new JsonDirActorStateStore(path), handler))
+                await owner.SubmitExternalWithHandoffAsync(Start());
+
+            await using var replica = Engine(new JsonDirActorStateStore(path), handler);
+            Assert.Equal(1, await replica.RecoverPendingOutboxesAsync());
+            var request = await handler.Entered.Task.WaitAsync(TimeSpan.FromSeconds(5));
+            Assert.Equal("Lead", Assert.Single(Assert.IsType<HashSet<string>>(request.ContextArgs["reviewers"])));
+            Assert.Equal(2.0, Assert.IsType<double>(request.ContextArgs["weight"]));
+        }
+        finally
+        {
+            Directory.Delete(path, recursive: true);
+        }
+    }
+
+    [Fact]
     public async Task ConcurrentReapersAndStaleSnapshotDoNotDuplicateAParkedGate()
     {
         using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(15));
@@ -54,6 +77,7 @@ public sealed class OutboxLeaseAndApprovalGateTests
         {
             Assert.Equal("start", request.RootEnvelopeId);
             Assert.Equal("corr", request.CorrelationId);
+            Assert.Equal(2.0, Assert.IsType<double>(request.ContextArgs["weight"]));
             Assert.Equal(Assert.Single(Assert.Single(snapshot.Pending).Batch.Effects).EffectId, request.GateId);
             Assert.Equal(0, await owner.RecoverStaleDistributedOutboxesAsync(TimeSpan.Zero, timeout.Token));
             Assert.Equal(0, await replica.RecoverStaleDistributedOutboxesAsync(TimeSpan.Zero, timeout.Token));

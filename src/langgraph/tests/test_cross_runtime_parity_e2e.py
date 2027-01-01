@@ -10,8 +10,7 @@ import pytest
 CLI = Path(__file__).resolve().parents[3] / "src" / "core" / "AutoOrg.Cli"
 
 
-def test_known_difference_integer_written_to_float_state(tmp_path):
-    """See docs/runtime-target-spec.md#known-difference-integer-written-to-float-state."""
+def test_integer_written_to_float_state_agrees_across_runtimes(tmp_path):
     result = subprocess.run(
         ["dotnet", "run", "--no-build", "--project", str(CLI), "--", "certify", "--compare",
          "--builtin", "dotnet", "--adapter", f'"{sys.executable}" -m autoorg.tck_adapter',
@@ -19,16 +18,8 @@ def test_known_difference_integer_written_to_float_state(tmp_path):
         env=dict(os.environ, TEMP=str(tmp_path), TMP=str(tmp_path), TMPDIR=str(tmp_path)),
         capture_output=True, text=True, timeout=90,
     )
-    assert result.returncode == 1, result.stdout + result.stderr
-    assert 'Difference in case 39, step 13, observations[0].kind: left "error" (EVAL_ERROR), right "commit".' in result.stdout
-    assert "Incomplete" not in result.stderr
-    assert "Reduced from 13 to 3 steps." in result.stdout
-    reduced, = tmp_path.glob("aorg-4281-39-*/reduced")
-    envelopes = [s["envelope"] for s in json.loads((reduced / "inputs.json").read_bytes())["steps"]]
-    assert [(e["envelopeId"], e["msgType"], e["payload"].get("pn")) for e in envelopes] == [
-        ("e1", "Open", None), ("e5", "Work", 34), ("e12", "Work", -2147483648)]
-    assert "v = c" in (reduced / "workflow.aorg").read_text(encoding="utf-8")
-    assert '"Tier#0" = 2' in (reduced / "bindings.toml").read_text(encoding="utf-8")
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "Agree: 1 workflow" in result.stdout
 
 
 def test_compiled_match_and_shared_action_pay_only_after_the_required_approval(tmp_path):
@@ -86,7 +77,7 @@ def test_actor_features_certify_across_runtimes():
 
     dotnet = certify("--builtin", "dotnet")
     python = certify("--adapter", f'"{sys.executable}" -m autoorg.tck_adapter')
-    for check in ("11.3", "11.4", "11.5", "11.7", "11.8", "11.9", "11.10", "11.11", "11.12", "11.13", "11.14"):
+    for check in ("11.3", "11.4", "11.5", "11.7", "11.8", "11.9", "11.10", "11.11", "11.12", "11.13", "11.14", "11.15"):
         assert python[check] == dotnet[check]
 
 
@@ -156,6 +147,7 @@ def test_string_length_uses_utf16_but_lists_count_elements(name):
 def test_parked_gate_retains_its_committed_identity_after_restart(tmp_path):
     """OutboxLeaseAndApprovalGateTests exercises the same fixture on MAF."""
     from autoorg import AutoOrgLangGraphEngine
+    from autoorg_core.ingress import format_role_task_card
     from autoorg_core.ingress_inbox import InboxOutcome
     from autoorg_core.kernel import OrgEnvelope
 
@@ -175,7 +167,11 @@ def test_parked_gate_retains_its_committed_identity_after_restart(tmp_path):
         batch = handoff.pending[0][2]
         gate_id = batch["effects"][0]["effect_id"]
         owner.deliver_pending(handoff)
-        assert owner.pending_role_task_requests("corr")[0]["task_id"] == gate_id
+        parked = owner.pending_role_task_requests("corr")[0]
+        assert parked["task_id"] == gate_id
+        assert parked["context_args"]["reviewers"] == {"Lead"}
+        assert isinstance(parked["context_args"]["weight"], float)
+        assert json.loads(json.dumps(format_role_task_card(parked)))["context"] == {"reviewers": ["Lead"], "weight": 2.0}
         assert owner.submit_external_with_handoff(start("start")).outcome == InboxOutcome.DUPLICATE_IGNORED
         assert owner.submit_external_with_handoff(start("next")).outcome == InboxOutcome.GUARD_BLOCKED
         assert not owner.get_actor_state("Gate", "A")["granted"]
@@ -183,11 +179,12 @@ def test_parked_gate_retains_its_committed_identity_after_restart(tmp_path):
     recovered = []
 
     def approve(request):
-        recovered.append((request["task_id"], request["correlation_id"]))
+        recovered.append((request["task_id"], request["correlation_id"], request["context_args"]))
         return {"response": {"approved": True}, "principal": "lead"}
 
     with AutoOrgLangGraphEngine(bundle, config, role_task_handler=approve) as replica:
         assert replica.recover_pending_outboxes() == 1
-        assert recovered == [(gate_id, "corr")]
+        assert recovered == [(gate_id, "corr", parked["context_args"])]
+        assert isinstance(recovered[0][2]["weight"], float)
         assert replica.get_actor_state("Gate", "A")["granted"]
         assert replica.actor_store.load_one("Gate", "A").pending_batches == []

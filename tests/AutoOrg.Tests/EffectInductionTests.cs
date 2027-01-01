@@ -132,7 +132,7 @@ public sealed class EffectInductionTests
               msg Pay(id: Id, amount: Int)
               irreversible tool Bank { pay(id: Id, amount: Int) -> Str }
               actor Gate[id: Id] {
-                state { total: Int = 0 seen: Set<Int> = {} }
+                state { total: Int = 0 seen: Set<Id> = {} }
                 on p: Pay from Customer {
                   total = p.amount
                   call Bank.pay(id, p.amount)

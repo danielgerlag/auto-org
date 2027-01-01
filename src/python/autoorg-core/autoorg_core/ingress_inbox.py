@@ -205,7 +205,7 @@ def format_double_r(d: float) -> str:
 
 _SHORT_ESCAPES = {"\\": "\\\\", "\n": "\\n", "\r": "\\r", "\t": "\\t", "\b": "\\b", "\f": "\\f"}
 _HTML_SENSITIVE = frozenset("\"&'+<>`")
-_RELAXED_FORBIDDEN = frozenset(("Zs", "Zl", "Zp", "Cc", "Cf", "Cs", "Co", "Cn"))
+_RELAXED_FORBIDDEN = frozenset(("Zs", "Zl", "Zp", "Cc", "Cs", "Co", "Cn"))
 
 
 def _u(o: int) -> str:
@@ -227,7 +227,7 @@ def _escape(s: str, relaxed: bool) -> str:
             out.append('\\"')
         elif 0x20 <= o < 0x7F:
             out.append(_u(o) if not relaxed and ch in _HTML_SENSITIVE else ch)
-        elif relaxed and 0x9F < o <= 0xFFFF and unicodedata.category(ch) not in _RELAXED_FORBIDDEN:
+        elif relaxed and 0x9F < o <= 0xFFFF and o != 0xFEFF and unicodedata.category(ch) not in _RELAXED_FORBIDDEN:
             out.append(ch)
         else:
             out.append(_u(o))
@@ -256,7 +256,7 @@ def _write_json(value: Any, relaxed: bool = False, float_fraction: bool = False)
     if isinstance(value, dict):
         return "{" + ",".join(f"{_escape(str(k), relaxed)}:{_write_json(v, relaxed, float_fraction)}" for k, v in value.items()) + "}"
     if isinstance(value, (list, tuple, set, frozenset)):
-        items = sorted(value) if isinstance(value, (set, frozenset)) else value
+        items = to_json_value(value) if isinstance(value, (set, frozenset)) else value
         return "[" + ",".join(_write_json(v, relaxed, float_fraction) for v in items) + "]"
     return _escape(str(value), relaxed)
 

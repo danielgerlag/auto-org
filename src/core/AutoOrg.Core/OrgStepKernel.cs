@@ -36,7 +36,7 @@ public sealed class ActorInstanceState
         foreach (var sf in actor.StateFields)
         {
             var val = ExprEvaluator.Evaluate(sf.DefaultValue, empty);
-            fields[sf.Name] = val is HashSet<string> hs ? new HashSet<string>(hs, StringComparer.Ordinal) : val;
+            fields[sf.Name] = OrgValueTypes.CoerceState(val, sf.TypeName);
         }
         return new ActorInstanceState(fields);
     }
@@ -45,7 +45,7 @@ public sealed class ActorInstanceState
     {
         var fieldsCopy = new Dictionary<string, object?>(StringComparer.Ordinal);
         foreach (var (k, v) in Fields)
-            fieldsCopy[k] = v is HashSet<string> hs ? new HashSet<string>(hs, StringComparer.Ordinal) : v;
+            fieldsCopy[k] = SnapshotValue(v);
         return new ActorInstanceState(
             fieldsCopy,
             new HashSet<string>(ProcessedEnvelopeIds, StringComparer.Ordinal),
@@ -53,10 +53,22 @@ public sealed class ActorInstanceState
             new HashSet<string>(EffectLedger, StringComparer.Ordinal)) { ActorVersion = ActorVersion };
     }
 
+    internal static object? SnapshotValue(object? value) => value switch
+    {
+        HashSet<string> strings => new HashSet<string>(strings, strings.Comparer),
+        HashSet<object?> items => new HashSet<object?>(items, items.Comparer),
+        _ => value
+    };
+
     public Dictionary<string, object?> SnapshotForSerialization()
         => Fields.ToDictionary(
             kv => kv.Key,
-            kv => kv.Value is IEnumerable<string> set ? (object?)set.ToArray() : kv.Value,
+            kv => kv.Value switch
+            {
+                IEnumerable<string> strings => (object?)strings.ToArray(),
+                HashSet<object?> members => members.ToArray(),
+                _ => kv.Value
+            },
             StringComparer.Ordinal);
 }
 
@@ -253,7 +265,7 @@ public sealed class OrgStepKernel
         private Dictionary<string, object?> _committedFieldsSnapshot() => _committedSnapshot.Clone().Fields;
         private readonly Dictionary<string, object?> _locals = new(StringComparer.Ordinal);
         private readonly Dictionary<string, object?> _preSuspendFieldWrites = new(StringComparer.Ordinal);
-        private readonly Dictionary<string, HashSet<string>> _preSuspendSetAdds = new(StringComparer.Ordinal);
+        private readonly Dictionary<string, HashSet<object?>> _preSuspendSetAdds = new(StringComparer.Ordinal);
         private readonly List<OutboxEffect> _outbox = [];
         private readonly List<KernelDecisionTrace> _decisionTraces = [];
         private readonly Stack<(IReadOnlyList<ActorStmt> Stmts, int Index)> _frames = new();
@@ -347,8 +359,7 @@ public sealed class OrgStepKernel
             _draft = other._draft.Clone();
             _locals = new Dictionary<string, object?>(other._locals, StringComparer.Ordinal);
             _preSuspendFieldWrites = new Dictionary<string, object?>(other._preSuspendFieldWrites, StringComparer.Ordinal);
-            _preSuspendSetAdds = new Dictionary<string, HashSet<string>>(StringComparer.Ordinal);
-            foreach (var (k, v) in other._preSuspendSetAdds) _preSuspendSetAdds[k] = new HashSet<string>(v, StringComparer.Ordinal);
+            foreach (var (k, v) in other._preSuspendSetAdds) _preSuspendSetAdds[k] = new(v);
             _outbox = new List<OutboxEffect>(other._outbox);
             _decisionTraces = new List<KernelDecisionTrace>(other._decisionTraces);
             _frames = new Stack<(IReadOnlyList<ActorStmt> Stmts, int Index)>(other._frames.Reverse());
@@ -380,20 +391,30 @@ public sealed class OrgStepKernel
                 return;
             }
 
-            var rebased = freshCommitted.Clone();
-            foreach (var (field, value) in _preSuspendFieldWrites)
+            try
             {
-                if (rebased.Fields.ContainsKey(field))
-                    rebased.Fields[field] = value is HashSet<string> hs ? new HashSet<string>(hs, StringComparer.Ordinal) : value;
+                var rebased = freshCommitted.Clone();
+                foreach (var field in _actor.StateFields)
+                    if (rebased.Fields.TryGetValue(field.Name, out var raw))
+                        rebased.Fields[field.Name] = OrgValueTypes.CoerceState(raw, field.TypeName);
+                foreach (var (field, value) in _preSuspendFieldWrites)
+                    rebased.Fields[field] = SnapshotValue(value);
+                foreach (var (field, added) in _preSuspendSetAdds)
+                    foreach (var elem in added) AddMember(rebased.Fields.GetValueOrDefault(field), elem);
+                _draft = rebased;
             }
-            foreach (var (field, added) in _preSuspendSetAdds)
+            catch (InvalidOperationException ex)
             {
-                if (rebased.Fields.TryGetValue(field, out var existing) && existing is HashSet<string> hs)
-                {
-                    foreach (var elem in added) hs.Add(elem);
-                }
+                _terminalOutcome = new ContractViolation("EVAL_ERROR", ex.Message);
             }
-            _draft = rebased;
+        }
+
+        private static void AddMember(object? set, object? item)
+        {
+            if (set is HashSet<object?> members) members.Add(item);
+            else if (set is HashSet<string?> strings)
+                strings.Add(item is null ? null : Convert.ToString(item, System.Globalization.CultureInfo.InvariantCulture));
+            else throw new InvalidOperationException("Cannot add a member to a missing set.");
         }
 
         internal TurnSession(
@@ -479,21 +500,20 @@ public sealed class OrgStepKernel
                         var val = ExprEvaluator.Evaluate(assign.Value, evalEnv, _kernel._tunableOverrides);
                         if (_draft.Fields.ContainsKey(assign.TargetField))
                         {
-                            if (assign.SetAdd && _draft.Fields[assign.TargetField] is HashSet<string> hs && val is not null)
+                            var type = _actor.StateFields.First(f => f.Name == assign.TargetField).TypeName;
+                            if (assign.SetAdd)
                             {
-                                var item = val.ToString()!;
-                                hs.Add(item);
+                                var item = OrgValueTypes.CoerceSetMember(val, type);
+                                AddMember(_draft.Fields[assign.TargetField], item);
                                 if (!_preSuspendSetAdds.TryGetValue(assign.TargetField, out var trackedSet))
-                                    _preSuspendSetAdds[assign.TargetField] = trackedSet = new HashSet<string>(StringComparer.Ordinal);
+                                    _preSuspendSetAdds[assign.TargetField] = trackedSet = [];
                                 trackedSet.Add(item);
                             }
                             else
                             {
-                                var stored = val is HashSet<string> s ? new HashSet<string>(s, StringComparer.Ordinal) : val;
+                                var stored = OrgValueTypes.CoerceState(val, type);
                                 _draft.Fields[assign.TargetField] = stored;
-                                _preSuspendFieldWrites[assign.TargetField] = stored is HashSet<string> hsCopy
-                                    ? new HashSet<string>(hsCopy, StringComparer.Ordinal)
-                                    : stored;
+                                _preSuspendFieldWrites[assign.TargetField] = SnapshotValue(stored);
                                 _preSuspendSetAdds.Remove(assign.TargetField);
                             }
                         }
@@ -586,7 +606,8 @@ public sealed class OrgStepKernel
                         var rtDecl = _kernel._roleTasks[rt.TaskName];
                         var ctxArgs = new Dictionary<string, object?>(StringComparer.Ordinal);
                         for (int i = 0; i < rtDecl.Params.Count && i < rt.Args.Count; i++)
-                            ctxArgs[rtDecl.Params[i].Name] = ExprEvaluator.Evaluate(rt.Args[i], evalEnv, _kernel._tunableOverrides);
+                            ctxArgs[rtDecl.Params[i].Name] = OrgValueTypes.CoerceState(
+                                ExprEvaluator.Evaluate(rt.Args[i], evalEnv, _kernel._tunableOverrides), rtDecl.Params[i].TypeName);
                         var rolesObj = ExprEvaluator.Evaluate(rt.RolesExpr, evalEnv, _kernel._tunableOverrides);
                         var boundHash = rt.PayloadHashExpr is null
                             ? ""
@@ -715,8 +736,8 @@ public sealed class OrgStepKernel
             _pendingDecision = null;
         }
 
-        private static string SummarizeDecision(object? value) => value is IEnumerable<string> set
-            ? "{" + string.Join(",", set.OrderBy(x => x, StringComparer.Ordinal)) + "}"
+        private static string SummarizeDecision(object? value) => value is IEnumerable<object?> set
+            ? "{" + string.Join(",", set.Select(OrgValueTypes.MemberText).Order(StringComparer.Ordinal)) + "}"
             : value?.ToString() ?? "null";
 
         private Dictionary<string, object?> BuildEvalEnv()
@@ -747,7 +768,7 @@ public sealed class OrgStepKernel
         // Evaluated values can be the live HashSet instance held in actor state; anything that escapes into
         // locals, effects, or the outbox must be an independent copy so later `field += x` cannot mutate it.
         private static object? SnapshotValue(object? value)
-            => value is HashSet<string> hs ? new HashSet<string>(hs, hs.Comparer) : value;
+            => ActorInstanceState.SnapshotValue(value);
 
         private static Dictionary<string, object?> SnapshotPayload(Dictionary<string, object?> payload)
         {

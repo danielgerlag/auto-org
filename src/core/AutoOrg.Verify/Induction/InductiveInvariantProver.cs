@@ -1139,8 +1139,7 @@ public static partial class InductiveInvariantProver
             var results = new List<InductionObligation>();
             var quantVar = invariants.FirstOrDefault()?.QuantVar ?? "x";
 
-            // The step case ranges over values of the declared field types; a default outside them (the runtime does
-            // not coerce defaults) starts the actor in a state the induction never considers.
+            // Check that the kernel can initialize the actor inside the encoded state space.
             if (InitialStateOutsideEncoding(actor) is { } outside)
             {
                 foreach (var inv in invariants)

@@ -513,12 +513,12 @@ public static partial class TlaEmitter
         public override string ToString() => Kind switch { VKind.Fix => "Float", VKind.Cents => "cost", _ => Kind.ToString() };
 
         public bool Equals(VType? other) =>
-            other is not null && Kind == other.Kind
+            other is not null && Kind == other.Kind && Element == other.Element
             && (Fields is null ? other.Fields is null
                 : other.Fields is not null && Fields.Count == other.Fields.Count
                   && Fields.All(f => other.Fields.TryGetValue(f.Key, out var o) && f.Value.Equals(o)));
 
-        public override int GetHashCode() => HashCode.Combine(Kind, Fields?.Count ?? -1);
+        public override int GetHashCode() => HashCode.Combine(Kind, Element, Fields?.Count ?? -1);
     }
 
     /// <summary>A plain field write (the rebased value is the turn's draft value) or set additions only (merged into the fresh value).</summary>
@@ -899,9 +899,16 @@ public static partial class TlaEmitter
                 ? [OrgStepKernel.SingletonKey]
                 : OrgModelChecker.ResolveBoundedActorKeys(a, verify, msgByName);
             sb.AppendLine($"InitKeys_{a.Name} == {{{string.Join(", ", initKeys.Select(Quote))}}}");
-            var initCtx = new ExprRenderContext(emission, roleNames, enumValues, FloatEnc: floatEnc);
+            foreach (var sf in a.StateFields)
+                CheckSetConversion(sf.TypeName, $"State field {a.Name}.{sf.Name}");
+            ActorInstanceState initial;
+            try { initial = ActorInstanceState.CreateInitial(a); }
+            catch (Exception ex) when (ex is OrgValueTypeException or InvalidOperationException or OverflowException)
+            {
+                throw new TlaEmitException($"Cannot initialize {a.Name}: {ex.Message}");
+            }
             var fields = a.StateFields.Count > 0
-                ? string.Join(", ", a.StateFields.Select(sf => $"{SafeId(sf.Name)} |-> {RenderAs(sf.DefaultValue, TypeOfDecl(sf.TypeName), initCtx, $"default of {a.Name}.{sf.Name}")}"))
+                ? string.Join(", ", a.StateFields.Select(sf => $"{SafeId(sf.Name)} |-> {(initial.Fields[sf.Name] is { } value ? FormatBoundValueForType(value, sf.TypeName, floatEnc) : NullValue)}"))
                 : "_dummy |-> TRUE";
             sb.AppendLine($"InitState_{a.Name} == [{fields}]");
             sb.AppendLine($"ActorAt_{a.Name}(k) == IF k \\in DOMAIN actor_{a.Name} THEN actor_{a.Name}[k] ELSE InitState_{a.Name}");
@@ -1780,20 +1787,25 @@ public static partial class TlaEmitter
             {
                 var fid = SafeId(a.TargetField);
                 var fieldType = t.StateTypes[a.TargetField];
+                var declared = OrgFile.UnwrapOptionalType(t.Actor.StateFields.First(f => f.Name == a.TargetField).TypeName);
+                var what = $"assignment to {t.Actor.Name}.{a.TargetField}";
+                var source = TypeOf(a.Value, ctx);
                 var nextSt = Fresh("_ao_st");
                 string update;
                 FieldWrite write;
-                // The kernel adds to a set field; on any other field `+=` stores the value like a plain assignment.
-                if (a.SetAdd && fieldType.Kind == VKind.Set)
+                if (a.SetAdd && fieldType.Kind != VKind.Set)
+                    throw new TlaEmitException($"{what} adds a member to a non-set field; use the BFS checker.");
+                if (a.SetAdd)
                 {
-                    var elem = ToStr(RenderExpr(a.Value, ctx), TypeOf(a.Value, ctx), $"`{a.TargetField} += ...`");
+                    var elem = RenderStateString(a.Value, source, ctx, $"`{a.TargetField} += ...`");
                     update = $"[{p.St} EXCEPT !.{fid} = @ \\cup {{{elem}}}]";
                     var prev = p.Writes.GetValueOrDefault(a.TargetField);
                     write = prev is { Plain: true } ? prev : new FieldWrite(false, prev?.Adds is { } adds ? $"{adds} \\cup {{{elem}}}" : $"{{{elem}}}");
                 }
                 else
                 {
-                    update = $"[{p.St} EXCEPT !.{fid} = {RenderAs(a.Value, fieldType, ctx, $"assignment to {t.Actor.Name}.{a.TargetField}")}]";
+                    var rhs = RenderStateWrite(a.Value, declared, fieldType, source, ctx, what);
+                    update = $"[{p.St} EXCEPT !.{fid} = {rhs}]";
                     write = new FieldWrite(true, null);
                 }
                 var np = p with { St = nextSt, Writes = p.Writes.SetItem(a.TargetField, write) };
@@ -1967,6 +1979,16 @@ public static partial class TlaEmitter
 
             case AssignRoleTaskStmt rt:
             {
+                var task = env.Spec.RoleTaskDecls.FirstOrDefault(task => task.Name == rt.TaskName)
+                    ?? throw new TlaEmitException($"Unknown task '{rt.TaskName}'.");
+                foreach (var (param, arg) in task.Params.Zip(rt.Args))
+                {
+                    var what = $"task argument {rt.TaskName}.{param.Name}";
+                    CheckSetConversion(param.TypeName, what);
+                    if (arg is not (LiteralExpr or IdentExpr or MemberExpr))
+                        throw new TlaEmitException($"Cannot check evaluation of {what}; use the BFS checker.");
+                    _ = RenderStateWrite(arg, param.TypeName, TypeOfDecl(param.TypeName), TypeOf(arg, ctx), ctx, what);
+                }
                 // The kernel assigns one role_task per role: a set of roles, or a single role value.
                 var rolesType = TypeOf(rt.RolesExpr, ctx);
                 var rolesTla = RenderExpr(rt.RolesExpr, ctx);
@@ -3253,9 +3275,10 @@ public static partial class TlaEmitter
         IReadOnlyDictionary<string, object?> dict =>
             "[" + string.Join(", ", dict.OrderBy(kv => kv.Key, StringComparer.Ordinal).Select(kv => $"{kv.Key} |-> {FormatBoundValueForType(kv.Value ?? "", "", enc)}")) + "]",
         System.Collections.IList seq =>
-            "<<" + string.Join(", ", seq.Cast<object?>().Select(x => FormatBoundValueForType(x ?? "", "", enc))) + ">>",
+            "<<" + string.Join(", ", seq.Cast<object?>().Select(x => x is null ? NullValue : FormatBoundValueForType(x, "", enc))) + ">>",
+        ISet<object?> => throw new TlaEmitException($"The TLA+ backend cannot represent a typed set ({typeName}) exactly; use the BFS checker."),
         IEnumerable<string> set =>
-            "{" + string.Join(", ", set.Order(StringComparer.Ordinal).Select(Quote)) + "}",
+            "{" + string.Join(", ", set.Order(StringComparer.Ordinal).Select(x => x is null ? NullValue : Quote(x))) + "}",
         _ => Quote(v.ToString() ?? "")
     };
 

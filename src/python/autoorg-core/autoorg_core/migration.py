@@ -8,6 +8,7 @@ import copy
 from typing import Any
 
 from .kernel import ActorInstanceState, eval_expr
+from .value_types import coerce_state_fields
 
 
 def find_migration(next_bundle: dict[str, Any], from_version: str) -> dict[str, Any] | None:
@@ -54,6 +55,7 @@ def migrate_actor_state(
         else:
             next_fields[fname] = copy.deepcopy(eval_expr(sf["defaultValue"], {}))
 
+    coerce_state_fields(target_actor, next_fields)
     return ActorInstanceState(
         fields=next_fields,
         processed_envelope_ids=set(old_state.processed_envelope_ids),

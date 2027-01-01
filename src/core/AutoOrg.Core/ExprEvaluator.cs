@@ -40,13 +40,7 @@ public static class ExprEvaluator
                 return null;
 
             case SetLiteralExpr setLit:
-                var hs = new HashSet<string>(StringComparer.Ordinal);
-                foreach (var el in setLit.Elements)
-                {
-                    var ev = Evaluate(el, env, tunableOverrides, tunableKeyPrefix, nextTunableIndex)?.ToString();
-                    if (ev is not null) hs.Add(ev);
-                }
-                return hs;
+                return OrgValueTypes.LiteralSet(setLit.Elements.Select(el => Evaluate(el, env, tunableOverrides, tunableKeyPrefix, nextTunableIndex)));
 
             case UnaryExpr un when un.Op == "!":
                 return !ToBool(Evaluate(un.Operand, env, tunableOverrides, tunableKeyPrefix, nextTunableIndex));
@@ -73,6 +67,7 @@ public static class ExprEvaluator
                         string => false,
                         System.Collections.IDictionary or IReadOnlyDictionary<string, object?> or OrgFile => false,
                         IEnumerable<string> s => !s.Any(),
+                        ISet<object?> set => set.Count == 0,
                         System.Collections.IList list => list.Count == 0,
                         _ => false
                     },
@@ -82,12 +77,14 @@ public static class ExprEvaluator
                         string => true,
                         System.Collections.IDictionary or IReadOnlyDictionary<string, object?> or OrgFile => true,
                         IEnumerable<string> s2 => s2.Any(),
+                        ISet<object?> set => set.Count != 0,
                         System.Collections.IList list => list.Count > 0,
                         _ => true
                     },
                     "size" or "len" or "count" when args.Count == 1 => args[0] switch
                     {
                         ICollection<string> c => c.Count,
+                        ISet<object?> set => set.Count,
                         IEnumerable<string> e => e.Count(),
                         string str => str.Length,
                         System.Collections.IDictionary or IReadOnlyDictionary<string, object?> or OrgFile => 0,
@@ -172,7 +169,7 @@ public static class ExprEvaluator
             ">=" => ToDouble(l) >= ToDouble(r),
             "+" => l is int li && r is int ri ? checked(li + ri) : (object)(ToDouble(l) + ToDouble(r)),
             "-" => l is int li2 && r is int ri2 ? checked(li2 - ri2) : (object)(ToDouble(l) - ToDouble(r)),
-            "in" => Members(r)?.Contains(l?.ToString() ?? "") == true,
+            "in" => Members(r)?.Contains(OrgValueTypes.MemberText(l) ?? "") == true,
             "subset_of" => Members(l) is { } sub && Members(r) is { } sup && sub.All(sup.Contains),
             _ => throw new InvalidOperationException($"Unknown binary operator '{bin.Op}'")
         };
@@ -180,8 +177,9 @@ public static class ExprEvaluator
 
     private static IEnumerable<string>? Members(object? value) => value switch
     {
-        IEnumerable<string> strings => strings,
-        System.Collections.IList list => list.Cast<object?>().Select(item => item?.ToString() ?? ""),
+        IEnumerable<string> strings => strings.Select(x => x ?? ""),
+        ISet<object?> or System.Collections.IList => ((System.Collections.IEnumerable)value).Cast<object?>()
+            .Select(item => OrgValueTypes.MemberText(item) ?? ""),
         _ => null
     };
 
@@ -191,6 +189,12 @@ public static class ExprEvaluator
         if (a is null || b is null) return false;
         if (IsNumeric(a) && IsNumeric(b)) return Math.Abs(ToDouble(a) - ToDouble(b)) < 1e-9;
         if (a is ISet<string> sa && b is ISet<string> sb) return sa.SetEquals(sb);
+        if (a is ISet<object?> || b is ISet<object?>)
+        {
+            static IEnumerable<string?> Keys(object set) => ((IEnumerable<object?>)set).Select(OrgValueTypes.MemberText);
+            return a is (ISet<string> or ISet<object?>) && b is (ISet<string> or ISet<object?>)
+                && Keys(a).ToHashSet(StringComparer.Ordinal).SetEquals(Keys(b));
+        }
         if (a is OrgFile fa) a = fa.ToDictionary();
         if (b is OrgFile fb) b = fb.ToDictionary();
         if (a is IReadOnlyDictionary<string, object?> da && b is IReadOnlyDictionary<string, object?> db)
@@ -273,23 +277,23 @@ public static class ExprEvaluator
 
         if (decision.HitPolicy == "collect")
         {
-            var collected = new HashSet<string>(StringComparer.Ordinal);
+            var collected = new List<object?>();
             foreach (var row in decision.Rows)
             {
                 if (ToBool(Evaluate(row.Condition, argsEnv, tunableOverrides, decision.Name, nextIdx)))
                 {
                     var val = Evaluate(row.Result, argsEnv, tunableOverrides, decision.Name, nextIdx);
-                    if (val is IEnumerable<string> items)
-                        foreach (var it in items) collected.Add(it);
+                    if (val is IEnumerable<object?> items)
+                        collected.AddRange(items);
                     else if (val is not null)
-                        collected.Add(val.ToString()!);
+                        collected.Add(val);
                 }
                 else
                 {
                     SkipTunables(row.Result, nextIdx);
                 }
             }
-            return collected;
+            return OrgValueTypes.LiteralSet(collected);
         }
 
         var matches = new List<object?>();

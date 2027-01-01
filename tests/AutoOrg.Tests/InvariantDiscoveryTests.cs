@@ -223,7 +223,8 @@ public sealed class InvariantDiscoveryTests
                 on s: Input from World {
                   require s.n >= 0.0 && s.n <= 2.0
                   value = abs(s.n + s.n - 2.0) - 0.25
-                  if s.flag { ready = true ok = true } else { ready = 1 ok = false }
+                  ready = true
+                  ok = s.flag
                 }
               }
               verify V {
@@ -245,7 +246,7 @@ public sealed class InvariantDiscoveryTests
     [Theory]
     [InlineData("false", true)]
     [InlineData("true", false)]
-    public void ImplicationSkipsInvalidConsequentOnlyBehindFalseGuard(string ready, bool expected)
+    public void ImplicationSkipsFalseConsequentOnlyBehindFalseGuard(string ready, bool expected)
     {
         var spec = AorgParser.Parse($$"""
             org Reading
@@ -254,7 +255,7 @@ public sealed class InvariantDiscoveryTests
                 state { ready: Bool = false last: Int = 0 }
                 on s: Sample from Station {
                   if s.valid { require s.level > 0 ready = true last = s.level }
-                  else { ready = {{ready}} last = "missing" }
+                  else { ready = {{ready}} last = 0 }
                 }
               }
               verify V {
@@ -556,12 +557,12 @@ public sealed class InvariantDiscoveryTests
             Assert.Contains(msgReport.Invariants, i => i.Declaration.EndsWith("x.settled implies x.n <= 0"));
             Assert.Contains(msgReport.Invariants, i => i.Declaration.EndsWith("x.settled implies x.n >= 0"));
 
-            // 3. Direct GuaranteedIntegralFields checks: fractional defaults and transitive fractional writes are excluded.
+            // 3. Transitive fractional writes are conservatively excluded.
             var fracDefaultAndTransitive = AorgParser.Parse("""
                 org EdgeInts version "1.0.0"
                   msg Tick(id: Id, step: Int)
                   actor A[id: Id] {
-                    state { badDefault: Int = 0.5 a: Int = 0 b: Int = 0 pure: Int = 0 }
+                    state { a: Int = 0 b: Int = 0 pure: Int = 0 }
                     on t: Tick from Env {
                       a = b
                       b = 0.0000000005
@@ -571,7 +572,6 @@ public sealed class InvariantDiscoveryTests
                 """);
             var guaranteed = InvariantDiscovery.GuaranteedIntegralFields(fracDefaultAndTransitive, fracDefaultAndTransitive.Actors.Single());
             Assert.Contains("pure", guaranteed);
-            Assert.DoesNotContain("badDefault", guaranteed);
             Assert.DoesNotContain("a", guaranteed);
             Assert.DoesNotContain("b", guaranteed);
 

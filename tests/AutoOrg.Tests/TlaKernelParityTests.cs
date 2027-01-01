@@ -13,6 +13,85 @@ public sealed class TlaKernelParityTests
     private static void Agrees(string src, bool expectedPass, string? property = null)
         => TlaVerificationTests.AssertTlcAgreesWithBfs(src, expectedPass, property);
 
+    [Theory]
+    [InlineData("Set<Str>", "Set<Int>")]
+    [InlineData("List<Set<Str>>", "List<Set<Int>>")]
+    public void TypedSetTaskArgument_RequiresElementValidation(string source, string target)
+    {
+        var spec = AorgParser.Parse($$"""
+            org Tasks
+              msg Go(id: Id)
+              role Boss sla 1h timeout expire
+              task Review(tags: {{target}}) { prompt "rate" response { approved: Bool } }
+              actor A[id: Id] {
+                state { sent: Bool = false tags: {{source}} = {} }
+                on m: Go from Client { sent = true assign Review(tags) -> Boss }
+              }
+              verify V {
+                input Client: Go -> A
+                invariant NotSent: forall a in A: !a.sent
+              }
+            """);
+        var ex = Assert.Throws<TlaEmitException>(() => TlaEmitter.EmitTlaModule(spec, spec.Verifications.Single()));
+        Assert.Contains("task argument Review.tags requires typed set conversion", ex.Message);
+    }
+
+    [Fact]
+    public void SignedFloatZero_AgreesWithPositiveZero()
+        => Agrees("""
+            org Zero
+              msg Go(id: Id)
+              actor A[id: Id] {
+                state { n: Float = 1.0 }
+                on m: Go from Client { n = -0.0 }
+              }
+              verify V {
+                input Client: Go -> A
+                invariant Normalized: forall a in A: a.n == 1.0 || a.n == 0.0
+              }
+            """, expectedPass: true);
+
+    [Fact]
+    public void StructuredSetElements_RequireJsonConversion()
+    {
+        var spec = AorgParser.Parse("""
+            org Nested
+              msg Go(id: Id)
+              actor A[id: Id] {
+                state { seen: Set<Str> = {} }
+                on m: Go from Client { seen = {{1}} }
+              }
+              verify V {
+                input Client: Go -> A
+                invariant Correct: forall a in A: len(a.seen) <= 1
+              }
+            """);
+        var ex = Assert.Throws<TlaEmitException>(() => TlaEmitter.EmitTlaModule(spec, spec.Verifications.Single()));
+        Assert.Contains("structured JSON", ex.Message);
+    }
+
+    [Fact]
+    public void NumericStateDefaultsAndWrites_UseTheDeclaredRepresentation()
+    {
+        var spec = AorgParser.Parse("""
+            org StateTypes
+              msg Go(id: Id, n: Int)
+              actor A[id: Id] {
+                state { label: Str = 2.5 count: Int = 1.0 ratio: Float = 2 }
+                on m: Go from Client { label = m.n ratio = m.n }
+              }
+              verify V {
+                bounds { n: {3} auto_domains: false }
+                input Client: Go -> A
+                invariant Correct: forall a in A: a.count == 1 && ((a.ratio == 2 && len(a.label) == 3) || (a.ratio == 3 && a.label == "3"))
+              }
+            """);
+        var module = TlaEmitter.EmitTlaModule(spec, spec.Verifications.Single());
+        Assert.Contains("label |-> \"2.5\"", module);
+        Assert.Contains("ELSE ToString(", module);
+        TlaVerificationTests.AssertTlcAgreesWithBfs(spec, true);
+    }
+
     // Check both a witness and complete exploration. A missing alternative can still pass an
     // invariant, so pin the distinct state count on the complete runs against the old emitter.
     private static void CheckBranches(string source, string? violated, int traceLength, int? completeStates)
@@ -197,7 +276,7 @@ public sealed class TlaKernelParityTests
     [InlineData("n: Int?", "m.n == \"AoNull\"", true)]
     [InlineData("b: Bool?", "!m.b && m.b != false", false)]
     [InlineData("note: Str?", "m.note in {\"\", \"x\"} && m.note != \"\"", false)]
-    [InlineData("n: Int?", "size({m.n}) == 0", false)]
+    [InlineData("n: Int?", "size({m.n}) == 0", true)]
     public void OptionalFields_CanBeNull(string field, string condition, bool expectedPass)
         => Agrees($$"""
             org Opt version "1.0"
@@ -328,7 +407,7 @@ public sealed class TlaKernelParityTests
     [InlineData("is_empty(m.note) && m.note != \"\"", false)]
     [InlineData("len(m.note) > 0 && is_empty(m.note)", true)]
     [InlineData("m.note in {\"\", \"x\"} && m.note != \"\"", false)]
-    [InlineData("size({m.note}) == 0", false)]
+    [InlineData("size({m.note}) == 0", true)]
     [InlineData("m.note == \"_ao_null\" && is_empty(m.note)", true)]
     public void SnowcatTyped_ExploresAnAbsentString(string condition, bool expectedPass)
     {

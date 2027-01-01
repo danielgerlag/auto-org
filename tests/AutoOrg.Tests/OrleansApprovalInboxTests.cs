@@ -149,6 +149,23 @@ public sealed class OrleansApprovalInboxTests
     }
 
     [Fact]
+    public void PendingGateRoundTripRestoresDeclaredContext()
+    {
+        var spec = AorgParser.Parse("""
+            org LoadTestOrg
+              task Approve(tags: Set<Str>, weight: Float) { prompt "Approve?" response { approved: Bool } }
+            """);
+        var gate = Gate("LoadTestOrg", "gate") with
+        {
+            ContextArgs = new Dictionary<string, object?> { ["tags"] = new HashSet<string> { "release" }, ["weight"] = 2.0 }
+        };
+        var dto = OrleansDeferredRoleTaskStore.ToDto(gate);
+        var context = OrleansDeferredRoleTaskStore.FromDto(gate.Scope, dto, spec).ContextArgs;
+        Assert.Equal("release", Assert.Single(Assert.IsType<HashSet<string>>(context["tags"])));
+        Assert.Equal(2.0, Assert.IsType<double>(context["weight"]));
+    }
+
+    [Fact]
     public async Task PartitionedApprovalInbox_StoresIndividualGateRecords_DistributesAcrossShards_AndListsInOrder()
     {
         await using var silo = await StartSiloAsync();

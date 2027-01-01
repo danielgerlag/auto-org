@@ -1,4 +1,6 @@
 using System.Text.Json;
+using System.Text.Json.Nodes;
+using AutoOrg.Cli;
 using AutoOrg.Core;
 using AutoOrg.Runtime;
 using AutoOrg.Runtime.Maf;
@@ -8,6 +10,210 @@ namespace AutoOrg.Tests;
 /// <summary>Values that cross JSON (ingress, outbox batches, persisted state) must keep their declared `.aorg` types.</summary>
 public sealed class RuntimeValueTypeFidelityTests
 {
+    private const string Numbers = """
+        org Numbers version "1.0.0"
+          msg Put(id: Id, n: Float, items: List<Int>, missing: Float?)
+          actor Counter[id: Id] {
+            state {
+              amount: Float? = 1
+              count: Int? = 2.0
+              label: Str = ""
+              code: Id = ""
+              ints: Set<Int> = {}
+              floats: Set<Float?> = {}
+              values: List<Float> = {}
+            }
+            on m: Put from Client {
+              amount = 2000000000
+              label = m.n
+              code = m.n
+              ints += m.n
+              floats += 2
+              floats += m.missing
+              values = m.items
+              count = m.n
+            }
+          }
+        """;
+
+    private static OrgEnvelope Put(double n) => new("e", "c", "Client", "Counter", "Put",
+        new Dictionary<string, object?> { ["id"] = "k", ["n"] = n, ["items"] = new List<object?> { 3 }, ["missing"] = null });
+
+    [Fact]
+    public void SignedZeroAndStructuredText_AgreeBeforeAndAfterReload()
+    {
+        var spec = AorgParser.Parse("""
+            org Fidelity
+              msg Put(id: Id, write: Bool, x: Float, s: Str)
+              actor Counter[id: Id] {
+                state { f: Set<Float> = {} n: Float = 1 hit: Bool = false label: Str = "" labels: Set<Str> = {} }
+                on m: Put from Client {
+                  if m.write { f = {2000000000, m.x} n = m.x label = {true, m.s} labels += {true, m.s} }
+                  hit = m.x in f && -0.0 in f && 0.0 in {-0.0}
+                }
+              }
+            """);
+        const string input = "\U0001F600\u2028\u007F\u0001\n\u200D\uFEFF\"\\";
+        const string expected = """[true,"\uD83D\uDE00\u2028\u007F\u0001\n""" + "\u200D" + """\uFEFF\"\\"]""";
+        Assert.Equal(expected, OrgValueTypes.Coerce(new object[] { true, input }, "Str"));
+        var actor = spec.Actors.Single();
+        var kernel = new OrgStepKernel(spec);
+        var state = ActorInstanceState.CreateInitial(actor);
+        foreach (var write in new[] { true, false })
+        {
+            var env = Put(-0.0) with { EnvelopeId = write.ToString(), Payload = new Dictionary<string, object?>
+                { ["id"] = "k", ["write"] = write, ["x"] = -0.0, ["s"] = input } };
+            state = Assert.IsType<Committed>(kernel.BeginTurn(actor, "k", state, env).Advance()).NewState;
+            Assert.Equal(true, state.Fields["hit"]);
+            Assert.False(double.IsNegative(Assert.IsType<double>(state.Fields["n"])));
+            Assert.DoesNotContain(Assert.IsType<HashSet<object?>>(state.Fields["f"]), x => double.IsNegative(Assert.IsType<double>(x)));
+            Assert.Equal(expected, state.Fields["label"]);
+            Assert.Equal(expected, Assert.Single(Assert.IsType<HashSet<string>>(state.Fields["labels"])));
+            var json = ActorStateCodec.SerializeEntry(new ActorPersistedEntry("Counter", "k", state, []));
+            state = ActorStateCodec.DeserializeEntry(json, actor).State;
+        }
+    }
+
+    [Fact]
+    public async Task StepTurn_InvalidRestoredIntegerReportsEvaluationError()
+    {
+        var bundle = OrgBundle.Build(AorgParser.Parse(Numbers), Numbers);
+        var response = await new DotNetRuntimeTckAdapter().InvokeAsync("step_turn", new JsonObject
+        {
+            ["bundle"] = JsonNode.Parse(bundle.ToManifestJson()), ["actorName"] = "Counter", ["key"] = "k",
+            ["state"] = new JsonObject { ["fields"] = new JsonObject { ["count"] = 2.5 } },
+            ["envelope"] = new JsonObject
+            {
+                ["envelopeId"] = "e", ["correlationId"] = "c", ["sender"] = "Client",
+                ["target"] = "Counter", ["msgType"] = "Put", ["payload"] = new JsonObject()
+            }
+        });
+        Assert.True(response.Ok);
+        Assert.Equal("contract_violation", response.Result?["outcome"]?.ToString());
+        Assert.Equal("EVAL_ERROR", response.Result?["errorCode"]?.ToString());
+    }
+
+    [Theory]
+    [InlineData("{m.n + m.n}")]
+    [InlineData("{{m.n + m.n}}")]
+    public void NonFiniteStructuredText_RollsBack(string expression)
+    {
+        var spec = AorgParser.Parse(Numbers.Replace("label = m.n", $"label = {expression}")
+            .Replace("ints += m.n", "ints += 1").Replace("count = m.n", "count = 1"));
+        var actor = spec.Actors.Single();
+        var initial = ActorInstanceState.CreateInitial(actor);
+        var turn = new OrgStepKernel(spec).BeginTurn(actor, "k", initial, Put(1.7e308));
+        Assert.Equal("EVAL_ERROR", Assert.IsType<ContractViolation>(turn.Advance()).Code);
+        Assert.Equal(1.0, initial.Fields["amount"]);
+    }
+
+    [Fact]
+    public void JsonProjection_OrdersNestedSetsButNotLists()
+    {
+        var value = OrgValueTypes.CoerceState(new[] { new[] { 3, 2 }, new[] { 1 } }, "List<Set<Int>>");
+        Assert.Equal("[[2,3],[1]]", JsonSerializer.Serialize(OrgValueTypes.JsonProjection(value)));
+    }
+
+    [Fact]
+    public void CollectAndRepeatedStructuredAdds_PreserveSetMembership()
+    {
+        var spec = AorgParser.Parse("""
+            org Nested
+              msg Put(id: Id, items: List<Int>)
+              decision Pick() -> Set<Int> collect { true => {1, 2} true => 2 }
+              actor Counter[id: Id] {
+                state { nums: Set<Int> = {} groups: Set<List<Int>> = {} }
+                on m: Put from Client {
+                  nums = Pick()
+                  groups += m.items
+                  groups += m.items
+                }
+              }
+            """);
+        var actor = spec.Actors.Single();
+        var kernel = new OrgStepKernel(spec);
+        var state = ActorInstanceState.CreateInitial(actor);
+        foreach (var n in new[] { 2, 1, 2 })
+        {
+            var env = Put(n) with { EnvelopeId = Guid.NewGuid().ToString(), Payload = new Dictionary<string, object?> { ["id"] = "k", ["items"] = new[] { n } } };
+            state = Assert.IsType<Committed>(kernel.BeginTurn(actor, "k", state, env).Advance()).NewState;
+            var json = ActorStateCodec.SerializeEntry(new ActorPersistedEntry("Counter", "k", state, []));
+            state = ActorStateCodec.DeserializeEntry(json, actor).State;
+        }
+        Assert.True(Assert.IsType<HashSet<object?>>(state.Fields["nums"]).SetEquals([1, 2]));
+        var groups = Assert.IsType<HashSet<object?>>(state.Fields["groups"]);
+        Assert.Equal("[[1],[2]]", JsonSerializer.Serialize(OrgValueTypes.OrderedMembers(groups)));
+    }
+
+    [Fact]
+    public void Rebase_ReplaysTypedWritesAndMergesTypedSetMembers()
+    {
+        var spec = AorgParser.Parse(Numbers
+            .Replace("actor Counter", "extern wait() -> Int\nreentrant actor Counter")
+            .Replace("count = m.n", "count = m.n\nlet result = extern wait()"));
+        var actor = spec.Actors.Single();
+        var initial = ActorInstanceState.CreateInitial(actor);
+        var turn = new OrgStepKernel(spec).BeginTurn(actor, "k", initial, Put(2));
+        var effect = Assert.IsType<NeedPreCommitEffect>(turn.Advance());
+        var fresh = ActorInstanceState.CreateInitial(actor);
+        fresh.Fields["floats"] = new HashSet<object?> { 9 };
+        turn.RebaseState(fresh);
+        var fields = Assert.IsType<Committed>(turn.Resume(effect.ContinuationId, 0)).NewState.Fields;
+        Assert.Equal(2e9, Assert.IsType<double>(fields["amount"]));
+        Assert.Equal(2, Assert.IsType<int>(fields["count"]));
+        Assert.True(Assert.IsType<HashSet<object?>>(fields["floats"]).SetEquals([9.0, 2.0, null]));
+        Assert.Single(Assert.IsType<HashSet<object?>>(fresh.Fields["floats"]));
+    }
+
+    [Theory]
+    [InlineData(1.25)]
+    [InlineData(2147483648.0)]
+    [InlineData(-2147483649.0)]
+    public void UnrepresentableInt_RollsBackScalarAndCollectionWrites(double n)
+    {
+        foreach (var source in new[] { Numbers, Numbers.Replace("ints += m.n", "ints += 1") })
+        {
+            var spec = AorgParser.Parse(source);
+            var actor = spec.Actors.Single();
+            var initial = ActorInstanceState.CreateInitial(actor);
+            var turn = new OrgStepKernel(spec).BeginTurn(actor, "k", initial, Put(n));
+            Assert.Equal("EVAL_ERROR", Assert.IsType<ContractViolation>(turn.Advance()).Code);
+            Assert.Empty(Assert.IsType<HashSet<object?>>(initial.Fields["ints"]));
+            Assert.Equal(1.0, initial.Fields["amount"]);
+            Assert.Empty(initial.ProcessedEnvelopeIds);
+        }
+    }
+
+    [Fact]
+    public void FractionalIntDefault_IsRejectedAtCompileTime()
+        => Assert.Throws<FormatException>(() => AorgParser.Parse(Numbers.Replace("Int? = 2.0", "Int? = 2.5")));
+
+    [Fact]
+    public void NumericState_TypedBeforeAndAfterPersistence()
+    {
+        var spec = AorgParser.Parse(Numbers);
+        var actor = spec.Actors.Single();
+        var initial = ActorInstanceState.CreateInitial(actor);
+        var turn = new OrgStepKernel(spec).BeginTurn(actor, "k", initial, Put(2.0));
+        var state = Assert.IsType<Committed>(turn.Advance()).NewState;
+        var json = ActorStateCodec.SerializeEntry(new ActorPersistedEntry("Counter", "k", state, []));
+        var loaded = ActorStateCodec.DeserializeEntry(json, actor).State;
+        foreach (var fields in new[] { state.Fields, loaded.Fields })
+        {
+            Assert.Equal(2, Assert.Single(Assert.IsType<HashSet<object?>>(fields["ints"])));
+            var floats = Assert.IsType<HashSet<object?>>(fields["floats"]);
+            Assert.Contains(null, floats);
+            Assert.Contains(2.0, floats);
+            Assert.Equal("2", fields["label"]);
+            Assert.Equal("2", fields["code"]);
+            Assert.Equal(3.0, Assert.Single(Assert.IsType<List<object?>>(fields["values"])));
+            Assert.Equal(2, Assert.IsType<int>(fields["count"]));
+            Assert.Equal(2e9, Assert.IsType<double>(fields["amount"]));
+        }
+        Assert.Equal(1.0, Assert.IsType<double>(initial.Fields["amount"]));
+        Assert.Equal(2, Assert.IsType<int>(initial.Fields["count"]));
+    }
+
     private const string Src = """
         org TypeFidelity version "0.1.0"
           msg Seed(id: Id, note: Str, tags: Set<Str>, amount: Float)
@@ -158,9 +364,9 @@ public sealed class RuntimeValueTypeFidelityTests
     }
 
     [Fact]
-    public void FromJson_RestoresSetsWithEvaluatorMemberForms()
+    public void FromJson_RestoresTypedSetMembers()
     {
-        var ints = Assert.IsType<HashSet<string>>(OrgValueTypes.FromJson("[1, 2, 2]", "Set<Int>"));
+        var ints = Assert.IsType<HashSet<object?>>(OrgValueTypes.FromJson("[1, 2, 2]", "Set<Int>"));
         Assert.True(ExprEvaluator.ToBool(ExprEvaluator.Evaluate(
             new BinaryExpr("in", new LiteralExpr(2), new IdentExpr("s")), new Dictionary<string, object?> { ["s"] = ints })));
         Assert.Equal(2, ints.Count);

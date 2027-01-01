@@ -553,7 +553,7 @@ internal sealed class FuzzGenerator(int seed)
             ctxByActor[name] = ctx;
 
             var ints = new[] { "0", "0", "1", "-1", "100" };
-            var xDefault = P(0.05) ? Pick(new[] { "1.5", "2.0" }) : Pick(ints);
+            var xDefault = P(0.05) ? Pick(new[] { "1.0", "2.0" }) : Pick(ints);
             var zDefault = P(0.20) ? Pick(new[] { "0", "1" }) : "0.0";
             var wDefault = P(0.15) ? "0" : "0.0";
             var hsDefault = _r.Next(5) switch

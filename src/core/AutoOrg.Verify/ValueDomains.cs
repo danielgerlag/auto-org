@@ -946,6 +946,7 @@ public sealed class ValueDomains
                 => $"File({fid}, {d.GetValueOrDefault("media_type")}, {d.GetValueOrDefault("size_bytes")}B)",
             System.Collections.IList list => "[" + string.Join(", ", list.Cast<object?>().Select(RenderVal)) + "]",
             IEnumerable<string> set => "Set(" + string.Join(", ", set.OrderBy(s => s, StringComparer.Ordinal).Select(RenderVal)) + ")",
+            ISet<object?> set => "Set(" + string.Join(", ", set.Select(RenderVal).Order(StringComparer.Ordinal)) + ")",
             IFormattable fmt => fmt.ToString(null, CultureInfo.InvariantCulture),
             _ => v?.ToString() ?? "null"
         };

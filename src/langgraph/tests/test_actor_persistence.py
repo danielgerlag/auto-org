@@ -388,3 +388,33 @@ def test_persisted_set_and_float_state_rehydrate_with_declared_types(tmp_path: P
     sink = restarted.actor_store.load_one("Sink", "k1").state.fields
     assert sink["notes"] == {"n1", "n2"}
     assert sink["total"] == 4.0 and isinstance(sink["total"], float)
+
+
+def test_typed_numeric_collections_survive_restart_and_failed_add(tmp_path: Path) -> None:
+    bindings = tmp_path / "aorg.toml"
+    bindings.write_text('[actors]\nbackend = "sqlite"\npath = "actors.db"\n', encoding="utf-8")
+    bundle = _type_fidelity_bundle()
+    source = bundle["ir"]["actors"][0]
+    source["stateFields"].extend([
+        {"name": "seen", "typeName": "Set<Int?>", "defaultValue": {"$type": "set", "elements": [{"$type": "lit", "value": None}]}},
+        {"name": "labels", "typeName": "List<Set<Float?>>", "defaultValue": {"$type": "lit", "value": [[1, None]]}},
+    ])
+    source["handlers"][0]["body"].append({
+        "$type": "assign", "targetField": "seen", "setAdd": True,
+        "value": {"$type": "member", "target": {"$type": "ident", "name": "s"}, "member": "amount"},
+    })
+    payload = {"id": "k1", "note": "n1", "tags": [], "amount": 2.0}
+    with AutoOrgLangGraphEngine(bundle, bindings) as first:
+        first.submit_external("c1", "Client", "Source", "Seed", payload, "e1")
+        persisted = first.actor_store.load_one("Source", "k1").state
+        assert persisted.fields["seen"] == {None, 2}
+        persisted.fields["labels"] = [[3, None]]
+        first.actor_store.save_state("Source", "k1", persisted)
+    with AutoOrgLangGraphEngine(bundle, bindings) as restarted:
+        state = restarted.get_actor_state("Source", "k1")
+        assert state["labels"] == [{3.0, None}] and any(type(x) is float for x in state["labels"][0])
+        assert state["seen"] == {None, 2} and any(type(x) is int for x in state["seen"])
+        with pytest.raises(OrgContractViolationError, match="EVAL_ERROR"):
+            restarted.submit_external("c2", "Client", "Source", "Seed", {**payload, "amount": 2.5}, "e2")
+        stored = restarted.actor_store.load_one("Source", "k1")
+        assert stored.state == persisted and not stored.pending_batches

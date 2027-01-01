@@ -2,10 +2,10 @@
 from __future__ import annotations
 
 from collections.abc import Callable
-from copy import deepcopy
 from typing import Any
 
 from autoorg_core.kernel import OrgEnvelope
+from autoorg_core.value_types import to_json_value
 
 EmitSignal = Callable[[str, str, dict[str, Any]], None]
 
@@ -38,7 +38,7 @@ class ActorTurnLog:
         """Tells live observers about the new state, once the actor is free again."""
         self._emit_signal("actor_state", env.correlation_id, {
             "actorName": env.target, "key": key,
-            "state": {k: sorted(v) if isinstance(v, set) else deepcopy(v) for k, v in step["state"].fields.items()},
+            "state": to_json_value(step["state"].fields),
         })
         self._emit_signal("packet", env.correlation_id, {
             "from": env.sender, "to": env.target, "label": env.msg_type, "category": "message"})
