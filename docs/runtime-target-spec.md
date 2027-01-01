@@ -444,7 +444,7 @@ The component checks have narrower scope. `verify_bundle` checks the loader, `st
 
 Some operations return a **successful protocol response** describing a domain outcome instead. `step_turn` requires `outcome: "acl_denied"` for sender denial or `outcome: "contract_violation"` with `errorCode: "ENSURES_VIOLATION"` for the failed postcondition. `sandbox_op` requires `result.ok: false` with `result.errorCode` equal to `NOT_FOUND` for another workspace's file, `PATH_JAIL_VIOLATION` for an escape or `READ_ONLY_VIOLATION` for a write to a read-only seed. These are not interchangeable with top-level errors.
 
-The 29 protocol operations exercised by `aorg certify` are:
+The 30 protocol operations include the `aorg certify` probes and the optional `run_scenario` operation:
 
 | Operation | Suite(s) | Request `params` and required `result` fields |
 | :--- | :---: | :--- |
