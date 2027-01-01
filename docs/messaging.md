@@ -1,109 +1,144 @@
-# Broker message mappings
+# Message mappings
 
-Try these rules with the [runnable orders example](/messaging/getting-started) or
-[preview a fixture offline](/cli#test-a-messaging-binding-offline).
+Use a mapping when a broker record doesn't match your `.aorg` message.
+The [orders example](/messaging/getting-started) reads this JSON with a
+`trace-id: trace-1` header:
 
-Use a bindings file to reshape broker JSON without changing the organization's message declarations.
-The .NET and Python SDKs parse and validate the same rules. Loading the file does **not** install a
-broker driver, start a listener, or publish a message. A host and a matching provider are required.
-See [Running broker bindings](/server#running-broker-bindings) for appliance and SDK setup,
-durable storage requirements and retry behavior.
+```json
+{"order":{"id":"ord-1","amount":"42"}}
+```
 
-Suppose `Meter` accepts `Reading(id: Id, count: Int)` from `Client` and emits `Reading` to `External`.
-This configuration reads `{"measurements":[{"value":"42"}]}` with headers `kind=reading`,
-`device=m1` and metadata `key=batch-7`. It delivers `{"id":"m1","count":42}` with correlation ID
-`batch-7`. For a corresponding output it sends `{"data":{"total":42},"type":"summary"}` keyed by
-`m1`, with just the `trace.id` header. The provider name and transport options here are illustrative.
+The actor expects `OrderReceived(order_id: Id, amount: Int, trace: Str)`.
+The snippets below use the `orders` input and `confirmed` output from
+the [Kafka bindings](https://github.com/danielgerlag/auto-org/blob/main/examples/EventDrivenOrders/bindings/kafka.toml).
+
+## Map an input
 
 ```toml
-[messaging.bus]
-provider = "kafka"
-bootstrap_servers = "${BROKERS}"
-
-[inputs.read]
-connection = "bus"
-topic = "readings"
-target = "Meter"
-message = "Reading"
-sender = "Client"
-filter = { path = "headers.kind", equals = "reading" }
-correlation_id = "metadata.key"
-
-[inputs.read.map]
-id = "headers.device"
-count = { path = "body.measurements.0.value", convert = "int", default = 0 }
-
-[outputs.write]
-connection = "bus"
-topic = "summaries"
-message = "Reading"
-key = "payload.id"
-
-[outputs.write.body]
-"data.total" = "payload.count"
-type = { literal = "summary" }
-
-[outputs.write.headers]
-"trace.id" = "envelope.correlation_id"
+[inputs.orders.map]
+order_id = "body.order.id"
+amount = { path = "body.order.amount", convert = "int" }
+trace = "headers.trace-id"
 ```
+
+Each line names an actor field and where to find its value. The actor receives:
+
+```json
+{"order_id":"ord-1","amount":42,"trace":"trace-1"}
+```
+
+If you omit `.map`, the JSON body must already be an object with the message
+fields. If you supply `.map`, include every required field. The host rejects
+unknown fields, invalid types, and routes that don't allow the sender.
+`sender` defaults to `External`. The correlation ID defaults to the broker
+message ID.
+
+## Map an output
+
+When the actor emits `OrderConfirmed` to `External`, the `confirmed` route
+puts the ID back inside `order` and the trace back in a header:
+
+```toml
+[outputs.confirmed.body]
+"order.id" = "payload.order_id"
+status = { literal = "confirmed" }
+
+[outputs.confirmed.headers]
+trace-id = "payload.trace"
+```
+
+The result is `{"order":{"id":"ord-1"},"status":"confirmed"}` with
+`trace-id: trace-1`. The output can't read the original headers. It can send
+the trace ID because the actor included `trace` in `OrderConfirmed`.
+
+Omit `.body` to send the whole payload. An empty `.body` sends `{}`.
+Quote dotted destination names. `"order.id"` creates a nested object in
+the body, but `"trace.id"` names a single header. Don't assign both `order`
+and `"order.id"` in the same body. Headers and the optional output `key`
+must resolve to scalar values.
 
 ## Rules
 
-Use named tables and one assignment per line. Put scalar provider-specific options directly in the
-connection or route table. The provider receives these options as strings. Names are case-sensitive.
-Use bare names with letters, digits, underscores or hyphens; quote dotted destination keys.
+| Where to read | Path | Meaning |
+| --- | --- | --- |
+| Input | `body`, `body.items.0.id` | The JSON body or a nested value. Arrays start at zero. |
+| Input | `headers.trace-id`, `metadata.topic` | A case-sensitive string. Everything after the first dot is the name. |
+| Input | `metadata.id`, `metadata.key` | The stable broker message ID and optional key. |
+| Output | `payload`, `payload.order_id` | The emitted message or one of its fields. |
+| Output | `envelope.id`, `envelope.correlation_id`, `envelope.root_envelope_id` | The emitted message's identifiers. |
+| Output | `envelope.sender`, `envelope.target`, `envelope.message` | Sender, destination, and message type. |
 
-| Source | Meaning |
+Use one assignment per line. Names are case-sensitive. Use letters, digits,
+underscores, or hyphens for connection and route names.
+
+### Constants, defaults, and conversions
+
+`"payload.status"` reads a field. `{ literal = "confirmed" }` writes a fixed
+value. A mapping doesn't execute expressions.
+
+For example, replace the `amount` rule with this line to treat a missing
+or `null` amount as zero:
+
+```toml
+amount = { path = "body.order.amount", convert = "int", default = 0 }
+```
+
+The default applies before conversion. It won't rescue `"free"`. Without
+a default, a missing or null lookup fails.
+
+| `convert` | Result |
 | --- | --- |
-| `body`, `body.a.0.b` | Incoming JSON root or nested field. Array indices start at zero. |
-| `headers.x`, `metadata.x` | Flat, case-sensitive broker strings. The entire suffix is the key, including any dots. `metadata.id` is the stable message ID; a broker key is available as `metadata.key`. |
-| `payload`, `payload.a` | Outgoing message payload or a field in it. |
-| `envelope.id`, `envelope.correlation_id`, `envelope.root_envelope_id`, `envelope.sender`, `envelope.target`, `envelope.message` | Outgoing envelope fields. |
+| `int` | Signed 32-bit integer |
+| `float` | Finite double |
+| `bool` | `true` or `false` |
+| `string` | Text from a scalar value |
 
-A string is a source path, not a constant. Use `{ literal = "text" }` for a scalar constant or
-`{ path = "body.n", default = 0, convert = "int" }` for a lookup. A missing or null lookup uses
-the scalar default **before** conversion, or fails without one. Invalid values never use the default.
-Conversions are `int` (signed 32-bit), `float` (finite), `bool` (`true` or `false`) and `string`
-(scalar text). Use a direct path for `Int64`: integer tokens must fit the signed 64-bit range.
-For explicit `float` or `string` conversion, larger integers use finite double precision and may
-lose digits. Quote identifiers on the wire if every digit matters. `Role` and `Set<Role>` fields
-accept only declared role names. No expressions or code run. A `filter` on either route compares a path to a scalar
-`equals` value without conversion. A missing path or mismatch skips the message before field mapping.
+For `Int64`, map the JSON integer directly. It must fit in 64 signed bits.
+Converting larger integers to `float` or `string` can lose digits. Send IDs
+as JSON strings when every digit matters. `Role` and `Set<Role>` accept
+only roles declared in the organization.
 
-An omitted input map takes the JSON object as the payload. An explicit map must cover all required
-fields. Unknown fields, incompatible types, invalid routes and attempts to impersonate internal senders
-fail validation. The sender defaults to `External`; correlation defaults to the broker message ID.
-Use a stable, nonempty broker ID, not a transient receipt handle. The mapper preserves it; the host
-must scope it to the input before admission if different inputs can reuse IDs.
+### Filter before mapping
 
-Only external outputs of the selected message type match. Without `.body`, the entire payload is sent;
-an empty `.body` sends `{}`. Dotted body destinations create nested objects. A destination cannot also
-be another destination's parent. Header names stay flat. **No headers or metadata are forwarded
-implicitly.** Header values and the optional key must resolve to scalars.
+If the topic carries several event types, select one by its `kind` header.
+Add this line to `[inputs.orders]`, before `[inputs.orders.map]`:
 
-## SDK and provider boundary
+```toml
+filter = { path = "headers.kind", equals = "order.created" }
+```
 
-In .NET call `OrgBindingsLoader.ValidateAgainstSpec(config, spec)` before opening connections.
-`MessagingMapper.MapInput(spec, config.Messaging.Inputs["read"], brokerMessage)` returns an
-`OrgEnvelope` or `null` for a filter miss. `MessagingMapper.MapOutput(config.Messaging.Outputs["write"], envelope)`
-returns a `BrokerMessage` or `null` for a nonmatch. Invalid inbound data raises `FormatException`.
-In Python use `validate_against_bundle(config, bundle)`, then `autoorg_core.messaging.map_input(ir, input, message)`
-and `map_output(output, envelope)`. The equivalents are `None` and `ValueError`.
+The host acknowledges and skips records with a missing or different `kind`.
+The sample fixture has no `kind` header, so this rule filters it out.
 
-* .NET providers expose a public parameterless `IMessagingProviderFactory` in a trusted plugin assembly.
-  `MessagingProviders.Discover(assemblies)` indexes factories by `Provider`. Call `Create(connection)`,
-  cancel `RunAsync` on shutdown, await the runners, then dispose the provider asynchronously.
-* Python providers register a factory class under their provider name in the `autoorg.messaging`
-  entry-point group. `discover_provider(name).create(connection)` returns the provider. Signal the
-  `threading.Event` passed to `run`, wait for the runners to finish, then call `close()`.
+Output filters work the same way on `payload` or `envelope`. Filters compare
+values without converting them, so `"42"` and `42` differ.
 
-The provider owns broker settlement. The host returns `Accept` only after durable admission, confirmed
-duplicate, or deliberate filtering; `Retry` for transient failures; `Reject` for permanent failures
-(reject or dead-letter according to broker policy). Exceptions must not acknowledge a delivery.
-Do not advance a partition offset past a pending retry. Sends must wait for broker confirmation and
-raise on failure or uncertainty. Reuse the same logical ID on retry; this is not an exactly-once guarantee.
+## Test a mapping
 
-A send that isn't confirmed is repeated [like any failed delivery](/persistence#failed-deliveries), by default for
-23 hours, with the same ID. Unlike a tool call, an output can also be sent after that without anyone's confirmation:
-when an operator requeues it, or when the host was down for longer. Consumers should recognize repeated IDs
-for as long as they can arrive, which can be longer than a broker's own deduplication window.
+From the repository root, preview both directions without a broker:
+
+```sh
+cd examples/EventDrivenOrders
+aorg bindings test orders.aorg --input orders --bindings bindings/kafka.toml --fixture fixtures/order-received.json
+aorg bindings test orders.aorg --output confirmed --bindings bindings/kafka.toml --fixture fixtures/order-confirmed.json
+```
+
+`filtered: true` means the route didn't match. A mapping error instead exits
+with code 1. See [fixture formats](/cli#test-a-messaging-binding-offline).
+
+## SDK calls {#sdk-and-provider-boundary}
+
+Validate bindings before opening connections. In Python, import the validator
+from `autoorg_core.bindings` and the mappers from `autoorg_core.messaging`.
+
+| Operation | .NET | Python |
+| --- | --- | --- |
+| Validate | `OrgBindingsLoader.ValidateAgainstSpec(config, spec)` | `validate_against_bundle(config, bundle)` |
+| Input | `MessagingMapper.MapInput(spec, input, message)` | `map_input(ir, input, message)` |
+| Output | `MessagingMapper.MapOutput(output, envelope)` | `map_output(output, envelope)` |
+| No match | `null` | `None` |
+| Invalid input data | `FormatException` | `ValueError` |
+
+Verification checks the organization under its declared assumptions. It
+doesn't check the broker or the mappings. Test [retries and duplicate delivery](/messaging/scaling)
+separately.

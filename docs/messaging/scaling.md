@@ -1,61 +1,80 @@
 # Scaling and reliability
 
-Start three `aorg-server` processes that share Kafka and PostgreSQL. Stop one
-without a graceful shutdown, let the others process a batch, then replay the
-same Kafka offsets. The replay should not create new inbox entries.
+Every replica can receive messages. The broker decides which replica gets a
+record. The shared inbox decides which replica can process the next message
+for an actor key. They don't have to be the same replica.
+
+## Configure replicas
+
+Run the same bundle, bindings, and plugins on each replica. Use a shared
+[inbox and actor store](/persistence) that supports multiple writers, such
+as PostgreSQL. A separate `json_dir` on each machine gives each replica a
+different history of what it has processed.
+
+| Broker | To divide work across replicas |
+| --- | --- |
+| Kafka | Use the same `group_id`. Four partitions give at most four consumers work at once. |
+| AMQP 1.0 | Have consumers compete for messages on the same queue. |
+| AWS SNS and SQS | Subscribe one queue to the topic. All replicas read that queue. One subscription per replica would send each a copy. |
+| Azure Storage Queues | Read from the same queue. Set the visibility timeout long enough for the inbox write. |
+
+### Which order counts?
+
+For a stateful actor, the inbox dispatches messages for the same key in the
+order it accepted them. If two consumers receive updates for order `ord-1`
+at once, the second update can reach the inbox first.
+
+When source order matters, use the actor key as the Kafka partition key and
+finish each admission before moving to the next record. Standard SQS and
+Azure Storage Queues don't guarantee source order. Different actor keys can
+run in parallel.
+
+## Understand redelivery
+
+| When the replica stops | What happens next |
+| --- | --- |
+| Before the inbox write | The broker can deliver the record again. |
+| After the write but before acknowledgment | The inbox recognizes the duplicate while it retains the entry. |
+| After acknowledgment but before processing | Another dispatcher can claim the work once any existing lease expires. |
+| After publishing but before recording confirmation | The outbox can publish the same result again. |
+
+**Inputs.** The inbox identifies a delivery by organization, connection name,
+input name, and broker message ID. Keep those names stable. If the same ID
+arrives with a different mapped payload or correlation ID, the inbox rejects
+it as a conflict. Don't map a changing delivery counter into either one.
+Set `dedup_retention_hours` to cover the period you expect to replay.
+
+**Outputs.** If confirmation is lost, the server [retries the send](/persistence#failed-deliveries)
+with the same ID. The default retry window is 23 hours. A long outage or
+manual requeue can cause a later send. Keep a record of processed output IDs
+for as long as a repeat could affect your application. The broker's own
+deduplication window may be shorter.
+
+Drain pending sends before changing routes. A retry uses the current bindings.
+If two destinations match and only one confirms, that destination can get
+the message again.
 
 ## Run the recovery exercise
 
-Use the [Kafka walkthrough](/messaging/getting-started) environment. Free local
+Use the [Kafka walkthrough](/messaging/getting-started) environment. Free
 ports 9092, 15432, and 18101 through 18104. From the repository root, run:
 
 ```sh
 python examples/EventDrivenOrders/run.py kafka scale
 ```
 
-The script waits until all three replicas have partitions in `order-managers`.
-It kills one process and publishes 30 orders. Kafka reassigns its partitions.
-The two surviving servers must produce the expected response for every order.
-Allow time for Kafka to detect the missing consumer.
+The script starts three servers with a shared PostgreSQL database. Once all
+three have Kafka partitions, it kills one and sends 30 orders. Kafka can
+take a moment to reassign the missing consumer's partitions.
 
-Next the script stops both survivors. A fresh group reads the same input from
-the beginning. The organization, connection, input name, and PostgreSQL database
-stay the same. The script checks that the replay group commits through the end
-of each partition and prints:
+After the two survivors return all 30 results, the script stops them. It
+starts a new consumer group to read the same offsets from the beginning,
+without changing the input name or database. Look for:
 
 ```text
 Replayed the same offsets: still 30 admissions and 30 logged results.
 ```
 
-The test uses a disposable database. It checks consumer failover and inbox
-deduplication, not exactly-once delivery to external systems.
-
-## Configure replicas
-
-Use the same bundle, bindings, and plugins on every replica. Point them at a
-shared [multi-writer inbox and actor store](/persistence). A separate local
-`json_dir` per process cannot coordinate claims or deduplicate across replicas.
-
-Use one Kafka group or one competing-consumer queue per logical input. For SNS,
-subscribe one SQS queue and share it. A separate subscription per replica
-delivers a copy to each one. Kafka assigns each partition to at most one active
-consumer in a group, so extra consumers can be idle.
-
-The inbox serializes a stateful actor's messages by actor key in **admission
-order**. It cannot reconstruct producer order after concurrent receives. Use the
-actor key as the Kafka partition key when order matters. Standard SQS and Azure
-Storage Queues do not guarantee source order.
-
-## Understand redelivery
-
-| Interruption | What happens next |
-| --- | --- |
-| Before durable admission | The broker can redeliver the input. |
-| After admission, before acknowledgment | Within retention, the inbox recognizes the same identity and mapped envelope. A changed payload under that identity conflicts. |
-| After acknowledgment, before processing | Another dispatcher can claim the inbox lane after its lease expires. |
-| After a publish, before outbox completion | Recovery can publish again. Consumers need to deduplicate by stable output ID. |
-
-Keep the connection and input names stable. Don't map a delivery-attempt counter
-into the payload or correlation ID. It changes between attempts. Set
-`dedup_retention_hours` to cover the replay window and drain pending sends before
-changing routes. See [server delivery rules](/server#running-broker-bindings).
+The new group read the records again, but the inbox didn't create another
+30 entries. This checks input deduplication, not exactly-once delivery to
+downstream systems.

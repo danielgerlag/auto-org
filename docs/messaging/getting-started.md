@@ -1,14 +1,16 @@
 # Process orders with Kafka
 
-Send two orders to a local Kafka topic. `aorg-server` confirms the positive order
-and rejects the zero amount. Both results carry the original trace ID. You don't
-need a model, cloud credentials, or a published plugin.
+Send two orders to `aorg-server` and read the replies from Kafka. An order
+for `42` goes to `confirmed`. An order for `0` goes to `rejected`.
 
-Run these commands from the root of an [AutoOrg checkout](https://github.com/danielgerlag/auto-org).
-Use Python 3.12, the .NET 10 SDK, and Docker with Compose v2 or later. Leave ports
-9092 and 18100 free. The first run downloads dependencies and the Kafka image.
+Run the commands from the root of an [AutoOrg checkout](https://github.com/danielgerlag/auto-org)
+with Python 3.12 and the .NET 10 SDK. You don't need a model or a cloud account.
 
 ## Preview the mapping without Kafka
+
+In this sample record, `amount` is a string and `trace-id` is a header.
+
+<<< ../../examples/EventDrivenOrders/fixtures/order-received.json
 
 ```sh
 python3.12 -m venv .venv
@@ -16,60 +18,57 @@ source .venv/bin/activate
 python examples/EventDrivenOrders/run.py kafka offline
 ```
 
-The script builds the CLI, verifies `orders.aorg`, and passes two fixtures through
-`aorg bindings test`. Look for these lines:
+The script builds the CLI, verifies the actor, and previews two fixtures with
+[`aorg bindings test`](/cli#test-a-messaging-binding-offline). Look for:
 
 ```text
 Actor receives: {'order_id': 'ord-1', 'amount': 42, 'trace': 'trace-1'}
 Broker receives: {'order': {'id': 'ord-1'}, 'status': 'confirmed'} {'trace-id': 'trace-1'}
 ```
 
-The input contains `"amount": "42"`. The [input map](/messaging) converts that
-string to an integer before the actor sees it. Only `trace-id` becomes a message
-field. The other header stays outside the organization.
-
-<<< ../../examples/EventDrivenOrders/bindings/kafka.toml
+The first line shows what the actor would receive. The second shows how a
+sample `OrderConfirmed` would look on Kafka. The [mapping](/messaging) copies
+`trace-id` but leaves out `private`. No actor ran and nothing was published.
 
 ## Run the server and inspect the results
+
+Start Docker with Compose v2 or later. Make sure ports 9092 and 18100 are free.
+In the same shell, run:
 
 ```sh
 python -m pip install 'confluent-kafka>=2.8,<3'
 python examples/EventDrivenOrders/run.py kafka
 ```
 
-The Python client sends the orders and reads the results. The server runs the
-actor. The script builds and installs the Kafka plugin from this checkout, starts
-Kafka, creates the topics, and runs the server with a temporary inbox.
+The script starts Kafka, creates the topics, and runs `aorg-server` with a
+plugin built from your checkout. Python sends the orders and checks the replies.
+Look for `Verified 2 orders`. The replies can arrive in either order.
 
-Look for `Verified 2 orders` and a record for each destination. IDs change on each
-run. The results can arrive in either order.
+| Amount sent | Actor emits | Kafka topic |
+| --- | --- | --- |
+| `"42"` | `OrderConfirmed` | `confirmed` |
+| `"0"` | `OrderRejected` | `rejected` |
 
-```text
-{"destination":"confirmed","body":{"order":{"id":"ord-1"},"status":"confirmed"},"headers":{"trace-id":"trace-1"}}
-{"destination":"rejected","body":{"order":{"id":"ord-2"},"status":"rejected"},"headers":{"trace-id":"trace-2"}}
-```
-
-The decision lives in the actor, not in Kafka. Zero is a valid integer, so the
-actor receives the order and emits `OrderRejected`. An invalid integer would fail
-the mapping before admission.
+The actor rejects `"0"` because it converts to zero. A value like `"free"`
+would fail conversion before the actor saw it.
 
 <<< ../../examples/EventDrivenOrders/orders.aorg
 
-The script stops the server and removes its Compose project and temporary state.
-To publish your own messages, follow the
-[manual walkthrough](https://github.com/danielgerlag/auto-org/tree/main/examples/EventDrivenOrders#send-your-own-order).
+The script stops the server and removes the containers and temporary state.
+To leave Kafka running and [send your own order](https://github.com/danielgerlag/auto-org/tree/main/examples/EventDrivenOrders#send-your-own-order),
+use the manual steps in the example.
 
 ## Switch hosts or brokers
 
-Install the embedded Python host and provider packages from the same checkout:
+To run the same bundle on `aorg-server`, .NET MAF, and Python LangGraph in
+sequence, install the local Python packages and add `all`:
 
 ```sh
 python -m pip install -e src/python/autoorg-core -e src/langgraph -e src/python/autoorg-messaging-kafka
 python examples/EventDrivenOrders/run.py kafka all
 ```
 
-`all` runs the server, MAF, and LangGraph in sequence. Each host uses the same
-compiled bundle and its own state directory. For a different broker, replace
-`kafka` in both the package name and command with `amqp`, `aws`, or `azure-storage`.
-See [provider options](/messaging/overview#choose-a-transport) or
-[run three replicas](/messaging/scaling).
+Each host gets its own inbox. To try another broker, replace `kafka` in both
+commands with `amqp`, `aws`, or `azure-storage`. The script selects a different
+[bindings file](https://github.com/danielgerlag/auto-org/tree/main/examples/EventDrivenOrders/bindings).
+The actor stays the same.

@@ -1,23 +1,20 @@
 # Amazon SQS and SNS
 
-`aws` reads from SQS queues and publishes to SQS queues or SNS topics.
-For SNS input, subscribe an SQS queue with `RawMessageDelivery=true` and allow the
-topic to send to it. The provider does not unwrap SNS notifications.
+**AutoOrg reads from SQS, not directly from SNS.** To receive events from a
+topic, subscribe a queue and allow the topic to send to it. Enable
+`RawMessageDelivery` on the subscription. Otherwise the actor's input map
+sees the SNS notification wrapper instead of your JSON.
 
 ## Prerequisites
 
-- The queues and topics must already exist. Each input requires an SQS redrive policy
-  with a dead-letter queue. The AWS SDK uses its standard credential chain, such as a workload role.
-- Embedded .NET hosts reference `src/messaging/AutoOrg.Messaging.Aws` and register
-  `AwsMessagingProviderFactory` from `AutoOrg.Messaging.Aws`. The appliance needs the
-  [trusted `aws` plugin](/server#distributing-trusted-messaging-plugins).
-- Python hosts discover `aws` through `autoorg.messaging`. From the repository root:
+[Install `aws`](/messaging/overview#install-the-provider). Create the queues
+and topics, then configure a dead-letter queue in each input queue's redrive
+policy. Without that policy the consumer won't start.
 
-```sh
-python -m pip install -e src/python/autoorg-core -e src/python/autoorg-messaging-aws
-```
+The AWS SDK uses its usual credentials, such as a workload role. Grant the
+host these permissions:
 
-| Resource | Required permissions |
+| Resource | Permissions |
 | --- | --- |
 | Input queue | `sqs:GetQueueUrl`, `sqs:GetQueueAttributes`, `sqs:ReceiveMessage`, `sqs:DeleteMessage` |
 | Dead-letter or output queue | `sqs:GetQueueUrl`, `sqs:SendMessage` |
@@ -25,8 +22,9 @@ python -m pip install -e src/python/autoorg-core -e src/python/autoorg-messaging
 
 ## Bindings
 
-The connection requires `region`. Each input requires `queue`. An output requires
-exactly one of `queue` or `topic_arn`. Queue values are same-account names, not URLs.
+This route reads the `orders` queue and publishes confirmations to SNS.
+Use the name of a queue in your account, not its URL. Replace the example
+ARN with your topic's ARN.
 
 ```toml
 [messaging.bus]
@@ -46,27 +44,40 @@ topic_arn = "arn:aws:sns:us-east-1:123456789012:confirmed"
 message = "OrderConfirmed"
 ```
 
-For an SQS output, replace `topic_arn` with `queue = "confirmed"`. FIFO destinations
-ending in `.fifo` require a nonempty `key`, for example `key = "envelope.correlation_id"`.
-The key sets `MessageGroupId`. The deduplication ID is the lowercase SHA-256 hex digest
-of the UTF-8 logical ID.
+To send to SQS instead, replace `topic_arn` with `queue = "confirmed"`.
+The [local Moto example](https://github.com/danielgerlag/auto-org/blob/main/examples/EventDrivenOrders/bindings/aws.toml)
+uses SQS for both results.
+
+For a `.fifo` destination, set a nonempty `key` on the output. For example,
+`key = "payload.order_id"` groups messages by order. The provider uses the
+key as `MessageGroupId` and the lowercase SHA-256 hex digest of the UTF-8
+output ID as `MessageDeduplicationId`.
 
 ## Attributes and delivery
 
-Bodies carry UTF-8 JSON. String and number attributes become string headers.
-Binary values use Base64. `metadata` includes SQS system attributes and `MessageId`.
+SQS carries UTF-8 JSON in the body. String and number attributes appear in
+`headers` as text, binary attributes as Base64. SQS system attributes and
+`MessageId` appear in `metadata`.
 
-Only trusted publishers should have access. The reserved attributes `autoorg-id` and
-`autoorg-key` set `metadata.id` and `metadata.key` instead of appearing as headers.
-Their fallbacks are SQS `MessageId` and `MessageGroupId`. Outputs allow ten attributes
-including the ID and optional key. AWS confirms publication with a message ID, not subscriber delivery.
+Two attributes have special meaning. Only let trusted producers set them.
 
-Each poll returns at most one message. The queue visibility timeout must exceed the
-longest admission because the provider does not renew it. `Accept` deletes the message.
-`Retry` or an admission exception leaves it for redelivery after visibility expires.
+| Reserved attribute | Mapping path | If absent |
+| --- | --- | --- |
+| `autoorg-id` | `metadata.id` | SQS `MessageId` |
+| `autoorg-key` | `metadata.key` | SQS `MessageGroupId`, if present |
 
-`Reject` copies the body and attributes to the policy's dead-letter queue before deleting
-the source. Without confirmation, the original remains for native redrive. Copy and
-delete are separate operations, so a crash can leave duplicate copies.
+Don't map those names as output headers. Of the ten available attributes,
+the provider uses one for the ID and another if you set a key. A successful
+publish means AWS returned a message ID, not that a subscriber processed it.
 
-[Mapping reference](/messaging) · [Local example](/messaging/getting-started) · [Scaling and reliability](/messaging/scaling)
+### When a message comes back
+
+The consumer fetches one message at a time. Set the queue's visibility timeout
+longer than the slowest inbox write. The provider doesn't extend it. After
+acceptance it deletes the message. A temporary failure leaves the message
+on the queue until it becomes visible again.
+
+On permanent rejection, the provider copies the body and attributes to the
+dead-letter queue. It deletes the original only after SQS confirms the copy.
+If the copy fails, SQS can still redrive the original. A crash between the
+copy and deletion can leave duplicates.
