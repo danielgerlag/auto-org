@@ -62,7 +62,7 @@ internal static class ScenarioEvidence
                     if (shadow && input["op"]!.ToString() == "submit") shadows++;
                     Normalize(step, ir, input, correlations, actors, shadows, mafVsLangGraph, paused, State);
                     if (input["op"]!.ToString() == "advance") elapsed += input["ms"]!.GetValue<int>();
-                    if (step["elapsedMs"]!.GetValue<long>() != elapsed)
+                    if (!JsonNode.DeepEquals(step["elapsedMs"], elapsed))
                         throw new InvalidDataException("Wrong virtual clock");
                     CheckHistory(request, step, positions, history);
                     CheckPrivateWrites(step, privateWrites);
@@ -154,7 +154,7 @@ internal static class ScenarioEvidence
         foreach (var batch in Rows(step, "actors").SelectMany(a => Rows(a, "pending_batches")))
         {
             var id = batch["batch_id"]!.ToString();
-            var count = batch["attempts"]!.GetValue<int>();
+            var count = BatchCount(batch, "attempts");
             var dead = batch["dead"]!.GetValue<bool>();
             if (attempts.GetValueOrDefault(id) == (count, dead)) continue;
             attempts[id] = (count, dead);
@@ -175,7 +175,7 @@ internal static class ScenarioEvidence
         var outputs = observations.Where(o => o["kind"]!.ToString() == "output").ToList();
         var effects = commits.Where(c => c["batch"] != null).SelectMany(c => Rows(c["batch"]!.AsObject(), "effects")).ToList();
         var outstanding = Rows(step, "actors").SelectMany(a => Rows(a, "pending_batches"))
-            .SelectMany(b => Rows(b, "effects").Skip(b["delivered_through"]!.GetValue<int>()))
+            .SelectMany(b => Rows(b, "effects").Skip(BatchCount(b, "delivered_through")))
             .ToList();
         var waiting = outstanding.Where(e => e["kind"]!.ToString() == "emit").Select(e => e["envelope"]!["envelope_id"]!.ToString()).ToHashSet();
         foreach (var effect in effects.Where(e => e["kind"]!.ToString() == "invoke_tool"))
@@ -322,7 +322,7 @@ internal static class ScenarioEvidence
             positions[(section, key)] = index + 1;
             var script = request[section]?[key]?.AsArray();
             var expected = script == null ? new JsonObject() : script[Math.Min(index, script.Count - 1)];
-            if (row["index"]!.GetValue<int>() != index || !JsonNode.DeepEquals(expected, row["answer"]))
+            if (!JsonNode.DeepEquals(row["index"], index) || !JsonNode.DeepEquals(expected, row["answer"]))
                 throw new InvalidDataException($"Invalid scripted answer for {section}.{key} at index {index}");
         }
 
@@ -378,7 +378,7 @@ internal static class ScenarioEvidence
             {
                 "object" => node is JsonObject,
                 "array" => node is JsonArray,
-                "int" => node is JsonValue n && (n.TryGetValue<long>(out _) || n.TryGetValue<int>(out _)),
+                "int" => node is JsonValue n && IsInteger(n),
                 "number" => node?.GetValueKind() == JsonValueKind.Number,
                 "bool" => node?.GetValueKind() is JsonValueKind.False or JsonValueKind.True,
                 "time" => node is JsonValue t && t.TryGetValue<DateTimeOffset>(out _),
@@ -386,6 +386,25 @@ internal static class ScenarioEvidence
             };
             if (!valid) throw new InvalidDataException($"Expected {field}");
         }
+    }
+
+    private static int BatchCount(JsonObject batch, string field)
+    {
+        // Require already verified integrality, including exponent and decimal spellings.
+        var value = batch[field]!.AsValue();
+        var count = value.TryGetValue<int>(out var integer) ? integer
+            : value.TryGetValue<long>(out var wide) ? wide : value.GetValue<decimal>();
+        if (count is < 0 or > int.MaxValue || field == "delivered_through" && count > batch["effects"]!.AsArray().Count)
+            throw new InvalidDataException($"Invalid batch {field}");
+        return (int)count;
+    }
+
+    private static bool IsInteger(JsonValue value)
+    {
+        if (value.TryGetValue<long>(out _) || value.TryGetValue<int>(out _)) return true;
+        // Decimal parsing can round. Confirm the integer against the original JSON token.
+        return value.TryGetValue<decimal>(out var number) && number is >= long.MinValue and <= long.MaxValue
+            && JsonNode.DeepEquals(value, (long)number);
     }
 
     private static IEnumerable<JsonObject> Rows(JsonObject row, string name)
@@ -762,7 +781,7 @@ internal static class ScenarioEvidence
         foreach (var row in Rows(step, "actors"))
         {
             Require(row, "schema_version:int actor_name key state:object pending_batches:array");
-            if (row["schema_version"]!.GetValue<int>() != 1) throw new InvalidDataException("Expected actor-v1");
+            if (!JsonNode.DeepEquals(row["schema_version"], 1)) throw new InvalidDataException("Expected actor-v1");
             string actor = row["actor_name"]!.ToString();
             stored.Add((actor, row["key"]!.ToString()));
             var state = row["state"]!.AsObject();
