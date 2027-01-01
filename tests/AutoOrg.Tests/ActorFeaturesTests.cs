@@ -402,9 +402,9 @@ public sealed class ActorFeaturesTests
             var grains = host.Services.GetRequiredService<IGrainFactory>();
             var actor = before.Spec.Actors.Single();
             var grain = OrleansOrgRouter.GetStatefulActor(grains, actor, "A");
-            Task<string> Submit(string msg) => OrleansOrgRouter.DeliverAsync(grains, actor, "A", new OrleansEnvelopeDto
+            Task<string> Submit(string msg, string? id = null) => OrleansOrgRouter.DeliverAsync(grains, actor, "A", new OrleansEnvelopeDto
             {
-                EnvelopeId = msg, CorrelationId = "corr", Sender = "Client", Target = "Desk", MsgType = msg,
+                EnvelopeId = id ?? msg, CorrelationId = "corr", Sender = "Client", Target = "Desk", MsgType = msg,
                 PayloadJson = new() { ["id"] = "\"A\"" }
             });
 
@@ -415,6 +415,8 @@ public sealed class ActorFeaturesTests
             try
             {
                 await Assert.ThrowsAsync<TimeoutException>(() => migration.WaitAsync(TimeSpan.FromMilliseconds(250)));
+                // The suspended tool may require this delivery before returning.
+                Assert.Equal("Committed", await Submit("Init", "nested").WaitAsync(TimeSpan.FromSeconds(3)));
             }
             finally { tool.ReleaseSlow.TrySetResult(); }
 

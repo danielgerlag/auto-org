@@ -2,7 +2,7 @@ namespace AutoOrg.Runtime;
 
 /// <summary>
 /// A stateful turn holds its registration across reentrant waits, even when it releases the state lock.
-/// An upgrade closes admission and drains these registrations before migrating any fields.
+/// An upgrade migrates only when admission is closed and no turns remain.
 /// </summary>
 internal sealed class ActorUpgradeGate
 {
@@ -23,28 +23,36 @@ internal sealed class ActorUpgradeGate
         return new Releaser(ExitTurn);
     }
 
-    /// <summary>Holds off new turns and waits for the running ones, until disposed.</summary>
-    public async Task<IDisposable> PauseTurnsAsync(CancellationToken ct)
+    /// <summary>Orleans callbacks can depend on another message to this grain. Let it enter
+    /// during the drain, then recheck for idle while holding the admission gate.</summary>
+    public async Task<IDisposable> PauseTurnsAsync(CancellationToken ct, bool admitWhileDraining = false)
     {
-        await _upgradeGate.WaitAsync(ct).ConfigureAwait(false);
-        try
+        while (true)
         {
-            Task? drained = null;
+            await _upgradeGate.WaitAsync(ct).ConfigureAwait(false);
+            Task drained;
             lock (_activeTurnsLock)
             {
-                if (_activeTurns > 0)
-                {
-                    _turnsDrained = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-                    drained = _turnsDrained.Task;
-                }
+                if (_activeTurns == 0) return new Releaser(() => _upgradeGate.Release());
+                _turnsDrained ??= new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+                drained = _turnsDrained.Task;
             }
-            if (drained is not null) await drained.WaitAsync(ct).ConfigureAwait(false);
-            return new Releaser(() => _upgradeGate.Release());
-        }
-        catch
-        {
-            _upgradeGate.Release();
-            throw;
+            if (admitWhileDraining)
+            {
+                _upgradeGate.Release();
+                await drained.WaitAsync(ct).ConfigureAwait(false);
+                continue;
+            }
+            try
+            {
+                await drained.WaitAsync(ct).ConfigureAwait(false);
+                return new Releaser(() => _upgradeGate.Release());
+            }
+            catch
+            {
+                _upgradeGate.Release();
+                throw;
+            }
         }
     }
 

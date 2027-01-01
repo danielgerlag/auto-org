@@ -378,7 +378,7 @@ public abstract class OrgActorGrainBase(
             throw new OrgBundleIntegrityException(admission.Refusal ?? "The bundle can't be read.");
 
         // Wait outside the state lock so suspended turns can reacquire it to commit.
-        using var paused = await _upgrades.PauseTurnsAsync(CancellationToken.None);
+        using var paused = await _upgrades.PauseTurnsAsync(CancellationToken.None, admitWhileDraining: true);
         var (actorName, entityKey) = ParseKey();
         // A rejected bundle still says how to read the state it left. It decides nothing else here.
         var current = _rejected is null ? _activeBundle : _rejected.Bundle
