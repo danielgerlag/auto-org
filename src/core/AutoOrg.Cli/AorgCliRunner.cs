@@ -29,6 +29,7 @@ public static class AorgCliRunner
         ["report"] = ReportCommand.Usage,
         ["prove"] = ProveCommand.Usage,
         ["discover"] = DiscoverCommand.Usage,
+        ["bindings"] = BindingsCommand.Usage,
         ["mutate"] = "aorg mutate <spec.aorg> [--verify <Name>] [--operators <op,op,...>] [--max-mutants N] [--max-states N] [--json] [--allow-survivors]\n  Test guards, decisions, approvals and committed actions against unchanged verify blocks.\n  Exits 1 for incomplete runs or surviving mutants (unless --allow-survivors).\n  Operators: " + string.Join(", ", SpecMutator.AllOperators),
         ["build"] = "aorg build <spec.aorg> [-o <bundle.orgir.json>] [--backend bfs|tlc|apalache|z3|induction] [--sign-key <key.pem>] [--strict] [--alethe-evidence] [--tlog <log-dir>] [--refine-domains]\n  Verify spec and emit a proof-carrying Plane 1 OrgBundle with a proof certificate (`dev_bfs` or `strict_formal`), DSSE-signed with --sign-key or AORG_PROOF_SIGNING_KEY.\n  --backend induction embeds checkable evidence for unbounded proofs (--alethe-evidence adds Carcara-checkable Alethe proofs; needs cvc5 and carcara).\n  --tlog appends the signed certificate to a local transparency log (see `aorg tlog`).",
         ["keygen"] = "aorg keygen [-o <prefix>] [--force]\n  Generate an ECDSA P-256 proof signing key pair (<prefix>.key.pem, <prefix>.pub.pem).",
@@ -61,6 +62,9 @@ public static class AorgCliRunner
 
     public static async Task<int> RunAsync(string[] args, TextWriter stdout, TextWriter stderr, CancellationToken ct = default)
     {
+        if (string.Equals(args.FirstOrDefault(a => a != "--no-color"), "bindings", StringComparison.OrdinalIgnoreCase))
+            return await RunCoreAsync(args, stdout, stderr, ct).ConfigureAwait(false);
+
         AutoOrgSelfUpdater.CleanupStaleBackup();
         FoundryModelDriver.Register();
         BedrockModelDriver.Register();
@@ -121,6 +125,7 @@ public static class AorgCliRunner
                 "fmt" => await CmdFormatAsync(rest, stdout, stderr, ct),
                 "verify" => await CmdVerifyAsync(rest, stdout, stderr, theme, errTheme, jsonFlag),
                 "report" => ReportCommand.Run(rest, stdout, stderr, theme, errTheme),
+                "bindings" => BindingsCommand.Run(rest, stdout),
                 "prove" or "discover" => CmdProof(cmd, rest, stdout, stderr, theme, errTheme, jsonFlag),
                 "mutate" => AorgMutateCommand.Run(rest, stdout, stderr, theme, errTheme),
                 "build" => await CmdBuildAsync(rest, stdout, stderr, theme, errTheme),
@@ -152,7 +157,7 @@ public static class AorgCliRunner
                 _ => UnknownCommand(cmd, stderr, errTheme)
             };
 
-            if (exitCode == 0 && theme.Enabled && !jsonFlag && cmd is not ("lsp" or "upgrade" or "update"))
+            if (exitCode == 0 && theme.Enabled && !jsonFlag && cmd is not ("bindings" or "lsp" or "upgrade" or "update"))
             {
                 var notice = AutoOrgSelfUpdater.CheckCachedUpdateNotice("aorg", CliTheme.Version);
                 if (!string.IsNullOrWhiteSpace(notice))
@@ -223,6 +228,8 @@ public static class AorgCliRunner
         w.WriteLine("      --impact re-checks the old guarantees on the new org and reports what becomes possible.");
         w.WriteLine();
         w.WriteLine(t.Bold("Run & Inspect"));
+        w.WriteLine(Cmd("bindings", BindingsCommand.Arguments));
+        w.WriteLine("      Test a messaging mapping offline with a JSON fixture.");
         w.WriteLine(Cmd("run", "<spec.aorg> [--bindings <toml>] [--tools-assembly <dll>] [--mock-tools] [--auto-approve]"));
         w.WriteLine("      Execute scenarios for any .aorg spec in the terminal.");
         w.WriteLine(Cmd("viz", "<spec.aorg> [--port 5179] [--bindings <toml>] [--tools-assembly <dll>] [--mock-tools] [--prove]"));
