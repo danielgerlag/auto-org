@@ -36,6 +36,9 @@ SAFEGUARD_INPUTS = {file for _, file, *_ in SAFEGUARDS} | {
 DOTNET = {"dotnet", "dotnet_examples", "snippets", "binaries"}
 SHARED_RUNTIME = DOTNET | {"python", "orleans", "persistence", "persistence_tla", "desktop", "windows_arm"}
 RULES = (
+    (("src/messaging/*", "tests/AutoOrg.Messaging.*.Tests/*",
+      "scripts/*package_server_plugin.py", "scripts/package_server_plugins.sh"), {"dotnet"}),
+    (("src/python/autoorg-messaging-*/*",), {"python"}),
     (("src/core/AutoOrg.Core/*", "src/core/AutoOrg.Runtime/*",
       "src/maf/AutoOrg.Runtime.Maf/*"), SHARED_RUNTIME),
     (("src/core/AutoOrg.Cli/*", "src/core/AutoOrg.Verify/*",
