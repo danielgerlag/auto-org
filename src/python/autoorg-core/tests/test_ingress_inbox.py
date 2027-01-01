@@ -585,6 +585,16 @@ def eventually(condition, what, timeout=10.0):
     assert condition(), f"timed out waiting for {what}"
 
 
+def test_invalid_id_is_refused_before_inbox_admission():
+    engine = FakeEngine()
+    engine.ir["messages"] = [{"name": "Ping", "fields": [{"name": "id", "typeName": "Id"}]}]
+    with IngressInbox(engine, InMemoryInboxStore(), ingress({"inbox": "on"})) as inbox:
+        with pytest.raises(IngressRejectedError) as error:
+            admit(inbox, "A-1", "")
+        assert (error.value.status_code, error.value.code) == (400, "invalid_payload")
+        assert not admit(inbox, "A-1", "K").duplicate
+
+
 def test_dispatcher_runs_lanes_in_fifo_order_one_at_a_time_and_lanes_in_parallel():
     order: dict[str, list[str]] = {}
     running: dict[str, int] = {}

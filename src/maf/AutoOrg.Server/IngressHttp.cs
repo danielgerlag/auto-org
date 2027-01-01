@@ -124,6 +124,13 @@ internal static class IngressHttp
             return new IngressRefusal(StatusCodes.Status403Forbidden, senderError);
         if (!ExternalIngressGuard.ValidateTarget(spec, env.Target, out var targetError))
             return new IngressRefusal(StatusCodes.Status404NotFound, targetError);
+        if (string.IsNullOrWhiteSpace(env.CorrelationId))
+            return new IngressRefusal(StatusCodes.Status400BadRequest, "Expected a nonempty correlation ID.", "invalid_payload");
+        try { OrgValueTypes.ValidateIngressPayload(spec, env.MsgType, env.Payload); }
+        catch (OrgValueTypeException ex)
+        {
+            return new IngressRefusal(StatusCodes.Status400BadRequest, ex.Message, "invalid_payload");
+        }
         return null;
     }
 

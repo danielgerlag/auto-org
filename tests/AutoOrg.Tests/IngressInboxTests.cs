@@ -1176,6 +1176,16 @@ public sealed partial class IngressInboxTests
         => await inbox.AdmitAsync(new IngressSubmission(new OrgEnvelope(id, $"c-{id}", "Client", "Keyed", "Ping", Id(key)), InboxEntryCodec.Sha256Hex(body), "pod"));
 
     [Fact]
+    public async Task InvalidIdIsRefusedBeforeInboxAdmission()
+    {
+        var engine = new FakeEngine(Bundle(LaneSource));
+        await using var inbox = new IngressInbox(engine, new InMemoryInboxStore(), new IngressBindingEntry(Inbox: "on"));
+        var error = await Assert.ThrowsAsync<IngressRejectedException>(() => Admit(inbox, "A-1", ""));
+        Assert.Equal((400, IngressRejectedException.InvalidPayload), (error.StatusCode, error.Code));
+        Assert.False((await Admit(inbox, "A-1", "K")).Duplicate);
+    }
+
+    [Fact]
     public async Task Dispatcher_RunsLanesInFifoOrder_OneAtATime_AndLanesInParallel()
     {
         var engine = new FakeEngine(Bundle(LaneSource));

@@ -72,6 +72,38 @@ public sealed class IngressHygieneTests
     }
 
     [Fact]
+    public async Task ApplianceIngressRejectsInvalidEnumAndEmptyIdentifiers()
+    {
+        var tmpDir = Directory.CreateTempSubdirectory("aorg-ingress-types-");
+        try
+        {
+            var specPath = Path.Combine(tmpDir.FullName, "org.aorg");
+            await File.WriteAllTextAsync(specPath, EchoSource.Replace("msg Ping(id: Id)",
+                "enum Priority { Low, High }\n  msg Ping(id: Id, priority: Priority)"));
+            var tomlPath = Path.Combine(tmpDir.FullName, "aorg.toml");
+            const string secret = "test-ingress";
+            await File.WriteAllTextAsync(tomlPath, $"[server]\ningress_hmac_secret = \"{secret}\"");
+            var port = GetFreePort();
+            await using var srv = await ApplianceHostBuilder.BuildAsync(new AutoOrgServerOptions
+            {
+                SpecPath = specPath, BindingsPath = tomlPath, BindHost = "127.0.0.1", Port = port
+            });
+            await srv.App.StartAsync();
+            using var http = new HttpClient { BaseAddress = new Uri($"http://127.0.0.1:{port}") };
+            foreach (var (id, priority) in new[] { ("K", "low"), ("K", "Other"), ("", "Low"), (null, "High") })
+            {
+                var body = JsonSerializer.Serialize(new { sender = "Client", payload = new { id, priority } });
+                using var req = Signed("/v1/ingress/Echo/Ping", body, secret, NowTs());
+                using var resp = await http.SendAsync(req);
+                Assert.Equal(HttpStatusCode.BadRequest, resp.StatusCode);
+                Assert.Contains("invalid_payload", await resp.Content.ReadAsStringAsync());
+            }
+            await srv.App.StopAsync();
+        }
+        finally { tmpDir.Delete(recursive: true); }
+    }
+
+    [Fact]
     public async Task ApplianceIngress_404sUnknownAndExternalTargets_AndDedupsAKeylessSignedReplay()
     {
         var tmpDir = Path.Combine(Path.GetTempPath(), $"aorg-hygiene-{Guid.NewGuid():N}");

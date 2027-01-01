@@ -242,10 +242,15 @@ public sealed class IngressInbox : IAsyncDisposable
     {
         var env = submission.Envelope;
         // A payload its declared types can't hold (e.g. an Int beyond int32) is the client's error: refuse it before it is queued.
-        var msgDecl = _engine.ActiveBundle.Spec.Messages.FirstOrDefault(m => m.Name == env.MsgType);
+        var spec = _engine.ActiveBundle.Spec;
+        var msgDecl = spec.Messages.FirstOrDefault(m => m.Name == env.MsgType);
         if (msgDecl is not null)
         {
-            try { env = env with { Payload = OrgValueTypes.CoercePayload(env.Payload, msgDecl) }; }
+            try
+            {
+                OrgValueTypes.ValidateIngressPayload(spec, env.MsgType, env.Payload);
+                env = env with { Payload = OrgValueTypes.CoercePayload(env.Payload, msgDecl) };
+            }
             catch (OrgValueTypeException ex)
             {
                 activity?.SetTag("org.ingress.decision", "rejected");
