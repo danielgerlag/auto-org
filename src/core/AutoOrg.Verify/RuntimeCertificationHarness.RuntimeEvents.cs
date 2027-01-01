@@ -184,7 +184,7 @@ public static partial class RuntimeCertificationHarness
             "OUTBOX_IRREVERSIBLE_CALL", "AGENT_EMIT", "AGENT_RUN", "EXTERNAL_OUT", "BUNDLE_HOT_SWAPPED"
         ];
         var missing = names.Where(n => answered.Count(n) == 0).ToList();
-        bool recorded = answered.Acknowledged && missing.Count == 0 && answered.Answers(1, "Helper")
+        bool recorded = answered.Acknowledged && missing.Count == 0 && answered.Answers("EV", 1, "Helper")
             && answered.ToolCalls.Count == 2 && answered.ToolCalls.Any(c => c["op"]?.ToString() == "find")
             && answered.ToolCalls.Any(c => c["op"]?.ToString() == "note" && !string.IsNullOrWhiteSpace(c["idempotencyKey"]?.GetValue<string>()));
         checks.Add(new("15.5", "Flight events use the canonical names and match the tool calls and output", recorded,
@@ -288,15 +288,15 @@ public static partial class RuntimeCertificationHarness
                 && batch["dead"]?.GetValue<bool>() == dead && batch["attempts"]?.GetValue<int>() == 1
                 && batch["deliveredThrough"]?.GetValue<int>() == delivered;
 
-        public bool Answers(int count, params string[] senders) => Outputs.Count == count && Outputs.All(o =>
-            o["correlationId"]?.ToString() == "EV" && o["msgType"]?.ToString() == "Answer"
+        public bool Answers(string correlation, int count, params string[] senders) => Outputs.Count == count && Outputs.All(o =>
+            o["correlationId"]?.ToString() == correlation && o["msgType"]?.ToString() == "Answer"
             && !string.IsNullOrEmpty(o["envelopeId"]?.ToString()) && senders.Contains(o["sender"]?.ToString())
             && o["payload"]?["id"]?.ToString() == "A" && o["payload"]?["text"]?.ToString() == "ok");
 
         public bool ReplayedAnswers(params string[] senders)
         {
             var first = Outputs.Take(senders.Length).ToList();
-            return Answers(2 * senders.Length, senders) && first.Select(o => o["sender"]?.ToString()).SequenceEqual(senders)
+            return Answers("EV", 2 * senders.Length, senders) && first.Select(o => o["sender"]?.ToString()).SequenceEqual(senders)
                 && first.Select(o => o["envelopeId"]?.ToString()).Distinct().Count() == senders.Length
                 && first.Zip(Outputs.Skip(senders.Length), JsonNode.DeepEquals).All(same => same);
         }

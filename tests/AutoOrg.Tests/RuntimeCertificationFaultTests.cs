@@ -139,6 +139,8 @@ public sealed class RuntimeCertificationFaultTests
     [InlineData("wrong-egress", "6.6", "UNKNOWN_SANDBOX_PROFILE")]
     [InlineData("unsigned-ingress", "7.1", "INVALID_SIGNATURE")]
     [InlineData("unsigned-role", "7.3", "INVALID_SIGNATURE")]
+    [InlineData("lost-answer", "10.1", "outputs=[]")]
+    [InlineData("extra-answer", "10.1", "unexpected-answer")]
     [InlineData("wrong-schema", "12.3", "UNKNOWN_TARGET")]
     [InlineData("wrong-backoff", "13.1", "DELIVERY_WINDOW")]
     [InlineData("wrong-jail", "14.2", "NOT_FOUND")]
@@ -275,6 +277,15 @@ public sealed class RuntimeCertificationFaultTests
                 case "unsigned-ingress" when r.Rejected("INVALID_SIGNATURE") && p["mode"]?.ToString() == "ingress":
                 case "unsigned-role" when r.Rejected("INVALID_SIGNATURE") && p["mode"]?.ToString() == "role_task":
                     return new(true, new JsonObject { ["valid"] = true });
+                case "lost-answer" when op == "budget_test":
+                    result!["outputs"]!.AsArray().Clear();
+                    break;
+                case "extra-answer" when op == "budget_test":
+                    var outputs = result!["outputs"]!.AsArray();
+                    var extra = outputs[0]!.DeepClone();
+                    extra["envelopeId"] = "unexpected-answer";
+                    outputs.Add(extra);
+                    break;
                 case "wrong-schema" when r.Rejected("UNKNOWN_INBOX_SCHEMA"):
                     return r with { ErrorCode = "UNKNOWN_TARGET" };
                 case "wrong-backoff" when r.Rejected("DELIVERY_BACKOFF"):

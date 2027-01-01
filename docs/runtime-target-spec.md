@@ -351,6 +351,7 @@ The following tests instead change an input or the adapter's **answer**. They ch
 | 2.5, 4.2, 5.5, 8.2, 9.2 | Malformed later field in a shared response; completed checks must stand and only the remaining checks are skipped |
 | 2.1, 2.5, 2.6, 2.7, 4.1 | Unsupported instead of ACL denial, missing execution keys, forgotten processed IDs, wrong contract error, lost recovery key |
 | 3.3, 5.3 | Remove the recorded read or write denial |
+| 10.1 | Drop the permitted model answer or return a second one after token exhaustion |
 | 6.6, 12.3, 13.1, 14.2 | Wrong reason for invalid egress, unknown schema, invalid backoff or path escape |
 
 No targeted mutation yet: 1.1–1.6, 1.8–1.10, 2.2–2.4, 2.8, 3.2, 3.4, 5.1–5.2, 6.1–6.5, 7.2, 7.2b, 7.4, 8.4, 9.1, 10.2–10.3, 11.1–11.6, 11.8–11.13, 12.1–12.2, 12.4–12.7, 13.2–13.3, 13.5–13.10, 13.13–13.14, 14.0–14.1, 14.3–14.11, 15.2, 15.7, 15.9 and 15.11–15.12.
