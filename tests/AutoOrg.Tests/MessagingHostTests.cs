@@ -243,6 +243,7 @@ public sealed class MessagingHostTests : IDisposable
         OrgFabricEngine Engine() => new(host, _bundle, ProofPolicy.DevBfs, config, [], new AutoRespondRoleTaskHandler(),
             timeProvider: clock);
         var warnings = new List<string>();
+        host.Warning += _ => throw new InvalidOperationException("broken logger");
         host.Warning += warnings.Add;
         factory.Instance.Fail = true;
         await using (var engine = Engine())

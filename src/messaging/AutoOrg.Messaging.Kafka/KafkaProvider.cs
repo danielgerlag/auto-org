@@ -291,6 +291,8 @@ internal sealed class KafkaProvider(string servers, Action<string> warn,
             {
                 BootstrapServers = servers, EnableIdempotence = true, Acks = Acks.All, MessageTimeoutMs = 30000
             }).Build();
+            // Shutdown can begin while waiting for the lock or constructing the producer.
+            linked.Token.ThrowIfCancellationRequested();
             pending = producer.ProduceAsync(topic, new Message<byte[], byte[]>
             {
                 Key = message.Key == null ? null! : Utf8.GetBytes(message.Key),

@@ -9,6 +9,16 @@ public sealed class MessagingHost : IAsyncDisposable
     public MessagingBindings Bindings { get; }
 
     public event Action<string>? Warning;
+    private void Warn(string message)
+    {
+        if (Warning is not { } handlers) return;
+        foreach (var handler in Delegate.EnumerateInvocationList(handlers))
+        {
+            try { handler(message); }
+            catch (Exception) { /* A logging failure must not change delivery or retry semantics. */ }
+        }
+    }
+
     public CancellationToken ApplicationStopping { get; set; }
 
     private readonly string _org;
@@ -40,7 +50,7 @@ public sealed class MessagingHost : IAsyncDisposable
                 factory.Validate(connection,
                     bindings.Inputs.Values.Where(i => i.Connection == connection.Name),
                     bindings.Outputs.Values.Where(o => o.Connection == connection.Name));
-                host._providers.Add(connection.Name, factory.Create(connection, message => host.Warning?.Invoke(message)));
+                host._providers.Add(connection.Name, factory.Create(connection, host.Warn));
             }
             return host;
         }
@@ -130,7 +140,7 @@ public sealed class MessagingHost : IAsyncDisposable
                 var detail = ex.Message.AsSpan();
                 var end = detail.IndexOfAny('\r', '\n');
                 if (end >= 0) detail = detail[..end];
-                Warning?.Invoke($"{failure.Message} {detail[..Math.Min(512, detail.Length)]}");
+                Warn($"{failure.Message} {detail[..Math.Min(512, detail.Length)]}");
                 throw failure;
             }
         }
