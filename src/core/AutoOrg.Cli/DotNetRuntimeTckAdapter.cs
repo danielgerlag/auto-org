@@ -1234,15 +1234,10 @@ public sealed class DotNetRuntimeTckAdapter : IRuntimeTckAdapter
             WrittenActors.Add(actorName);
             return inner.RecordClaimedBatchFailureAsync(actorName, key, batchId, owner, failure, ct);
         }
-        public Task<bool> RequeueClaimedBatchAsync(string actorName, string key, string batchId, string owner, bool dead, bool restartWindow, CancellationToken ct = default)
+        public Task<bool> RequeueClaimedBatchAsync(string actorName, string key, string batchId, string owner, bool dead, bool restartWindow, int deliveredThrough, CancellationToken ct = default)
         {
             WrittenActors.Add(actorName);
-            return inner.RequeueClaimedBatchAsync(actorName, key, batchId, owner, dead, restartWindow, ct);
-        }
-        public Task<bool> DiscardDeadBatchAsync(string actorName, string key, string batchId, CancellationToken ct = default)
-        {
-            WrittenActors.Add(actorName);
-            return inner.DiscardDeadBatchAsync(actorName, key, batchId, ct);
+            return inner.RequeueClaimedBatchAsync(actorName, key, batchId, owner, dead, restartWindow, deliveredThrough, ct);
         }
         public Task<bool> TryClaimBatchAsync(string actorName, string key, string batchId, string owner, TimeSpan lease, CancellationToken ct = default)
             => inner.TryClaimBatchAsync(actorName, key, batchId, owner, lease, ct);
