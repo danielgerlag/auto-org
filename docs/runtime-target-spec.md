@@ -249,7 +249,7 @@ Every runtime records the same event names and JSON fields, so Mission Control a
 Record decisions when made. For local delivery, `ACTOR_TURN` and `AGENT_RUN` follow in-turn actions and precede consequences of the result. In particular:
 
 * Record `AGENT_EMIT` and any hop-limit drop at the emit call, before `AGENT_RUN`. Store the original emits for redelivery and apply the limit again on replay, without rerunning the model.
-* When an agent with output routes finishes normally without emitting, record `AGENT_RUN` then `MAX_TURNS_ESCALATE` with reason `AgentDidNotEmit`. This is distinct from explicit escalation and from model failure.
+* When an agent with output routes finishes normally without emitting, record `AGENT_RUN` then `MAX_TURNS_ESCALATE` with reason `AgentDidNotEmit`. A hard cap instead reports its actual reason after `AGENT_RUN`, even if the agent already emitted. Deliver those messages. This is distinct from explicit escalation and from model failure.
 * Report a correlation budget crossed by model usage at turn settlement before `AGENT_RUN` or `AGENT_ERROR`, unless already reported by that turn's tool. Record each later denial too. Include the operation in a tool refusal. Retry diagnostics retain fractional seconds for subsecond deadlines.
 
 The engine's escalation list answers **which** escalations occurred: distinct strings in first-seen order. Use the flight log for **how often**; repeated reports are not suppressed.

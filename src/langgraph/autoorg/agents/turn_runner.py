@@ -14,7 +14,7 @@ import uuid
 from langgraph.errors import GraphBubbleUp
 
 from autoorg_core.bindings import ModelTierEntry, OrgBindingsConfig, SandboxProfileEntry
-from autoorg_core.budget import model_cost_usd
+from autoorg_core.budget import BudgetSnapshot, model_cost_usd
 from autoorg_core.ingress_inbox import InboxOutcome
 from autoorg_core.kernel import OrgAclDeniedError, OrgContractViolationError
 from autoorg_core.sandbox import ActiveCallerSandbox
@@ -56,6 +56,7 @@ class _Turn:
     models: ModelCaller
     compaction: ThreadCompaction
     usage: TokenUsage = field(default_factory=TokenUsage)
+    breach: BudgetSnapshot | None = None
     run: ModelRun = ModelRun()
     error: Exception | None = None
 
@@ -138,11 +139,11 @@ class AgentTurnRunner:
                     if before_turn is not None:
                         before_turn()
                     self._run_and_save(turn, thread)
-            if not turn.use.budget_breach_recorded:
-                self._budget.authorize(corr_id)
+            if turn.breach is not None and not turn.use.budget_breach_recorded:
+                self._budget.report_model_breach(turn.breach)
             self._record_run(turn, int((time.monotonic() - started) * 1000))
             escalation = self._settle(turn, span, retries_failed_turn)
-        if escalation and not turn.use.emitted:
+        if escalation:
             self._record_escalation(f"{activation.agent['escalatesToRole']}:{corr_id}:{escalation}")
         return AgentTurnResult(turn.use.emitted, escalation)
 
@@ -264,14 +265,12 @@ class AgentTurnRunner:
             on_usage=partial(self._record_usage, turn),
         ))
         reason = result.escalation_reason
-        if reason is not None:
-            record_harness_escalation(activation, self._record_flight, reason)
         return ModelRun(result.text, reason is not None or (not turn.use.emitted and bool(activation.agent["emits"])), reason or "")
 
     def _record_usage(self, turn: _Turn, input_tokens: int, output_tokens: int) -> None:
         turn.usage.add(input_tokens, output_tokens)
         if input_tokens > 0 or output_tokens > 0:
-            self._budget.record_model_usage(
+            turn.breach = self._budget.record_model_usage(
                 turn.activation.correlation_id, turn.activation.agent["modelTier"], input_tokens, output_tokens)
 
     @staticmethod
@@ -316,12 +315,11 @@ class AgentTurnRunner:
     def _settle(self, turn: _Turn, span: Any, retries_failed_turn: bool) -> str | None:
         """Returns why the turn escalates, if it does. Raises its error when the caller can safely retry it."""
         if turn.error is None:
-            if turn.run.escalated and not turn.run.cap_reason:
-                self._record_flight(turn.activation.correlation_id, f"Harness:{turn.activation.agent_name}",
-                                    "MAX_TURNS_ESCALATE", "Deterministic harness escalation (AgentDidNotEmit) -> "
-                                    + turn.activation.agent["escalatesToRole"])
-                return "AgentDidNotEmit"
-            return "AgentEscalated" if turn.run.escalated else None
+            if not turn.run.escalated:
+                return None
+            reason = turn.run.cap_reason or "AgentDidNotEmit"
+            record_harness_escalation(turn.activation, self._record_flight, reason)
+            return reason
         activation = turn.activation
         _log.error("Agent %s (%s) failed on %s [corr=%s]: %s", activation.agent_name, turn.tier.deployment,
                    activation.msg_type, activation.correlation_id, summarize_error(turn.error))

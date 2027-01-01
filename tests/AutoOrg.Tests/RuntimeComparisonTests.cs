@@ -40,12 +40,30 @@ public sealed class RuntimeComparisonTests
                 var copy = new TckResponse(true, result.Result!.DeepClone().AsObject());
                 var steps = copy.Result!["steps"]!.AsArray();
                 if (index == 45) steps[0]!["shadow"]!.AsArray().Clear();
+                else if (index == 43)
+                {
+                    foreach (var step in steps)
+                    {
+                        var observations = step!["observations"]!.AsArray();
+                        var events = step["events"]!.AsArray();
+                        foreach (var commit in observations.Where(o => o!["kind"]!.ToString() == "commit").ToList())
+                            observations.Remove(commit);
+                        foreach (var turn in events.Where(e => e!["eventKind"]!.ToString() == "ACTOR_TURN").ToList())
+                            events.Remove(turn);
+                        step["actors"]!.AsArray().Clear();
+                    }
+                }
                 else if (index == 53) steps[0]!["memory"]!.AsObject().Remove("Notes");
                 else if (index == 51) steps[0]!["observations"]!.AsArray().Last()!.AsObject().Remove("taskId");
                 else if (index == 41)
                 {
                     var calls = steps[0]!["observations"]!.AsArray();
-                    calls.Remove(calls.First(r => r!["kind"]!.ToString() == "model"));
+                    var model = calls.First(r => r!["kind"]!.ToString() == "model")!;
+                    model["instructions"] = "Wrong directive";
+                    Assert.EndsWith(".instructions", ScenarioEvidence.Compare(request, result, copy, mafVsLangGraph: true)!.Field);
+                    model["answer"] = new JsonObject();
+                    Assert.Throws<InvalidDataException>(() => ScenarioEvidence.Compare(request, copy, copy));
+                    calls.Remove(model);
                 }
                 else return steps;
                 Assert.Throws<InvalidDataException>(() => ScenarioEvidence.Compare(request, copy, copy, sample.Sidecars != null));
@@ -54,6 +72,14 @@ public sealed class RuntimeComparisonTests
             static string[] Events(JsonNode? step) => step!["events"]!.AsArray().Select(e => e!["eventKind"]!.ToString()).ToArray();
             var hops = await Run(41);
             Assert.Equal(["AGENT_EMIT", "DELIVERY_MAX_HOPS_EXCEEDED", "AGENT_RUN"], Events(hops[0])[^3..]);
+            var capped = ComparisonCase.Generate(42, 72);
+            capped.Inputs["models"]!["local"] = new JsonArray(new JsonObject { ["inputTokens"] = 250001 });
+            var cappedRequest = capped.Request(dir.FullName, capped.Manifest());
+            var cappedResult = await runtime.InvokeAsync("run_scenario", cappedRequest);
+            Assert.True(cappedResult.Ok, cappedResult.Describe());
+            var cap = cappedResult.Result!["steps"]![0]!;
+            Assert.Equal(["AGENT_RUN", "MAX_TURNS_ESCALATE"], Events(cap)[^2..]);
+            Assert.Equal("Lead:C:exceeded hard token budget=250000 (used=250001)", Assert.Single(cap["escalations"]!.AsArray())!.ToString());
             var noEmit = await Run(72);
             Assert.Equal(["AGENT_RUN", "MAX_TURNS_ESCALATE"], Events(noEmit[0])[^2..]);
             Assert.Equal("Lead:C:AgentDidNotEmit", Assert.Single(noEmit[0]!["escalations"]!.AsArray())!.ToString());

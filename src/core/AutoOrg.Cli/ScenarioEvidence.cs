@@ -19,8 +19,10 @@ internal static class ScenarioEvidence
             var correlations = new HashSet<string>();
             var actors = new HashSet<(string, string)>();
             var paused = new Dictionary<string, string>();
+            var positions = new Dictionary<(string, string), int>();
             var ir = request["bundle"]!["ir"]!;
             int shadows = 0;
+            long elapsed = 0;
             for (int i = 0; i < copy.Count; i++)
             {
                 try
@@ -31,6 +33,10 @@ internal static class ScenarioEvidence
                     if (input["bundle"] is { } bundle) ir = bundle["ir"]!;
                     if (shadow && input["op"]!.ToString() == "submit") shadows++;
                     Normalize(step, ir, input, correlations, actors, shadows, mafVsLangGraph, paused);
+                    if (input["op"]!.ToString() == "advance") elapsed += input["ms"]!.GetValue<int>();
+                    if (step["elapsedMs"]!.GetValue<long>() != elapsed)
+                        throw new InvalidDataException("Wrong virtual clock");
+                    CheckScripts(step, request, positions);
                 }
                 catch (Exception ex) when (ex is InvalidDataException or InvalidOperationException or ArgumentException or FormatException)
                 {
@@ -45,6 +51,29 @@ internal static class ScenarioEvidence
         for (int i = 0; i < a.Count; i++)
             if (Diff(i, "", a[i], b[i]) is { } d) return d;
         return null;
+    }
+
+    private static void CheckScripts(JsonObject step, JsonObject request, Dictionary<(string, string), int> positions)
+    {
+        foreach (var row in Rows(step, "observations"))
+        {
+            var (section, key) = row["kind"]!.ToString() switch
+            {
+                "tool" => ("tools", $"{row["tool"]}.{row["op"]}"),
+                "model" => ("models", row["deployment"]!.ToString()),
+                "role" => ("roles", row["task"]!.ToString()),
+                "extern" => ("externs", row["name"]!.ToString()),
+                "judge" => ("judges", row["name"]!.ToString()),
+                _ => (null, null)
+            };
+            if (section == null || key == null) continue;
+            var index = positions.GetValueOrDefault((section, key));
+            positions[(section, key)] = index + 1;
+            var script = request[section]?[key]?.AsArray();
+            var expected = script == null ? new JsonObject() : script[Math.Min(index, script.Count - 1)];
+            if (row["index"]!.GetValue<int>() != index || !JsonNode.DeepEquals(row["answer"], expected))
+                throw new InvalidDataException($"Missing or incorrect scripted response {section}.{key}[{index}]");
+        }
     }
 
     private static void Require(JsonObject row, string fields)
@@ -289,7 +318,29 @@ internal static class ScenarioEvidence
             throw new InvalidDataException("Missing or unexpected ingress event");
         if (ir["actors"]!.AsArray().Any(a => a!["isStateless"]!.GetValue<bool>()))
             CheckActorTrace(step, ir, input, events, paused.Count);
+        else if (submit)
+            CheckStatefulIngress(step, ir, input["envelope"]!, events);
         CheckCalls(step, input, events, paused);
+    }
+
+    private static void CheckStatefulIngress(JsonObject step, JsonNode ir, JsonNode envelope, List<JsonObject> events)
+    {
+        // Advanced programs use fresh ingress IDs, unguarded entry handlers and no paused pre-commit work.
+        var target = envelope["target"]!.ToString();
+        var correlation = envelope["correlationId"]!.ToString();
+        var observations = Rows(step, "observations").ToList();
+        if (ir["actors"]!.AsArray().Any(a => a!["name"]!.ToString() == target))
+        {
+            var key = envelope["payload"]!["id"]!.ToString();
+            if (observations.Count(o => o["kind"]!.ToString() == "commit" && o["actorName"]!.ToString() == target
+                    && o["key"]!.ToString() == key && o["correlationId"]!.ToString() == correlation
+                    && o["envelopeId"]!.ToString() == envelope["envelopeId"]!.ToString()) != 1)
+                throw new InvalidDataException($"Missing or duplicate stateful ingress commit for {target}[{key}]");
+        }
+        else if (!observations.Any(o => o["kind"]!.ToString() == "model" && o["agent"]!.ToString() == target
+                     && o["correlationId"]!.ToString() == correlation)
+                 && !events.Any(e => e["eventKind"]!.ToString() == "BUDGET_EXCEEDED" && e["correlationId"]!.ToString() == correlation))
+            throw new InvalidDataException($"Missing agent ingress outcome for {target}");
     }
 
     private static void CheckActorTrace(JsonObject step, JsonNode ir, JsonNode input, List<JsonObject> events, int previouslyPaused)

@@ -55,16 +55,17 @@ class EmitTools:
             coerced = coerce_payload(messages, msg_type, coerced)
         except OrgValueTypeError as exc:
             return self._reject(activation, msg_type, target, f"Rejected: {exc}")
-        turn.use.emitted.append({
+        message = {
             "envelope_id": self._next_envelope_id(turn),
             "sender": activation.agent_name,
             "target": target,
             "msg_type": msg_type,
             "payload": coerced,
-        })
+        }
+        turn.use.emitted.append(message)
         self._record_flight(activation.correlation_id, f"Agent:{activation.agent_name}", "AGENT_EMIT", f"{msg_type} -> {target}")
         if activation.on_emit is not None:
-            activation.on_emit(turn.use.emitted[-1])
+            activation.on_emit(message)
         return f"Queued {msg_type} -> {target}"
 
     def _reject(self, activation: AgentActivation, msg_type: str, target: str, reason: str) -> str:

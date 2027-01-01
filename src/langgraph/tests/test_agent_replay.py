@@ -162,6 +162,30 @@ def threads(request, tmp_path):
 
 
 @pytest.mark.usefixtures("retries_without_waiting")
+def test_replayed_agent_emit_rechecks_hop_limit_without_rerunning_model(start, build, threads):
+    law = build(SOURCE.replace("actor Inbox[id: Id] {", "actor Receiver[id: Id] {")
+                .replace("agent Helper[id] {", """
+agent Inbox {
+  model "m" turns 3
+  receives Answer
+  escalates Lead
+  "Read."
+}
+agent Helper[id] {"""))
+    CrashingThreads(threads, 1)
+    model = Model()
+    engine = start(model, law=law, threads='[threads]\nbackend = "crashing-test"\n[delivery]\nmax_hops = 1')
+    with pytest.raises(OSError, match="process stopped"):
+        _ask(engine)
+    engine.recover_pending_outboxes()
+    assert len(model.requests) == 2
+    assert _kinds(engine).count("AGENT_EMIT") == 1
+    assert _kinds(engine).count("AGENT_DUPLICATE_IGNORED") == 1
+    assert _kinds(engine).count("DELIVERY_MAX_HOPS_EXCEEDED") == 2
+    assert not _pending(engine)
+
+
+@pytest.mark.usefixtures("retries_without_waiting")
 def test_a_crash_between_the_conversation_and_the_processed_list_keeps_the_turn(start, threads):
     CrashingThreads(threads, 1)
     model, binding = Model(), '[threads]\nbackend = "crashing-test"'

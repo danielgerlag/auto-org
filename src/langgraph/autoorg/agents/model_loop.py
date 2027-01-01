@@ -158,8 +158,6 @@ class ModelLoop:
             return f"ERROR: tool call '{call.get('name')}' failed: {exc}"
 
     def _escalate(self, state: _State) -> dict[str, Any]:
-        if state["escalation_reason"]:
-            record_harness_escalation(self._activation, self._record_flight, state["escalation_reason"])
         return {"escalated": True}
 
     def _after_model(self, state: _State) -> str:
@@ -191,4 +189,4 @@ def record_tool_error(
 
 def record_harness_escalation(activation: AgentActivation, record_flight: Callable[..., None], reason: str) -> None:
     record_flight(activation.correlation_id, f"Harness:{activation.agent_name}", "MAX_TURNS_ESCALATE",
-                  f"{reason} -> {activation.agent['escalatesToRole']}")
+                  f"Deterministic harness escalation ({reason}) -> {activation.agent['escalatesToRole']}")
