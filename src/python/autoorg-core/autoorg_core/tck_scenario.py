@@ -277,4 +277,5 @@ def run_scenario(p: dict[str, Any], engine_factory: Callable[..., Any]) -> dict[
         run.engine = engine
         engine.on_actor_committed = run.committed
         engine.outbox_retry = replace(engine.outbox_retry, jitter=False)
+        engine.internal_delivery.automatic_deferred_retries = False
         return run.play(pool)

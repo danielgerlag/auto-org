@@ -186,6 +186,7 @@ public partial class DotNetRuntimeTckAdapter
                 this, this, timeProvider: this, modelDrivers: providers.Distinct(StringComparer.OrdinalIgnoreCase).Select(n => new Driver(this, n)))
                 { OnErrorLog = _ => { } };
             engine.OutboxRetry = engine.OutboxRetry with { Jitter = false };
+            engine.InternalDelivery.AutomaticDeferredRetries = false;
             engine.OnExternalOutput += o => Observe("output", new { o.EnvelopeId, o.RootEnvelopeId, o.CorrelationId, o.Sender, o.MsgType, o.Payload });
             engine.OnActorCommitted = (env, entry) => Observe("commit", new
             {

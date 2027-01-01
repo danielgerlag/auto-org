@@ -96,6 +96,18 @@ public sealed class RuntimeScenarioTests
             Assert.Equal(1, Count(results[4]));
             Assert.Contains(results[4]!["events"]!.AsArray(), e => e!["eventKind"]!.ToString() == "ACTOR_DEDUP");
 
+            results = await Run(delivery, [Submit("Desk", "Start", "a"), Submit("Desk", "Start", "b"),
+                new JsonObject { ["op"] = "resume", ["name"] = "held" },
+                new JsonObject { ["op"] = "advance", ["ms"] = 1000 }, new JsonObject { ["op"] = "retry" }],
+                """{"tools":{"Second.save":[{"pause":"held"},{}]}}""");
+            Order(results[0], "commit", "tool");
+            Order(results[1], "commit");
+            Order(results[2], "output", "tool");
+            Order(results[3]);
+            Assert.Single(Actor(results[3])["pending_batches"]!.AsArray());
+            Order(results[4], "tool", "output", "tool");
+            Assert.Empty(Actor(results[4])["pending_batches"]!.AsArray());
+
             results = await Run(delivery, [Submit("Desk", "Start", "a"), new JsonObject { ["op"] = "advance", ["ms"] = 1000 }, new JsonObject { ["op"] = "retry" },
                 new JsonObject { ["op"] = "hotSwap", ["bundle"] = Bundle(delivery.Replace("Desk", "NewDesk")) }],
                 """{"tools":{"First.save":[{"failure":"unknown"},{"failure":"permanent"}]}}""");
