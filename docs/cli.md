@@ -69,6 +69,71 @@ Use `aorg ui [--connect <origin>]... [--config fleet.json] [--port 5180]` for a 
 
 `aorg deploy aws` uses the AWS SDK for .NET credential chain (`--profile`, `--region`, or the environment). `aorg deploy azure` uses `Azure.Identity.DefaultAzureCredential` (`az login`, Managed Identity, or service principal env vars). `aorg deploy gcp` uses Google application default credentials (`gcloud auth application-default login` or `GOOGLE_APPLICATION_CREDENTIALS`) and a local `terraform`. All three mask secret parameters as `***` and require an explicit client IPv4 CIDR (`--allowed-cidr`) because `admin_api_key` does not authenticate `POST /v1/ingress`. `aorg deploy kubernetes` uses your kubeconfig and keeps the service `ClusterIP` unless you add an Ingress or a LoadBalancer, which needs `--allowed-cidr`. Hosting details are in [Deploying to AWS](./deploy-aws.md), [Deploying to Azure](./deploy-azure.md), [Deploying to Google Cloud](./deploy-gcp.md), and [Deploying to Kubernetes](./deploy-kubernetes.md).
 
+### Test a messaging binding offline
+
+Use `aorg bindings test` to preview one named input or output without installing a provider, connecting to a broker, running actors, or publishing messages. Pass the `.aorg` source or a `.orgir.json` bundle accepted under the development proof policy. Remote imports must already be cached. The command reads the bindings file as written, without loading `.env` or expanding environment variables.
+
+```bash
+aorg bindings test meter.aorg --input readings --bindings bus.toml --fixture incoming.json
+aorg bindings test meter.orgir.json --output events --bindings bus.toml --fixture outgoing.json
+```
+
+For example, given a `Meter` actor that accepts `Reading(id: Id, value: Int)` from `Client`, this `bus.toml` converts a nested sample to an integer on input and moves the device ID into a header on output. The placeholder provider is sufficient for offline testing.
+
+```toml
+[messaging.bus]
+provider = "offline-example"
+
+[inputs.readings]
+connection = "bus"
+message = "Reading"
+target = "Meter"
+sender = "Client"
+correlation_id = "metadata.trace"
+filter = { path = "headers.type", equals = "sample" }
+
+[inputs.readings.map]
+id = "headers.device"
+value = { path = "body.data.n", convert = "int" }
+
+[outputs.events]
+connection = "bus"
+message = "Reading"
+
+[outputs.events.body]
+sample = "payload.value"
+
+[outputs.events.headers]
+device = "payload.id"
+```
+
+For `--input`, supply a broker message. `id` and `body` are required. Use a JSON value for `body`, not base64. Optional `headers` and `metadata` map names to strings; `key` is an optional string.
+
+```json
+{
+  "id": "event-1",
+  "body": {"data": {"n": "42"}},
+  "headers": {"device": "A", "type": "sample"},
+  "metadata": {"trace": "t1"},
+  "key": "A"
+}
+```
+
+For `--output`, supply an organization envelope addressed to `External`. `msgType` must match the output binding and `payload` must match the message declaration. `rootEnvelopeId` is optional.
+
+```json
+{
+  "envelopeId": "event-1",
+  "correlationId": "t1",
+  "sender": "Meter",
+  "target": "External",
+  "msgType": "Reading",
+  "payload": {"id": "A", "value": 42}
+}
+```
+
+The command prints JSON with `filtered: false` and either `envelope` (input) or `message` (output). A filter mismatch returns `filtered: true` and a null result, still with exit code 0. Invalid options, unknown bindings, malformed fixtures and mapping errors write a diagnostic to stderr and exit 1. Use synthetic data: the preview includes mapped values, including configured literals.
+
 ### Behavioral policy diffs
 
 Both versions of an org can pass `aorg verify` while the new one allows something the old one forbade: a pull request can relax a threshold and rewrite the matching invariant in the same edit. `aorg diff <old.aorg> <new.aorg> --impact` keeps the old version's guarantees, taken from the old file, and checks them against the new org with the same model checker as `aorg verify`. The legacy classification is printed first and is unchanged.
