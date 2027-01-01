@@ -44,11 +44,12 @@ A [failed delivery](/persistence#failed-deliveries) is repeated by itself for up
 | `POST /v1/outbox/retrying/{batchId}/stop` | Stop trying. The batch becomes dead |
 | `GET /v1/outbox/dead` | Batches that need a person |
 | `POST /v1/outbox/dead/{batchId}/requeue` | Try it again. `409` with `code: "confirmation_required"` when the receiver may have forgotten the idempotency key. Check whether the call took effect, then add `?confirm=true` |
-| `DELETE /v1/outbox/dead/{batchId}` | Discard it. Later tool calls of the same actor instance can then go on |
+| `POST /v1/outbox/dead/{batchId}/confirm-call` | The call it stopped at took effect after all. It counts as done and isn't made again, and the rest of the batch is delivered. `409` with `code: "no_failed_call"` when the batch stopped at something other than a tool call, or the call was never sent, for example because its budget refused it |
+| `DELETE /v1/outbox/dead/{batchId}` | Discard what it stopped at and everything after that in the batch, such as the messages that report the result. Later tool calls of the same actor instance can then go on |
 
 While an attempt is running, `retry` and `stop` answer `409` with `code: "delivering"`, because it can still succeed.
 
-To act only on what you saw, add `?version=` with the `version` from the list to `retry`, `stop` or `requeue`. If another effect of the batch is failing by then, or it was given up or sent again, the answer is `409` with `code: "changed"`.
+To act only on what you saw, add `?version=` with the `version` from the list to any of these operations. If another effect of the batch is failing by then, or it was given up or sent again, the answer is `409` with `code: "changed"`.
 
 Both lists contain `actorName`, `key`, `batchId`, `version`, `correlationId`, `effect` (what failed, such as `Bank.transfer`), `attempts`, `lastError`, `firstFailedAtUtc`, `nextAttemptAtUtc`, `givesUpAtUtc` and `needsConfirmation`. A failure that doesn't look temporary can end the attempts before `givesUpAtUtc`.
 

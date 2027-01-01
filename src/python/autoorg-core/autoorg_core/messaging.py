@@ -158,9 +158,16 @@ def _scalar(value: Any) -> bool:
         isinstance(value, float) and math.isfinite(value))
 
 
+def _finite_number(value: Any) -> bool:
+    try:
+        return type(value) in (float, int) and math.isfinite(value)
+    except OverflowError:
+        return False
+
+
 def _text(value: Any) -> str:
     from .ingress_inbox import canonical_key
-    if not _scalar(value):
+    if not isinstance(value, (str, bool)) and not _finite_number(value):
         raise ValueError("A messaging string requires a finite JSON scalar.")
     return canonical_key(value) or ""
 
@@ -317,9 +324,11 @@ def _valid(ir: dict[str, Any], declared: str, value: Any) -> bool:
     if t == "Bool":
         return isinstance(value, bool)
     if t in ("Float", "Double", "Decimal"):
-        return type(value) in (float, int) and math.isfinite(value)
+        return _finite_number(value)
     if t in ("Str", "Id", "Hash"):
         return isinstance(value, str)
+    if t == "Role":
+        return isinstance(value, str) and any(r["name"] == value for r in ir.get("roles") or [])
     if t == "File":
         return OrgFile.try_from_obj(value)[0] is not None
     return isinstance(value, str) and any(e["name"] == t and value in e["values"] for e in ir.get("enums") or [])

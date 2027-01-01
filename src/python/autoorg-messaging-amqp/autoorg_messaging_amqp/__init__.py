@@ -6,7 +6,7 @@ from contextlib import closing
 from threading import Event
 from urllib.parse import urlsplit
 
-from proton import Delivery, Message, Timeout
+from proton import Data, Delivery, Described, Endpoint, Handler, Link, Message, Receiver, Timeout
 from proton.reactor import AtLeastOnce
 from proton.utils import BlockingConnection
 
@@ -38,7 +38,37 @@ def _scalar(value: object) -> str:
         return b64encode(value).decode("ascii")
     if isinstance(value, bool):
         return str(value).lower()
+    if isinstance(value, int):
+        return str(int(value))
     return "" if value is None else str(value)
+
+
+def _decode(encoded: bytes) -> Message:
+    message = Message()
+    message.decode(encoded)
+    # Proton's Message decoder keeps only the final AMQP Data section.
+    if isinstance(message.body, (bytes, memoryview)):
+        remaining = memoryview(encoded)
+        parts = []
+        while remaining:
+            data = Data()
+            consumed = data.decode(remaining)
+            data.rewind()
+            data.next()
+            section = data.get_object()
+            if isinstance(section, Described) and section.descriptor in (0x75, "amqp:data:binary"):
+                parts.append(bytes(section.value))
+            remaining = remaining[consumed:]
+        if parts:
+            message.body = b"".join(parts)
+    return message
+
+
+def _ready(link: Receiver) -> bool:
+    if link.state & Endpoint.REMOTE_CLOSED:
+        raise ConnectionError("AMQP receiver closed unexpectedly")
+    delivery = link.current
+    return delivery is not None and (delivery.aborted or (delivery.readable and not delivery.partial))
 
 
 def _admit(delivery: Message, address: str,
@@ -74,22 +104,33 @@ class _AmqpProvider:
         if stop.is_set() or self._closed.is_set():
             return
         with closing(BlockingConnection(self._url, timeout=30, reconnect=False)) as connection:
-            receiver = connection.create_receiver(address, credit=0, options=AtLeastOnce())
+            # Bypass BlockingReceiver's automatic Message.decode to preserve multipart bodies.
+            link = connection.create_receiver(address, credit=0, handler=Handler(), options=AtLeastOnce()).link
+            if link.remote_snd_settle_mode != Link.SND_UNSETTLED:
+                raise ConnectionError("AMQP input requires unsettled deliveries")
             while not stop.is_set() and not self._closed.is_set():
+                if not link.credit and link.current is None:
+                    link.flow(1)
                 try:
-                    delivery = receiver.receive(timeout=0.25)
+                    connection.wait(lambda: _ready(link), timeout=0.25)
                 except Timeout:
                     continue
-                if stop.is_set() or self._closed.is_set():
-                    receiver.release(delivered=False)
-                    break
-                result = _admit(delivery, address, admit)
-                if result is AdmissionDisposition.ACCEPT:
-                    receiver.accept()
-                elif result is AdmissionDisposition.REJECT:
-                    receiver.reject()
-                else:
-                    receiver.release(delivered=False)
+                delivery = link.current
+                if delivery.aborted:
+                    delivery.settle()
+                    continue
+                if delivery.settled:
+                    raise ConnectionError("AMQP peer sent a pre-settled delivery")
+                encoded = link.recv(delivery.pending)
+                link.advance()
+                result = AdmissionDisposition.RETRY
+                if not stop.is_set() and not self._closed.is_set():
+                    result = _admit(_decode(encoded), address, admit)
+                delivery.update({
+                    AdmissionDisposition.ACCEPT: Delivery.ACCEPTED,
+                    AdmissionDisposition.REJECT: Delivery.REJECTED,
+                }.get(result, Delivery.RELEASED))
+                delivery.settle()
 
     def send(self, output: MessagingOutput, message: BrokerMessage) -> None:
         address = _address(output.options)

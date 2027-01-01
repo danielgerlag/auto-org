@@ -71,6 +71,8 @@ internal sealed class OwnerGate
 
     /// <summary>Whom a request that got past the gate is for.</summary>
     public static Caller CallerOf(HttpContext ctx) => ctx.Items[CallerItem] as Caller ?? throw new InvalidOperationException("This request belongs to nobody.");
+    /// <summary>Whether this host has an owner, who decided this. Other hosts have operators with a credential.</summary>
+    public static bool IsForOwner(HttpContext ctx) => ctx.Items.ContainsKey(CallerItem);
     private static HostOwner OwnerOf(HttpContext ctx) => CallerOf(ctx).Owner;
 
     public string? ToolModeFor(HttpContext ctx) => ctx.Items[ToolModeItem] as string ?? OrgDeploymentRecord.DraftMode;
@@ -138,10 +140,11 @@ internal sealed class OwnerGate
             if (segs.Length == 6 && Is(3, "role-tasks") && Is(5, "respond")) return Access.RoleTask;
             if (segs.Length == 6 && Is(3, "memories") && Is(5, "curate")) return Access.Owner;
             if (segs.Length == 6 && Is(3, "inbox") && (Is(5, "requeue") || Is(5, "cancel"))) return Access.Owner;
-            if (segs.Length == 7 && Is(3, "outbox") && (Is(4, "retrying") && (Is(6, "retry") || Is(6, "stop")) || Is(4, "dead") && Is(6, "requeue")))
-                return Access.Delivery;
         }
         if (HttpMethods.IsDelete(method) && segs.Length == 5 && Is(3, "inbox")) return Access.Owner;
+        if (HttpMethods.IsPost(method) && segs is [_, _, _, "outbox", "retrying", _, "retry" or "stop"] or [_, _, _, "outbox", "dead", _, "requeue" or "confirm-call"]
+            || HttpMethods.IsDelete(method) && segs is [_, _, _, "outbox", "dead", _])
+            return Access.Delivery;
         return Access.Refused;
     }
 
@@ -305,7 +308,7 @@ internal sealed class OwnerGate
         {
             await Results.Json(new
             {
-                ok = false, code = "owner_required", error = "Only the owner can retry, stop or send this again. Ask them to open the page for delayed work.",
+                ok = false, code = "owner_required", error = "Only the owner can decide what happens with this. Ask them to open the page for delayed work.",
                 consentUrl = Link(DelayedWork.Page)
             }, statusCode: 403).ExecuteAsync(ctx);
             return;
@@ -328,7 +331,7 @@ internal sealed class OwnerGate
                 await OwnerOf(ctx).Connections.WhileUnchangedAsync(async () =>
                 {
                     if (await ConsumeGrantAsync(ctx, body, record) is { } refusal) await refusal.ExecuteAsync(ctx);
-                    else if (segs is [_, _, _, "outbox", _, var batch, "stop" or "requeue"]) await ChooseAsync(OwnerChoices.NameOf(orgId, batch), segs[6] == "stop", ctx, next);
+                    else if (segs is [_, _, _, "outbox", _, var batch, "stop" or "requeue" or "confirm-call"]) await ChooseAsync(OwnerChoices.NameOf(orgId, batch), segs[6] == "stop", ctx, next);
                     else await next(ctx);
                 }, ctx.RequestAborted);
                 return;
@@ -830,10 +833,10 @@ internal sealed class OwnerGate
         {
             var orgId = owner.Inside(choice.Text("orgId") ?? "");
             if (!OrgIdValidator.IsValid(orgId) || await _resolve(orgId, ct) is not { } org) return Results.NotFound(new { ok = false, code = "gone", error = "This organization isn't running here any more." });
-            var (request, refusal) = await DelayedWork.RequestForAsync(org, choice, ct);
+            var (method, request, refusal) = await DelayedWork.RequestForAsync(org, choice, ct);
             if (request is null) return refusal!;
             // Tied to the organization as it is, because a new version could send the same work somewhere else.
-            ceremony = new("POST", request, "", org.Record.Generation, org.Record.Incarnation, ConnectionsAfter(org.Record, ""), null, "");
+            ceremony = new(method, request, "", org.Record.Generation, org.Record.Incarnation, ConnectionsAfter(org.Record, ""), null, "");
         }
         else
         {

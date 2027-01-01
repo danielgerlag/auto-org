@@ -41,6 +41,8 @@ public sealed record ActorDeliveryBatch(
     /// Storing that progress later must not make a call look new that was already tried.
     /// </summary>
     public int FailedEffect { get; init; }
+    /// <summary>Every failure of the current effect came before its tool was reached, such as a budget that refused the call.</summary>
+    public bool NeverSent { get; init; }
 
     public bool ContainsToolCall() => Effects.Any(e => e.Effect is InvokeIrreversibleToolOutbox);
 
@@ -49,7 +51,33 @@ public sealed record ActorDeliveryBatch(
     /// <summary>The effect that failed, or else the one to deliver next. Null when it is a replay.</summary>
     public OutboxEffect? CurrentEffect => Effects.ElementAtOrDefault(CurrentIndex)?.Effect;
 
-    private int CurrentIndex => Math.Max(DeliveredThrough, FailedEffect);
+    /// <summary>Where <see cref="CurrentEffect"/> is. Everything before it was delivered, even if the stored cursor is behind.</summary>
+    public int CurrentIndex => Math.Max(DeliveredThrough, FailedEffect);
+
+    /// <summary>
+    /// The tool call that a dead batch stopped at. Null when it stopped at something else, or when the call was never
+    /// sent. Nothing after it needs its result: an irreversible call can't bind one (AORG012).
+    /// </summary>
+    public InvokeIrreversibleToolOutbox? FailedCall => Dead && FirstFailedAtUtc is not null && !NeverSent ? CurrentEffect as InvokeIrreversibleToolOutbox : null;
+
+    /// <summary>What is delivered after the current effect: the other effects, then the messages that the turn released.</summary>
+    public IEnumerable<OutboxEffect> EffectsAfterCurrent => Effects.Skip(CurrentIndex + 1).Select(e => e.Effect);
+    /// <summary>The released message that is delivered next or that failed. Null when that is an effect.</summary>
+    public OrgEnvelope? CurrentReplay => CurrentIndex < Effects.Count ? null : ReplayEnvelopes.ElementAtOrDefault(CurrentIndex - Effects.Count);
+    public IEnumerable<OrgEnvelope> ReplaysAfterCurrent => ReplayEnvelopes.Skip(Math.Max(0, CurrentIndex + 1 - Effects.Count));
+
+    /// <summary>A short name of what is delivered next or failed, for people and logs.</summary>
+    public string CurrentName => CurrentEffect is { } effect ? NameOf(effect) : CurrentReplay is { } replay ? NameOf(replay) : "replay";
+    public static string NameOf(OrgEnvelope replay) => $"replay {replay.MsgType}";
+    public static string NameOf(OutboxEffect effect) => effect switch
+    {
+        InvokeIrreversibleToolOutbox tool => $"{tool.ToolName}.{tool.OpName}",
+        EmitMessageOutbox emit => $"emit {emit.MsgType} -> {emit.Target}",
+        RoleTaskOutbox task => $"assign {task.TaskName} -> {task.RoleName}",
+        AppendMemoryOutbox append => $"append {append.MemoryName}",
+        CurateMemoryOutbox curate => $"curate {curate.MemoryName}",
+        _ => effect.GetType().Name
+    };
 
     /// <summary>
     /// Changes when the batch isn't what somebody looked at any more: another of its effects is failing now, it was given up,
@@ -70,6 +98,9 @@ public sealed record ActorDeliveryBatch(
         Dead = Dead || failure.NextAttemptAtUtc is null,
         FirstFailedAtUtc = FirstFailedAtUtc ?? failure.FailedAtUtc,
         FailedEffect = Math.Max(FailedEffect, failure.Effect),
+        // A failure of an earlier effect, which is repeated after a lost checkpoint, says nothing about this one.
+        NeverSent = failure.Effect < CurrentIndex ? NeverSent
+            : failure.NotSent && (NeverSent || FirstFailedAtUtc is null || failure.Effect > CurrentIndex),
         NextAttemptAtUtc = failure.NextAttemptAtUtc
     };
 
@@ -77,7 +108,8 @@ public sealed record ActorDeliveryBatch(
     {
         Attempts = 0, LimitedAttempts = 0, LastError = null, Dead = false, NextAttemptAtUtc = null,
         FirstFailedAtUtc = restartWindow ? null : FirstFailedAtUtc,
-        FailedEffect = restartWindow ? 0 : FailedEffect
+        FailedEffect = restartWindow ? 0 : FailedEffect,
+        NeverSent = !restartWindow && NeverSent
     };
 
     /// <summary>Once every effect that failed got through, the next one starts without any failures.</summary>
@@ -86,7 +118,7 @@ public sealed record ActorDeliveryBatch(
             : deliveredThrough <= FailedEffect ? this with { DeliveredThrough = deliveredThrough }
             : this with
             {
-                DeliveredThrough = deliveredThrough, FailedEffect = 0,
+                DeliveredThrough = deliveredThrough, FailedEffect = 0, NeverSent = false,
                 Attempts = 0, LimitedAttempts = 0, LastError = null, FirstFailedAtUtc = null, NextAttemptAtUtc = null
             };
 
@@ -114,8 +146,9 @@ public sealed record ActorDeliveryBatch(
 /// <param name="NextAttemptAtUtc">When to try again. Null parks the batch as dead.</param>
 /// <param name="Limited">Counts towards <see cref="OutboxRetryPolicy.MaxAttempts"/>.</param>
 /// <param name="Effect">The index of the effect that failed, counting the replays after the effects.</param>
+/// <param name="NotSent">It failed before its tool was reached.</param>
 public sealed record BatchFailure(
-    string Error, DateTimeOffset FailedAtUtc, DateTimeOffset? NextAttemptAtUtc, bool Limited = false, int Effect = 0);
+    string Error, DateTimeOffset FailedAtUtc, DateTimeOffset? NextAttemptAtUtc, bool Limited = false, int Effect = 0, bool NotSent = false);
 public sealed record ActorPersistedEntry(
     string ActorName, string Key, ActorInstanceState State, IReadOnlyList<ActorDeliveryBatch> PendingBatches);
 
@@ -158,7 +191,8 @@ public interface IActorStateStore
     /// recover batches that other processes left behind.
     /// </summary>
     bool IsDistributed { get; }
-    /// <summary>The guarantees this store gives, for operators: durability, turn coordination, leases and delivery.</summary>
+    /// <summary>Durability, turn coordination, leases and delivery. Start with <c>durable</c> only if committed
+    /// state and pending outbox batches survive restart. Broker outputs require this capability.</summary>
     string Capabilities { get; }
     Task<IReadOnlyList<ActorPersistedEntry>> LoadAllAsync(IReadOnlyDictionary<string, ActorDecl> actors, CancellationToken ct = default);
     Task<ActorPersistedEntry?> LoadOneAsync(string actorName, string key, ActorDecl actor, CancellationToken ct = default);
@@ -218,7 +252,7 @@ public interface IActorStateStore
     /// </summary>
     Task AcknowledgeAsync(string actorName, string key, string batchId, CancellationToken ct = default);
     /// <summary>
-    /// Removes a delivered batch and its lease, only while <paramref name="owner"/> holds a live lease on it. The
+    /// Removes a delivered batch, or a dead one that is given up, and its lease, only while <paramref name="owner"/> holds a live lease on it. The
     /// check and the removal must be one atomic step. Returns false without mutating when the lease expired or was
     /// claimed by another deliverer.
     /// </summary>
@@ -238,14 +272,15 @@ public interface IActorStateStore
         string actorName, string key, string batchId, string owner, BatchFailure failure, CancellationToken ct = default);
     /// <summary>
     /// Makes a batch due now, with a new count of attempts. False when it isn't in the state that <paramref name="dead"/>
-    /// expects,
-    /// or when <paramref name="owner"/> no longer holds a live lease on it. Both are checked in the same atomic step.
+    /// expects, or when <paramref name="owner"/> no longer holds a live lease on it. Both are checked in the same atomic step.
     /// </summary>
     /// <param name="dead">True for a dead batch, false for one that failed and is tried again by itself.</param>
     /// <param name="restartWindow">Also forget when it first failed, because someone checked that repeating it is safe.</param>
-    Task<bool> RequeueClaimedBatchAsync(string actorName, string key, string batchId, string owner, bool dead, bool restartWindow, CancellationToken ct = default);
-    /// <summary>Explicitly discards a dead batch (admin action).</summary>
-    Task<bool> DiscardDeadBatchAsync(string actorName, string key, string batchId, CancellationToken ct = default);
+    /// <param name="deliveredThrough">
+    /// Moves the cursor there first, with <see cref="ActorDeliveryBatch.Advanced"/>, because someone found that what comes
+    /// before it is done. 0 leaves it where it is.
+    /// </param>
+    Task<bool> RequeueClaimedBatchAsync(string actorName, string key, string batchId, string owner, bool dead, bool restartWindow, int deliveredThrough, CancellationToken ct = default);
     /// <summary>
     /// Leases a pending batch to one deliverer until <paramref name="lease"/> elapses. Succeeds when the batch is
     /// unclaimed, its lease expired, or <paramref name="owner"/> already holds it (renewal). Every process that can
@@ -565,7 +600,7 @@ public sealed class InMemoryActorStateStore : IActorStateStore
         return updated is null ? null : ActorStateCodec.CloneBatch(updated);
     }
 
-    public Task<bool> RequeueClaimedBatchAsync(string actorName, string key, string batchId, string owner, bool dead, bool restartWindow, CancellationToken ct = default)
+    public Task<bool> RequeueClaimedBatchAsync(string actorName, string key, string batchId, string owner, bool dead, bool restartWindow, int deliveredThrough, CancellationToken ct = default)
         => Task.FromResult(_leases.RunIfHeldBy(actorName, key, batchId, owner, DateTimeOffset.UtcNow, () =>
         {
             bool requeued = false;
@@ -578,7 +613,7 @@ public sealed class InMemoryActorStateStore : IActorStateStore
                         var b = rec.PendingBatches[i];
                         if (b.BatchId == batchId && b.IsFailed(dead))
                         {
-                            rec.PendingBatches[i] = b.Requeued(restartWindow);
+                            rec.PendingBatches[i] = b.Advanced(deliveredThrough).Requeued(restartWindow);
                             requeued = true;
                             break;
                         }
@@ -587,30 +622,6 @@ public sealed class InMemoryActorStateStore : IActorStateStore
             }
             return requeued;
         }));
-
-    public Task<bool> DiscardDeadBatchAsync(string actorName, string key, string batchId, CancellationToken ct = default)
-    {
-        bool discarded = false;
-        lock (_gate)
-        {
-            if (_store.TryGetValue((actorName, key), out var rec))
-            {
-                for (int i = 0; i < rec.PendingBatches.Count; i++)
-                {
-                    var b = rec.PendingBatches[i];
-                    if (b.BatchId == batchId && b.Dead)
-                    {
-                        rec.PendingBatches.RemoveAt(i);
-                        _pendingBatches.Remove((actorName, key, batchId));
-                        discarded = true;
-                        break;
-                    }
-                }
-            }
-        }
-        if (discarded) _leases.Release(actorName, key, batchId);
-        return Task.FromResult(discarded);
-    }
 
     public Task<bool> TryClaimBatchAsync(string actorName, string key, string batchId, string owner, TimeSpan lease, CancellationToken ct = default)
         => Task.FromResult(_leases.TryClaim(actorName, key, batchId, owner, lease, DateTimeOffset.UtcNow));
@@ -769,7 +780,7 @@ public sealed class JsonDirActorStateStore : IActorStateStore
         if (updated?.Dead == true) LeaseTable.Release(actorName, key, batchId);
         return updated;
     }
-    public Task<bool> RequeueClaimedBatchAsync(string actorName, string key, string batchId, string owner, bool dead, bool restartWindow, CancellationToken ct = default)
+    public Task<bool> RequeueClaimedBatchAsync(string actorName, string key, string batchId, string owner, bool dead, bool restartWindow, int deliveredThrough, CancellationToken ct = default)
         => Task.FromResult(LeaseTable.RunIfHeldBy(actorName, key, batchId, owner, DateTimeOffset.UtcNow, () =>
         {
             bool requeued = false;
@@ -778,27 +789,12 @@ public sealed class JsonDirActorStateStore : IActorStateStore
             {
                 if (File.Exists(path))
                 {
-                    var next = ActorStateCodec.RequeueBatch(AtomicFileIO.ReadAllText(path), batchId, dead, restartWindow, out requeued);
+                    var next = ActorStateCodec.RequeueBatch(AtomicFileIO.ReadAllText(path), batchId, dead, restartWindow, deliveredThrough, out requeued);
                     if (requeued) AtomicFileIO.WriteAllText(path, next);
                 }
             }
             return requeued;
         }));
-    public Task<bool> DiscardDeadBatchAsync(string actorName, string key, string batchId, CancellationToken ct = default)
-    {
-        bool discarded = false;
-        var path = FilePath(actorName, key);
-        lock (Gates.GetOrAdd(path, _ => new()))
-        {
-            if (File.Exists(path))
-            {
-                var next = ActorStateCodec.DiscardDeadBatch(AtomicFileIO.ReadAllText(path), batchId, out discarded);
-                if (discarded) AtomicFileIO.WriteAllText(path, next);
-            }
-        }
-        if (discarded) LeaseTable.Release(actorName, key, batchId);
-        return Task.FromResult(discarded);
-    }
     public Task<bool> TryClaimBatchAsync(string actorName, string key, string batchId, string owner, TimeSpan lease, CancellationToken ct = default)
         => Task.FromResult(LeaseTable.TryClaim(actorName, key, batchId, owner, lease, DateTimeOffset.UtcNow));
     public Task ReleaseBatchClaimAsync(string actorName, string key, string batchId, string owner, CancellationToken ct = default)
@@ -1143,7 +1139,7 @@ public static class ActorStateCodec
         }
         return updated is null ? current : SerializeEntry(entry with { PendingBatches = next });
     }
-    public static string RequeueBatch(string current, string batchId, bool dead, bool restartWindow, out bool requeued)
+    public static string RequeueBatch(string current, string batchId, bool dead, bool restartWindow, int deliveredThrough, out bool requeued)
     {
         var entry = DeserializeEntry(current);
         requeued = false;
@@ -1153,19 +1149,12 @@ public static class ActorStateCodec
             var b = entry.PendingBatches[i];
             if (b.BatchId == batchId && b.IsFailed(dead))
             {
-                b = b.Requeued(restartWindow);
+                b = b.Advanced(deliveredThrough).Requeued(restartWindow);
                 requeued = true;
             }
             next[i] = b;
         }
         return requeued ? SerializeEntry(entry with { PendingBatches = next }) : current;
-    }
-    public static string DiscardDeadBatch(string current, string batchId, out bool discarded)
-    {
-        var entry = DeserializeEntry(current);
-        discarded = entry.PendingBatches.Any(b => b.BatchId == batchId && b.Dead);
-        if (!discarded) return current;
-        return SerializeEntry(entry with { PendingBatches = entry.PendingBatches.Where(b => b.BatchId != batchId).ToArray() });
     }
     public static string SerializeEntry(ActorPersistedEntry entry)
     {
@@ -1276,6 +1265,7 @@ public static class ActorStateCodec
         if (b.HopCount > 0) w.WriteNumber("hop_count", b.HopCount);
         if (b.LimitedAttempts > 0) w.WriteNumber("limited_attempts", b.LimitedAttempts);
         if (b.FailedEffect > b.DeliveredThrough) w.WriteNumber("failed_effect", b.FailedEffect);
+        if (b.NeverSent) w.WriteBoolean("never_sent", true);
         if (b.FirstFailedAtUtc is { } first) w.WriteString("first_failed_at_utc", Utc(first));
         if (b.NextAttemptAtUtc is { } nextAttempt) w.WriteString("next_attempt_at_utc", Utc(nextAttempt));
         w.WriteEndObject();
@@ -1435,6 +1425,7 @@ public static class ActorStateCodec
     {
         LimitedAttempts = OptionalNonNegativeInt(b, "limited_attempts"),
         FailedEffect = OptionalNonNegativeInt(b, "failed_effect"),
+        NeverSent = b.TryGetProperty("never_sent", out var neverSent) && neverSent.ValueKind == JsonValueKind.True,
         FirstFailedAtUtc = OptionalTime(b, "first_failed_at_utc"),
         NextAttemptAtUtc = OptionalTime(b, "next_attempt_at_utc")
     };

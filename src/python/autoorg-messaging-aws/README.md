@@ -1,6 +1,7 @@
 # autoorg-messaging-aws
 
-Install `autoorg-messaging-aws` alongside the matching `autoorg-core` release.
+For a local install from the repository root, run
+`pip install -e src/python/autoorg-core -e src/python/autoorg-messaging-aws`.
 `discover_provider("aws")` loads the factory via the `autoorg.messaging`
 entry point. Use the standard boto3 credential chain, preferably a workload role.
 
@@ -33,14 +34,21 @@ Create resources first. Use same-account queue names, not URLs. For SNS
 inputs, subscribe the queue with **RawMessageDelivery=true** and grant the topic
 permission to send to the queue. Wrapped notifications are not unwrapped.
 Grant `sqs:GetQueueUrl` for queues, `sqs:GetQueueAttributes`, `sqs:ReceiveMessage`,
-`sqs:ChangeMessageVisibility` and `sqs:DeleteMessage` for inputs, and
+and `sqs:DeleteMessage` for inputs, `sqs:GetQueueUrl` and `sqs:SendMessage`
+for their configured dead-letter queues, and
 `sqs:SendMessage` or `sns:Publish` for the selected output destination.
 
 Inputs require a dead-letter queue and redrive policy. Set visibility longer
 than the longest admission; the provider does not renew it. One delivery is
-processed at a time. Only `ACCEPT` deletes. `RETRY` and admission errors wait
-for visibility expiry; `REJECT` releases immediately for redrive and may recur
-until `maxReceiveCount` is exhausted. Set the stop event and join consumers
+processed at a time. `ACCEPT` deletes after durable admission. `RETRY` and
+admission errors wait for visibility expiry. `REJECT` copies the body and
+attributes to the policy's dead-letter queue and deletes the source only after
+SQS confirms the transfer. If no logical ID exists and an attribute slot is free,
+the copy carries the original SQS ID as `autoorg-id`. Failed transfers leave the
+source for native redrive. Transfer and delete are not atomic: a crash, expired
+receipt or lost response can cause redelivery and duplicate copies. Transient
+poll errors back off for two seconds. Stale receipts are logged; other deletion
+errors propagate. Set the stop event and join consumers
 before `close()`; idle polls wait two seconds. Delivery is at least once.
 
 Bodies are UTF-8 JSON. String and number attributes map to headers; binary
@@ -48,7 +56,8 @@ values use base64. `metadata` includes SQS system attributes and `MessageId`.
 Limit queue and topic access to trusted senders: `autoorg-id` and `autoorg-key`
 are reserved attributes for logical identity and key (defaults: SQS `MessageId`
 and `MessageGroupId`). They count toward the ten-attribute limit. FIFO sends
-require `key` for the group and use the logical ID for deduplication. Sends
+require `key` for the group and use lowercase SHA-256 hex of the UTF-8 logical
+ID for deduplication. Sends
 require an AWS message ID, not acknowledgment from subscribers.
 
 From the repository root in a virtual environment:

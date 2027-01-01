@@ -89,7 +89,7 @@ public interface ITemporaryFailure;
 /// <summary>Sorts delivery failures by whether they can pass.</summary>
 public static class DeliveryFailures
 {
-    private const string AgentTurnKey = "autoorg.agent_turn";
+    private const string AgentTurnKey = "autoorg.agent_turn", NotSentKey = "autoorg.not_sent";
     private static ImmutableArray<Func<Exception, bool>> _recognizers = [];
 
     /// <summary>Adds a check for the temporary failures of an SDK that this assembly doesn't reference.</summary>
@@ -98,6 +98,11 @@ public static class DeliveryFailures
 
     /// <summary>Marks the failure of an agent's turn, which costs model tokens each time it is repeated.</summary>
     public static void MarkAgentTurn(Exception error) => error.Data[AgentTurnKey] = true;
+
+    /// <summary>Marks a tool call that failed before its adapter was reached, so it can't have taken effect.</summary>
+    public static void MarkNotSent(Exception error) => error.Data[NotSentKey] = true;
+
+    public static bool WasNotSent(Exception error) => error.Data.Contains(NotSentKey);
 
     public static bool IsAgentTurn(Exception? error)
         => error is not null && (error.Data.Contains(AgentTurnKey) || IsAgentTurn(error.InnerException));

@@ -287,6 +287,17 @@ or a matching duplicate. Invalid deliveries and conflicting reuse of an ID are r
 capacity, storage and shutdown failures are retryable. Deduplication uses the organization,
 connection, input name and stable broker ID, subject to inbox retention.
 
+**Scale-out:** Use a competing-consumer group or shared subscription, not a separate
+subscription per replica. Replicas must share the same organization, connection and input
+names, mappings, durable multi-writer inbox and coordinated actor storage. Local JSON
+directories and SQLite files are not a shared cluster store. Both SDKs compare the canonical
+mapped inbox envelope, so JSON field order does not matter but a changed payload or
+correlation ID under the same identity conflicts. Use stable metadata in mapping rules.
+Inbox FIFO is by admission order within a serialized receiver lane, not global broker
+order. For per-key ordering, partition or group by receiver key and serialize admission
+for each key, including retries. Concurrent lanes and output destinations can finish in
+different orders.
+
 **Delivery is at least once.** Every matching output must confirm before the actor's
 outbox advances. A partial failure or crash can repeat even confirmed destinations.
 Deduplicate on the stable per-output broker ID. Normal outbox retry and dead-letter
@@ -295,6 +306,12 @@ the current bindings, not a saved copy of the old configuration.
 
 **Embedded runtimes:** LangGraph discovers installed `autoorg.messaging` entry points
 from the same bindings when constructing the engine. Call `engine.close()` on shutdown.
+The Python messaging host allows three seconds for consumers and publications to drain.
+If a synchronous send is still blocked, it stops waiting for confirmation and leaves
+the batch pending. The driver may still complete in the background, so a retry can
+duplicate the send. Inbox logging remains attached through any delivery already
+recording its result. Providers should set network timeouts and tolerate `close()`
+during an outstanding send.
 For .NET, pass `MessagingProviders.Discover` the trusted provider assemblies, then
 `await MessagingHost.OpenAsync(bundle.Spec, config.Messaging!, factories)` and pass the
 result as the first argument to `OrgFabricEngine` before recovery. Start a durable `IngressInbox`

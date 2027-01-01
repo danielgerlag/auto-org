@@ -7,6 +7,7 @@ from uuid import uuid4
 import boto3
 import pytest
 from botocore.config import Config
+from botocore.exceptions import ClientError
 
 from autoorg_core.messaging import (
     AdmissionDisposition as Result, BrokerMessage, MessagingInput, MessagingOutput, discover_provider,
@@ -25,11 +26,17 @@ def output(**options):
 message = BrokerMessage("logical", b'{"value":42}', {"trace": "abc"}, {}, "group")
 
 
-@pytest.mark.parametrize("result", [Result.ACCEPT, Result.RETRY, Result.REJECT, RuntimeError()])
-def test_settlement(result):
+@pytest.mark.parametrize("result,confirmed", [
+    (Result.ACCEPT, False), (Result.RETRY, False), (Result.REJECT, True),
+    (Result.REJECT, False), (RuntimeError(), False),
+])
+def test_settlement(result, confirmed):
     sqs = Mock()
     sqs.get_queue_url.return_value = {"QueueUrl": "url"}
-    sqs.get_queue_attributes.return_value = {"Attributes": {"RedrivePolicy": "configured"}}
+    sqs.get_queue_attributes.return_value = {"Attributes": {
+        "RedrivePolicy": json.dumps({"deadLetterTargetArn": "arn:aws:sqs:us-east-1:123456789012:dead"})
+    }}
+    sqs.send_message.return_value = {"MessageId": "sent"} if confirmed else {}
     sqs.receive_message.return_value = {"Messages": [{
         "MessageId": "external", "Body": "{}", "ReceiptHandle": "attempt",
         "MessageAttributes": {"data": {"BinaryValue": b"abc"}},
@@ -46,15 +53,37 @@ def test_settlement(result):
 
     _AwsProvider(sqs, Mock()).run(source("queue"), admit, stop)
     assert seen == [BrokerMessage("external", b"{}", {"data": "YWJj"}, {"MessageId": "external"})]
-    if result is Result.ACCEPT:
+    if result is Result.ACCEPT or confirmed:
         sqs.delete_message.assert_called_once_with(QueueUrl="url", ReceiptHandle="attempt")
     else:
         sqs.delete_message.assert_not_called()
     if result is Result.REJECT:
-        sqs.change_message_visibility.assert_called_once_with(
-            QueueUrl="url", ReceiptHandle="attempt", VisibilityTimeout=0)
+        sqs.get_queue_url.assert_called_with(QueueName="dead", QueueOwnerAWSAccountId="123456789012")
+        attrs = sqs.send_message.call_args.kwargs["MessageAttributes"]
+        assert attrs["autoorg-id"]["StringValue"] == "external"
+        assert attrs["data"] == {"BinaryValue": b"abc"}
     else:
-        sqs.change_message_visibility.assert_not_called()
+        sqs.send_message.assert_not_called()
+
+
+def test_throttling_and_stale_receipt_do_not_end_polling():
+    sqs = Mock()
+    sqs.get_queue_url.return_value = {"QueueUrl": "url"}
+    sqs.get_queue_attributes.return_value = {"Attributes": {
+        "RedrivePolicy": json.dumps({"deadLetterTargetArn": "arn:aws:sqs:us-east-1:123456789012:dead"})
+    }}
+    sqs.receive_message.side_effect = [
+        ClientError({"Error": {"Code": "RequestThrottled"}}, "ReceiveMessage"),
+        {"Messages": [{"Body": "{}", "MessageId": "id", "ReceiptHandle": "old"}]},
+        ClientError({"Error": {"Code": "AccessDenied"}}, "ReceiveMessage"),
+    ]
+    sqs.delete_message.side_effect = ClientError({"Error": {"Code": "ReceiptHandleIsInvalid"}}, "DeleteMessage")
+    stop = Mock()
+    stop.is_set.return_value = False
+    with pytest.raises(ClientError, match="AccessDenied"):
+        _AwsProvider(sqs, Mock()).run(source("queue"), lambda _: Result.ACCEPT, stop)
+    stop.wait.assert_called_once_with(2)
+    sqs.delete_message.assert_called_once()
 
 
 def test_discovery_fifo_and_confirmation():
@@ -67,7 +96,8 @@ def test_discovery_fifo_and_confirmation():
         provider.send(output(queue="q.fifo"), message)
     args = sqs.send_message.call_args.kwargs
     assert args["MessageGroupId"] == "group"
-    assert args["MessageDeduplicationId"] == "logical"
+    assert args["MessageDeduplicationId"] == "ac7f39a1e0b7bcd03a4d2c83b773ae28ba3befa34bbfd0341e3fef15dfdfad84"
+    assert args["MessageAttributes"]["autoorg-id"]["StringValue"] == "logical"
     assert args["MessageAttributes"]["trace"]["StringValue"] == "abc"
     with pytest.raises(ValueError, match="exactly one"):
         provider.send(output(queue="q", topic_arn="topic"), message)
@@ -119,6 +149,19 @@ def test_local_sns_sqs_retry_and_delete():
         for item in seen:
             assert (item.id, item.body, item.headers, item.key) == ("logical", message.body, {"trace": "abc"}, "group")
         assert not sqs.receive_message(QueueUrl=url, WaitTimeSeconds=2).get("Messages")
+        provider.send(output(queue=name), message)
+        stop.clear()
+
+        def reject(item):
+            stop.set()
+            return Result.REJECT
+
+        provider.run(source(name), reject, stop)
+        assert not sqs.receive_message(QueueUrl=url, WaitTimeSeconds=2).get("Messages")
+        copy, = sqs.receive_message(QueueUrl=dlq, MessageAttributeNames=["All"])["Messages"]
+        assert copy["Body"].encode() == message.body
+        assert copy["MessageAttributes"]["autoorg-id"]["StringValue"] == "logical"
+        assert copy["MessageAttributes"]["trace"]["StringValue"] == "abc"
     finally:
         timeout.cancel()
         if topic:

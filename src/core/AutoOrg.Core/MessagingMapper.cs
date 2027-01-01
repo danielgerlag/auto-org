@@ -13,7 +13,7 @@ public static class MessagingMapper
         try
         {
             using var document = JsonDocument.Parse(message.Body);
-            body = OrgValueTypes.FromJson(document.RootElement);
+            body = Decode(document.RootElement);
         }
         catch (Exception ex) when (ex is JsonException or ArgumentException or InvalidOperationException)
         {
@@ -80,9 +80,20 @@ public static class MessagingMapper
             headers, new Dictionary<string, string>(), output.Key == null ? null : ReadText(output.Key, source));
     }
 
+    // Keep oversized integer tokens distinct from floating-point numbers until we know the destination type.
+    private static object? Decode(JsonElement json) => json.ValueKind switch
+    {
+        JsonValueKind.Object => json.EnumerateObject().ToDictionary(p => p.Name, p => Decode(p.Value), StringComparer.Ordinal),
+        JsonValueKind.Array => json.EnumerateArray().Select(Decode).ToList(),
+        JsonValueKind.Number when !json.TryGetInt64(out _) && json.GetRawText().IndexOfAny(['.', 'e', 'E']) < 0 => json.Clone(),
+        _ => OrgValueTypes.FromJson(json)
+    };
+
     private static bool Valid(OrgSpec spec, string typeName, object? value)
     {
-        if (value is JsonElement json) value = OrgValueTypes.FromJson(json);
+        if (value is JsonElement json) value = Decode(json);
+        if (value is JsonElement wide)
+            return OrgFile.UnwrapOptionalType(typeName) is "Float" or "Double" or "Decimal" && double.IsFinite(wide.GetDouble());
         var type = OrgFile.UnwrapOptionalType(typeName);
         if (value == null) return type != typeName;
         if ((type.StartsWith("List<", StringComparison.Ordinal) || type.StartsWith("Set<", StringComparison.Ordinal)) && type.EndsWith('>'))
@@ -94,6 +105,7 @@ public static class MessagingMapper
             "Bool" => value is bool,
             "Float" or "Double" or "Decimal" => value is int or long || value is double d && double.IsFinite(d),
             "Str" or "Id" or "Hash" => value is string,
+            "Role" => value is string role && spec.Roles.Any(r => r.Name == role),
             "File" => OrgFile.TryFromObject(value, out _, out _),
             _ => value is string s && spec.Enums.Any(e => e.Name == type && e.Values.Contains(s))
         };
@@ -107,7 +119,7 @@ public static class MessagingMapper
         object? value = source;
         foreach (var part in parts)
         {
-            if (value is JsonElement json) value = OrgValueTypes.FromJson(json);
+            if (value is JsonElement json) value = Decode(json);
             value = value switch
             {
                 IReadOnlyDictionary<string, object?> map => map.GetValueOrDefault(part),
@@ -116,7 +128,7 @@ public static class MessagingMapper
                 _ => null
             };
         }
-        return value is JsonElement item ? OrgValueTypes.FromJson(item) : value;
+        return value is JsonElement item ? Decode(item) : value;
     }
 
     private static bool Matches(MessageFilter? filter, IReadOnlyDictionary<string, object?> source) =>

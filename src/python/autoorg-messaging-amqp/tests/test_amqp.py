@@ -5,7 +5,7 @@ from unittest.mock import Mock
 from uuid import uuid4
 
 import pytest
-from proton import Delivery, Message
+from proton import Delivery, Link, Message, uint
 
 import autoorg_messaging_amqp as amqp
 from autoorg_core.messaging import (
@@ -40,23 +40,42 @@ def test_uncertain_send_fails(monkeypatch, state):
     connection.close.assert_called_once()
 
 
+@pytest.mark.parametrize("mode", [Link.SND_SETTLED, Link.SND_MIXED])
+def test_incompatible_peer_never_receives_credit(monkeypatch, mode):
+    connection = Mock()
+    monkeypatch.setattr(amqp, "BlockingConnection", lambda *a, **kw: connection)
+    link = connection.create_receiver.return_value.link
+    link.remote_snd_settle_mode = mode
+    with pytest.raises(ConnectionError, match="unsettled"):
+        provider().run(incoming, Mock(), Event())
+    link.flow.assert_not_called()
+    connection.close.assert_called_once()
+
+
 def test_admission_precedes_settlement(monkeypatch):
     connection = Mock()
     monkeypatch.setattr(amqp, "BlockingConnection", lambda *a, **kw: connection)
-    receiver = connection.create_receiver.return_value
-    receiver.receive.side_effect = [Message(body="no id"), Message(body="body", id=b"\x00\xff")]
+    link = connection.create_receiver.return_value.link
+    link.remote_snd_settle_mode = Link.SND_UNSETTLED
+    link.state = 0
+    delivery = link.current
+    delivery.partial = delivery.aborted = delivery.settled = False
+    first = Message(body=b"ab", inferred=True, id=b"\x00\xff", properties={"count": uint(12)})
+    # A second AMQP Data section (descriptor 0x75) would replace the first in Message.decode.
+    multipart = first.encode() + b"\x00\x53\x75\xa0\x02cd"
+    link.recv.side_effect = [Message(body="no id").encode(), multipart]
     stop = Event()
     seen = []
 
     def admit(item):
-        seen.append((item.id, receiver.reject.call_count, receiver.release.call_count))
+        seen.append((item.id, item.body, item.headers, delivery.settle.call_count))
         stop.set()
         raise OSError("storage unavailable")
 
     provider().run(incoming, admit, stop)
-    assert seen == [("AP8=", 1, 0)]
-    receiver.release.assert_called_once_with(delivered=False)
-    receiver.accept.assert_not_called()
+    assert seen == [("AP8=", b"abcd", {"count": "12"}, 1)]
+    assert [call.args[0] for call in delivery.update.call_args_list] == [Delivery.REJECTED, Delivery.RELEASED]
+    assert delivery.settle.call_count == 2
     connection.close.assert_called_once()
 
 

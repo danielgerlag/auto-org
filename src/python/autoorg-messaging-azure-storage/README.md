@@ -1,11 +1,33 @@
 # Azure Storage Queues for AutoOrg (Python)
 
 Install `autoorg-messaging-azure-storage` alongside a compatible `autoorg-core`.
-`autoorg_core.messaging.discover_provider("azure-storage")` loads the factory
-through the `autoorg.messaging` entry point.
+The `autoorg.messaging` entry point supplies a factory, not a running consumer.
+With Azurite running and `requests` already created, send directly:
+
+```python
+from autoorg_core.messaging import BrokerMessage, MessagingConnection, MessagingOutput, discover_provider
+
+factory = discover_provider("azure-storage")
+connection = MessagingConnection("storage", factory.provider, {"connection_string": "UseDevelopmentStorage=true"})
+provider = factory.create(connection)
+try:
+    output = MessagingOutput("out", "storage", "Request", {"queue": "requests"})
+    provider.send(output, BrokerMessage("request-1", b'{"amount":42}', {}, {}))
+finally:
+    provider.close()
+```
+
+For input, create a `MessagingInput` with `queue` in its options and call
+`provider.run(input, admit, stop)` before closing. Pass a `threading.Event`
+for `stop`; `admit(message)` must return `AdmissionDisposition.ACCEPT` only
+after durable admission.
 
 Pre-create the source, poison and destination queues. Use a private connection
-string in production, not a checked-in secret. This example uses Azurite:
+string in production, not a checked-in secret. The illustrative TOML below
+requires the [bindings parser and mapper](https://github.com/danielgerlag/auto-org/pull/373)
+and a compatible [messaging host](https://github.com/danielgerlag/auto-org/pull/375).
+`parse_bindings` reads the routes; the LangGraph host must also discover the
+installed provider and start the consumers. Adapt the message names and target to your org.
 
 ```toml
 [messaging.storage]

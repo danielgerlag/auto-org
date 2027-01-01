@@ -1,5 +1,7 @@
 using System.Diagnostics;
+using System.Security.Cryptography;
 using System.Text;
+using System.Text.Json;
 using Amazon;
 using Amazon.SimpleNotificationService;
 using Amazon.SQS;
@@ -47,8 +49,12 @@ internal sealed class AwsProvider(IAmazonSQS sqs, IAmazonSimpleNotificationServi
         var queue = AwsMessagingProviderFactory.Required(input.Options, "queue");
         var url = (await sqs.GetQueueUrlAsync(queue, cancellationToken)).QueueUrl;
         var attributes = await sqs.GetQueueAttributesAsync(url, ["RedrivePolicy"], cancellationToken);
-        if (string.IsNullOrWhiteSpace(attributes.Attributes?.GetValueOrDefault("RedrivePolicy")))
+        var policy = attributes.Attributes?.GetValueOrDefault("RedrivePolicy");
+        if (string.IsNullOrWhiteSpace(policy))
             throw new InvalidOperationException("AWS input requires an SQS redrive policy for rejected messages.");
+        using var redrive = JsonDocument.Parse(policy);
+        var target = redrive.RootElement.GetProperty("deadLetterTargetArn").GetString()!.Split(':');
+        var deadLetter = new Sqs.GetQueueUrlRequest { QueueName = target[5], QueueOwnerAWSAccountId = target[4] };
         var request = new Sqs.ReceiveMessageRequest
         {
             QueueUrl = url, MaxNumberOfMessages = 1, WaitTimeSeconds = 2,
@@ -56,7 +62,17 @@ internal sealed class AwsProvider(IAmazonSQS sqs, IAmazonSimpleNotificationServi
         };
         while (!cancellationToken.IsCancellationRequested)
         {
-            var response = await sqs.ReceiveMessageAsync(request, cancellationToken);
+            Sqs.ReceiveMessageResponse response;
+            try
+            {
+                response = await sqs.ReceiveMessageAsync(request, cancellationToken);
+            }
+            catch (Exception ex) when (!cancellationToken.IsCancellationRequested && IsTransient(ex))
+            {
+                Trace.TraceWarning("Transient SQS poll failure; retrying: {0}", ex.Message);
+                await Task.Delay(TimeSpan.FromSeconds(2), cancellationToken);
+                continue;
+            }
             foreach (var item in response.Messages ?? [])
             {
                 cancellationToken.ThrowIfCancellationRequested();
@@ -71,22 +87,58 @@ internal sealed class AwsProvider(IAmazonSQS sqs, IAmazonSimpleNotificationServi
                     Trace.TraceError("SQS admission failed for {0}; leaving for retry: {1}", item.MessageId, ex);
                     continue;
                 }
-                switch (disposition)
+                if (disposition == AdmissionDisposition.Retry) continue;
+                if (disposition == AdmissionDisposition.Reject)
                 {
-                    case AdmissionDisposition.Accept:
-                        await sqs.DeleteMessageAsync(url, item.ReceiptHandle, cancellationToken);
-                        break;
-                    case AdmissionDisposition.Reject:
-                        await sqs.ChangeMessageVisibilityAsync(url, item.ReceiptHandle, 0, cancellationToken);
-                        break;
-                    case AdmissionDisposition.Retry:
-                        break;
-                    default:
-                        throw new InvalidOperationException("Invalid SQS admission disposition.");
+                    if (!await DeadLetterAsync(deadLetter, item, cancellationToken)) continue;
+                }
+                else if (disposition != AdmissionDisposition.Accept)
+                    throw new InvalidOperationException("Invalid SQS admission disposition.");
+                try
+                {
+                    await sqs.DeleteMessageAsync(url, item.ReceiptHandle, cancellationToken);
+                }
+                catch (AmazonSQSException ex) when (!cancellationToken.IsCancellationRequested && IsStale(ex))
+                {
+                    Trace.TraceWarning("SQS receipt expired for {0}; settlement not confirmed.", item.MessageId);
                 }
             }
         }
     }
+
+    private async Task<bool> DeadLetterAsync(Sqs.GetQueueUrlRequest target, Sqs.Message item, CancellationToken token)
+    {
+        var attributes = new Dictionary<string, Sqs.MessageAttributeValue>(item.MessageAttributes ?? []);
+        if (attributes.Count < 10)
+            attributes.TryAdd(Id, new Sqs.MessageAttributeValue { DataType = "String", StringValue = item.MessageId });
+        var fifo = target.QueueName.EndsWith(".fifo", StringComparison.Ordinal);
+        try
+        {
+            var response = await sqs.SendMessageAsync(new Sqs.SendMessageRequest
+            {
+                QueueUrl = (await sqs.GetQueueUrlAsync(target, token)).QueueUrl,
+                MessageBody = item.Body, MessageAttributes = attributes,
+                MessageGroupId = fifo ? item.Attributes["MessageGroupId"] : null,
+                MessageDeduplicationId = fifo ? item.MessageId : null
+            }, token);
+            if (!string.IsNullOrWhiteSpace(response.MessageId)) return true;
+            Trace.TraceError("Unconfirmed dead-letter transfer for {0}; leaving for redrive.", item.MessageId);
+        }
+        catch (Exception ex) when (!token.IsCancellationRequested && (ex is AmazonSQSException || IsTransient(ex)))
+        {
+            Trace.TraceError("Dead-letter transfer failed for {0}; leaving for redrive: {1}", item.MessageId, ex.Message);
+        }
+        return false;
+    }
+
+    private static bool IsTransient(Exception ex) =>
+        ex is HttpRequestException or TimeoutException or TaskCanceledException ||
+        ex is AmazonSQSException aws && ((int)aws.StatusCode is 408 or 429 or >= 500 ||
+            aws.Retryable?.Throttling == true || aws.ErrorCode is "RequestThrottled" or "Throttling" or "RequestTimeout");
+
+    private static bool IsStale(AmazonSQSException ex) =>
+        ex is Sqs.ReceiptHandleIsInvalidException or Sqs.MessageNotInflightException ||
+        ex.ErrorCode == "InvalidParameterValue" && ex.Message.Contains("expired", StringComparison.OrdinalIgnoreCase);
 
     public async Task SendAsync(MessagingOutput output, BrokerMessage message, CancellationToken cancellationToken)
     {
@@ -103,6 +155,7 @@ internal sealed class AwsProvider(IAmazonSQS sqs, IAmazonSimpleNotificationServi
         var fifo = destination.EndsWith(".fifo", StringComparison.Ordinal);
         if (fifo && string.IsNullOrEmpty(message.Key))
             throw new ArgumentException("AWS FIFO requires a message key.");
+        var deduplicationId = fifo ? Convert.ToHexStringLower(SHA256.HashData(Utf8.GetBytes(message.Id))) : null;
         var body = Utf8.GetString(message.Body);
         string confirmation;
         if (isQueue)
@@ -111,7 +164,7 @@ internal sealed class AwsProvider(IAmazonSQS sqs, IAmazonSimpleNotificationServi
             confirmation = (await sqs.SendMessageAsync(new Sqs.SendMessageRequest
             {
                 QueueUrl = url, MessageBody = body,
-                MessageGroupId = fifo ? message.Key : null, MessageDeduplicationId = fifo ? message.Id : null,
+                MessageGroupId = fifo ? message.Key : null, MessageDeduplicationId = deduplicationId,
                 MessageAttributes = headers.ToDictionary(h => h.Key,
                     h => new Sqs.MessageAttributeValue { DataType = "String", StringValue = h.Value })
             }, cancellationToken)).MessageId;
@@ -121,7 +174,7 @@ internal sealed class AwsProvider(IAmazonSQS sqs, IAmazonSimpleNotificationServi
             confirmation = (await sns.PublishAsync(new Sns.PublishRequest
             {
                 TopicArn = destination, Message = body,
-                MessageGroupId = fifo ? message.Key : null, MessageDeduplicationId = fifo ? message.Id : null,
+                MessageGroupId = fifo ? message.Key : null, MessageDeduplicationId = deduplicationId,
                 MessageAttributes = headers.ToDictionary(h => h.Key,
                     h => new Sns.MessageAttributeValue { DataType = "String", StringValue = h.Value })
             }, cancellationToken)).MessageId;

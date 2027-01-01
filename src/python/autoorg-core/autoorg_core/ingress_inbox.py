@@ -428,8 +428,7 @@ def _ts(ms: int | None) -> str | None:
     return None if ms is None else format_timestamp(ms)
 
 
-def entry_to_dict(e: InboxEntry) -> dict[str, Any]:
-    env, adm = e.envelope, e.admission
+def envelope_to_dict(env: OrgEnvelope) -> dict[str, Any]:
     env_dict: dict[str, Any] = {
         "envelopeId": env.envelope_id,
         "correlationId": env.correlation_id,
@@ -440,10 +439,15 @@ def entry_to_dict(e: InboxEntry) -> dict[str, Any]:
     }
     if env.root_envelope_id is not None:
         env_dict["rootEnvelopeId"] = env.root_envelope_id
+    return env_dict
+
+
+def entry_to_dict(e: InboxEntry) -> dict[str, Any]:
+    adm = e.admission
     return {
         "schema": SCHEMA,
         "scope": e.scope,
-        "envelope": env_dict,
+        "envelope": envelope_to_dict(e.envelope),
         "lane": {"key": e.lane_key, "seq": e.lane_seq},
         "admission": {
             "admittedAtUtc": format_timestamp(adm.admitted_at_ms),
