@@ -52,6 +52,8 @@ public sealed record OrgRuntimeConfig(
     IReadOnlyDictionary<string, AgentSandboxBindingEntry>? AgentSandboxBindings = null,
     McpServerBindingEntry? McpServerBinding = null)
 {
+    public MessagingBindings? Messaging { get; init; }
+
     /// <summary>
     /// When true (default), an agent's <c>emit_*</c> tool pins every outbound <c>Id</c> field to the
     /// same-named, non-empty field of the inbound message: omitted values are filled in and a different
@@ -203,7 +205,7 @@ public sealed record OrgRuntimeConfig(
             FileBinding: parsed.Files,
             SandboxBinding: parsed.Sandboxes,
             AgentSandboxBindings: parsed.AgentSandboxBindings.Count > 0 ? parsed.AgentSandboxBindings : null,
-            McpServerBinding: parsed.McpServer);
+            McpServerBinding: parsed.McpServer) { Messaging = parsed.Messaging.Connections.Count == 0 ? null : parsed.Messaging };
     }
 }
 

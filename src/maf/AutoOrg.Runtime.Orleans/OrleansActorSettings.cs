@@ -20,6 +20,7 @@ public sealed class OrleansActorSettings
     private readonly IReadOnlyDictionary<string, double>? _tunables;
     private readonly IReadOnlyDictionary<string, AgentSandboxBindingEntry>? _agentSandboxes;
     private readonly IReadOnlyDictionary<string, ToolBindingEntry>? _tools;
+    private readonly MessagingBindings? _messaging;
     private readonly ProofPolicy _proofPolicy;
     private readonly ProofTrustOptions _proofTrust;
     private readonly ConcurrentDictionary<string, Lazy<Task<BundleAdmission>>> _admissions = new(StringComparer.Ordinal);
@@ -40,6 +41,7 @@ public sealed class OrleansActorSettings
         _tunables = config.TunableOverrides;
         _agentSandboxes = config.AgentSandboxBindings;
         _tools = config.ToolBindings;
+        _messaging = config.Messaging;
         OrgBindingsLoader.ValidateWorkspaceLocks(_agentSandboxes, _tools, bundle.Spec);
         Delivery = CreateDelivery(bundle.Spec.Name, config.DeliveryBinding ?? DeliveryBindingEntry.Default);
         Bundle = bundle;
@@ -90,6 +92,7 @@ public sealed class OrleansActorSettings
     /// <summary>A kernel for a bundle a grain migrated to, whose tunables may differ.</summary>
     internal OrgStepKernel CreateKernel(OrgSpec spec)
     {
+        if (_messaging is not null) MessagingHost.Validate(spec, _messaging);
         OrgBindingsLoader.ValidateTunables(_tunables, spec);
         return new OrgStepKernel(spec, _tunables);
     }

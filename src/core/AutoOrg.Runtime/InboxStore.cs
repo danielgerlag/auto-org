@@ -372,6 +372,16 @@ public static class InboxEntryCodec
         return Encoding.UTF8.GetString(buffer.WrittenSpan);
     }
 
+    internal static string EnvelopeSha256(OrgEnvelope envelope)
+    {
+        // Use the inbox wire shape (including whole-valued floats), not CLR property names.
+        var buffer = new ArrayBufferWriter<byte>(512);
+        using (var writer = new Utf8JsonWriter(buffer, RelaxedWriter))
+            WriteEnvelope(writer, envelope);
+        using var document = JsonDocument.Parse(buffer.WrittenMemory);
+        return CanonicalJson.Sha256(document.RootElement);
+    }
+
     private static void WriteEnvelope(Utf8JsonWriter w, OrgEnvelope e)
     {
         w.WriteStartObject();
@@ -416,6 +426,14 @@ public static class InboxEntryCodec
                 w.WriteStartObject();
                 foreach (var kv in dict) { w.WritePropertyName(kv.Key); WriteValue(w, kv.Value); }
                 w.WriteEndObject();
+                break;
+            case ISet<string> set:
+                // Python's to_json_value sorts set members by Unicode scalar, not UTF-16 code unit.
+                w.WriteStartArray();
+                foreach (var member in set.OrderBy(s => Encoding.UTF8.GetBytes(s),
+                    Comparer<byte[]>.Create((a, b) => a.AsSpan().SequenceCompareTo(b))))
+                    w.WriteStringValue(member);
+                w.WriteEndArray();
                 break;
             case System.Collections.IEnumerable seq:
                 w.WriteStartArray();

@@ -43,6 +43,8 @@ public static class ControlPlaneHostBuilder
             : !string.IsNullOrWhiteSpace(options.BindingsPath)
             ? Path.GetDirectoryName(Path.GetFullPath(options.BindingsPath))
             : Directory.GetCurrentDirectory();
+        if (options.PluginDirectory is not null || baseBindings?.Messaging.Connections.Count > 0)
+            throw new OrgBindingsValidationException("Messaging plugins require --mode appliance.");
         if (baseBindings?.McpServer is not null)
             throw new NotSupportedException("[mcp_server] is not supported in --mode api yet; run the org as an appliance (`--mode appliance`) to expose MCP tools.");
         if (baseBindings is { Events.Count: > 0 })
