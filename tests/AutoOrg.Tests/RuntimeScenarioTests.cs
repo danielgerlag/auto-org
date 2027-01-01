@@ -282,10 +282,13 @@ public sealed class RuntimeScenarioTests
             Assert.False(refused.Ok);
             Assert.Equal("ADAPTER_ERROR", refused.ErrorCode);
             Assert.Contains("Unreleased", refused.ErrorMessage);
-            badSchedule["tools"]!["Lookup.find"]![0]!["pause"] = 0;
-            var invalidPause = await adapter.InvokeAsync("run_scenario", badSchedule);
-            Assert.False(invalidPause.Ok);
-            Assert.Equal("ADAPTER_ERROR", invalidPause.ErrorCode);
+            foreach (var pause in new JsonNode?[] { 0, null, "", "modelRetry" })
+            {
+                badSchedule["tools"]!["Lookup.find"]![0]!["pause"] = pause;
+                var invalidPause = await adapter.InvokeAsync("run_scenario", badSchedule.DeepClone().AsObject());
+                Assert.False(invalidPause.Ok);
+                Assert.Equal("ADAPTER_ERROR", invalidPause.ErrorCode);
+            }
         }
         finally { dir.Delete(recursive: true); }
     }
