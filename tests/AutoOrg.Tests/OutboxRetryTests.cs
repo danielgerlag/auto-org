@@ -23,6 +23,9 @@ public sealed class OutboxRetryTests
         msg Announced(id: Id)
         msg Forward(id: Id, n: Int)
         msg Forwarded(id: Id, n: Int)
+        msg Check(id: Id, n: Int)
+        msg Checked(id: Id, n: Int)
+        role Owner sla 1h timeout expire
         irreversible tool Bank {
           transfer(n: Int) -> Str
         }
@@ -52,9 +55,17 @@ public sealed class OutboxRetryTests
             last = f.n
             emit Forwarded(f.id, f.n) -> Payer
           }
+          on c: Check from Client {
+            last = c.n
+            emit Checked(c.id, c.n) -> Payer
+          }
         }
         stateless actor Payer {
           on f: Forwarded from Desk { call Bank.transfer(f.n) }
+          on c: Checked from Desk {
+            call Bank.transfer(c.n)
+            escalate Owner reason "checked"
+          }
         }
         """;
 
@@ -74,13 +85,14 @@ public sealed class OutboxRetryTests
         public string ToolName => "Bank";
         public Func<Exception?> Answer { get; set; } = () => null;
         public List<(int Transfer, string Key)> Calls { get; } = [];
-        /// <summary>A transfer whose call never returns, whatever its caller cancels.</summary>
+        /// <summary>A transfer whose call doesn't return before <see cref="Release"/>, whatever its caller cancels.</summary>
         public int? Hangs { get; set; }
+        public TaskCompletionSource<object?> Release { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
         public Task<object?> InvokeAsync(string opName, OrgCallContext ctx, IReadOnlyDictionary<string, object?> args, CancellationToken ct = default)
         {
             var transfer = Convert.ToInt32(args["n"]);
             lock (Calls) Calls.Add((transfer, ctx.IdempotencyKey!));
-            if (transfer == Hangs) return new TaskCompletionSource<object?>().Task;
+            if (transfer == Hangs) return Release.Task;
             return Answer() is { } error ? Task.FromException<object?>(error) : Task.FromResult<object?>("ok");
         }
     }
@@ -198,6 +210,22 @@ public sealed class OutboxRetryTests
             await desk.Engine.RecoverStaleDistributedOutboxesAsync(TimeSpan.Zero);
         }
         lock (desk.Bank.Calls) Assert.Equal(3, desk.Bank.Calls.Count(call => call.Transfer == 1));
+    }
+
+    /// <summary>The next host runs the stateless turn again, so what is left of it must not happen here too.</summary>
+    [Fact]
+    public async Task ACallThatReturnsAfterTheHostStoppedDoesNotContinueItsTurn()
+    {
+        await using var desk = new Desk();
+        desk.Bank.Hangs = 1;
+        var engine = desk.Engine;
+        var paying = desk.PayAsync(1, "Check");
+        for (var i = 0; i < 500 && desk.Bank.Calls.Count == 0; i++) await Task.Delay(10);
+        Assert.Single(desk.Bank.Calls);
+        await desk.RestartAsync().WaitAsync(TimeSpan.FromSeconds(15));
+        desk.Bank.Release.SetResult("ok");
+        await paying.WaitAsync(TimeSpan.FromSeconds(10));
+        Assert.DoesNotContain(engine.FlightLog, f => f.EventKind == "ESCALATED");
     }
 
     [Fact]

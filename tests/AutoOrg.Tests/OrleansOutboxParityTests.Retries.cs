@@ -7,6 +7,7 @@ using AutoOrg.Runtime;
 using AutoOrg.Runtime.Orleans;
 using AutoOrg.Server;
 using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Logging;
 using Orleans;
 using Orleans.Runtime;
 using Orleans.Runtime.Placement;
@@ -347,6 +348,24 @@ public sealed partial class OrleansOutboxParityTests
         Assert.Contains("attempts=5", Assert.Single(Warnings()));
         await rig.RunUntilAsync(TimeSpan.FromHours(3), () => rig.Silo.Ledger.Calls.Count);
         Assert.InRange(Warnings().Length, 3, 5);
+    }
+
+    /// <summary>The grain's own timer makes these attempts. A failure of its storage still warns.</summary>
+    [Fact]
+    public async Task ABackgroundFlushDoesNotWarnAboutEveryFailedAttempt()
+    {
+        var storage = new CopyingStorage();
+        await using var silo = await FlowSilo.StartAsync(new DeliveryBindingEntry(FailureBackoffMinSeconds: 0.001, FailureBackoffMaxSeconds: 0.001), storage);
+        var log = new OrleansProofPolicyTests.LogCapture();
+        silo.Host.Services.GetRequiredService<ILoggerFactory>().AddProvider(log);
+        silo.Ledger.During = _ => throw new TimeoutException("no answer");
+        await silo.TellAsync("Desk", "K", "Work");
+        await UntilAsync(() => Task.FromResult(silo.Ledger.Calls.Count >= 12), "twelve attempts");
+        string[] Warnings() => log.Warnings.Where(message => message.Contains("utbox")).ToArray();
+        Assert.Contains("is not delivered yet", Assert.Single(Warnings()));
+
+        storage.WriteError = new InvalidOperationException("storage is broken");
+        await UntilAsync(() => Task.FromResult(Warnings().Any(message => message.Contains("Background outbox flush failed"))), "the storage failure");
     }
 
     [Fact]

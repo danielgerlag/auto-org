@@ -73,6 +73,8 @@ internal sealed class BatchDelivery(
         // The receiver may have waited for its turn, or for a role, since the stored batch was checked.
         void CheckWindow(int next)
         {
+            // A tool can ignore the token and return after the stored batch's lease was lost. Its new holder runs this turn again.
+            if (below.InStoredBatch) ct.ThrowIfCancellationRequested();
             if (MayRepeatToolCall(batch with { DeliveredThrough = next })) below.CheckWindow?.Invoke();
         }
         CheckWindow(0);

@@ -810,9 +810,10 @@ public abstract class OrgActorGrainBase(
         RequestContext.Clear();
         try
         {
-            await FlushPendingOutboxAsync();
+            await FlushAsync();
         }
-        catch (Exception ex) when (IsDeferral(ex) || ex is OutboxWaitingException)
+        // A failed effect was recorded, and ReportWaiting or ParkAsync logs it when a person should know.
+        catch (Exception ex) when (IsDeferral(ex) || ex is OutboxWaitingException or EffectFailedException)
         {
             _logger?.LogDebug("Outbox flush of grain {GrainId} is deferred: {Reason}", this.GetGrainId(), ex.Message);
         }
@@ -872,14 +873,22 @@ public abstract class OrgActorGrainBase(
 
     public async Task<int> FlushPendingOutboxAsync()
     {
+        try { return await FlushAsync(); }
+        catch (EffectFailedException ex)
+        {
+            ExceptionDispatchInfo.Throw(ex.InnerException!);
+            throw;
+        }
+    }
+
+    /// <exception cref="EffectFailedException">An effect failed. That is recorded already.</exception>
+    private async Task<int> FlushAsync()
+    {
         ThrowIfRejected();
         // On [Reentrant] grains or [AlwaysInterleave] flush calls, concurrent callers await the in-flight flush
         // rather than returning 0 early while their own committed outbox items are still queued.
         while (_activeFlushTask is { } running)
-        {
-            try { await running; }
-            catch (EffectFailedException ex) { ExceptionDispatchInfo.Throw(ex.InnerException!); }
-        }
+            await running;
 
         var task = DrainPendingOutboxCoreAsync();
         _activeFlushTask = task;
@@ -888,7 +897,6 @@ public abstract class OrgActorGrainBase(
         catch (Exception ex)
         {
             stopped = ex is not (OutboxWaitingException or EffectFailedException);
-            if (ex is EffectFailedException failed) ExceptionDispatchInfo.Throw(failed.InnerException!);
             throw;
         }
         finally
