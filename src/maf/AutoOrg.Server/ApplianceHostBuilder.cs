@@ -754,12 +754,20 @@ internal sealed class DeclarativeOrleansEffectHost(
 
     public void OnTurnStarted(OrgEnvelope envelope, string actorName) => engine.RecordActorTurnStarted(envelope, actorName);
 
-    public void OnTurnDecided(OrleansTurn turn) => engine.RecordActorDecision(
-        turn.Envelope, turn.ActorName, turn.EntityKey, turn.LawSha256, turn.StateBefore, turn.EffectResults, turn.RebasedStates, turn.Outcome);
+    public void OnTurnDecided(OrleansTurn turn)
+    {
+        engine.RecordActorDecision(
+            turn.Envelope, turn.ActorName, turn.EntityKey, turn.LawSha256, turn.StateBefore, turn.EffectResults, turn.RebasedStates, turn.Outcome);
+        var actor = _actors[turn.ActorName];
+        if (actor.IsStateless)
+            engine.RecordActorTurn(turn.Envelope, actor, turn.EntityKey, turn.Outcome, turn.Elapsed);
+    }
 
     public Task OnTurnExecutedAsync(OrgEnvelope envelope, string actorName, string entityKey, StepOutcome outcome, TimeSpan elapsed, CancellationToken ct = default)
     {
-        engine.RecordActorTurn(envelope, _actors[actorName], entityKey, outcome, elapsed);
+        var actor = _actors[actorName];
+        if (!actor.IsStateless)
+            engine.RecordActorTurn(envelope, actor, entityKey, outcome, elapsed);
         return Task.CompletedTask;
     }
 
