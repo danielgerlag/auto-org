@@ -131,7 +131,7 @@ public sealed partial class IngressInboxTests
                 .UseInMemoryReminderService())
             .ConfigureServices(services =>
             {
-                services.AddSingleton(OrleansTestSettings.NoActors);
+                services.AddOrgActorGrains(OrleansTestSettings.NoActors);
                 services.AddSingleton(settings);
                 services.AddSingleton(executor);
                 services.AddSingleton<IngressLaneCapacity>();

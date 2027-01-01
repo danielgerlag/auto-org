@@ -99,3 +99,8 @@ duplicate, or deliberate filtering; `Retry` for transient failures; `Reject` for
 (reject or dead-letter according to broker policy). Exceptions must not acknowledge a delivery.
 Do not advance a partition offset past a pending retry. Sends must wait for broker confirmation and
 raise on failure or uncertainty. Reuse the same logical ID on retry; this is not an exactly-once guarantee.
+
+A send that isn't confirmed is repeated [like any failed delivery](/persistence#failed-deliveries), by default for
+23 hours, with the same ID. Unlike a tool call, an output can also be sent after that without anyone's confirmation:
+when an operator requeues it, or when the host was down for longer. Consumers should recognize repeated IDs
+for as long as they can arrive, which can be longer than a broker's own deduplication window.

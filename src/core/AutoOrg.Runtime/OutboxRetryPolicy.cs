@@ -89,7 +89,7 @@ public interface ITemporaryFailure;
 /// <summary>Sorts delivery failures by whether they can pass.</summary>
 public static class DeliveryFailures
 {
-    private const string AgentTurnKey = "autoorg.agent_turn", NotSentKey = "autoorg.not_sent";
+    private const string AgentTurnKey = "autoorg.agent_turn", NotSentKey = "autoorg.not_sent", KindKey = "autoorg.failure_kind";
     private static ImmutableArray<Func<Exception, bool>> _recognizers = [];
 
     /// <summary>Adds a check for the temporary failures of an SDK that this assembly doesn't reference.</summary>
@@ -98,6 +98,12 @@ public static class DeliveryFailures
 
     /// <summary>Marks the failure of an agent's turn, which costs model tokens each time it is repeated.</summary>
     public static void MarkAgentTurn(Exception error) => error.Data[AgentTurnKey] = true;
+
+    /// <summary>
+    /// Stores the answer of <see cref="KindOf"/> in the error, for a caller in another process. Serialization keeps an
+    /// exception's data, but loses for example the HTTP status.
+    /// </summary>
+    public static void MarkKind(Exception error, DeliveryFailureKind kind) => error.Data[KindKey] = kind.ToString();
 
     /// <summary>Marks a tool call that failed before its adapter was reached, so it can't have taken effect.</summary>
     public static void MarkNotSent(Exception error) => error.Data[NotSentKey] = true;
@@ -112,6 +118,7 @@ public static class DeliveryFailures
         if (IsAgentTurn(error)) return DeliveryFailureKind.Limited;
         for (var cause = error; cause is not null; cause = cause.InnerException)
         {
+            if (cause.Data[KindKey] is string marked && Enum.TryParse<DeliveryFailureKind>(marked, out var kind)) return kind;
             if (_recognizers.Any(isTemporary => isTemporary(cause))) return DeliveryFailureKind.Temporary;
             switch (cause)
             {

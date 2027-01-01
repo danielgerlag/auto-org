@@ -70,7 +70,7 @@ public class OrleansSpikeTests
             })
             .ConfigureServices(services =>
             {
-                services.AddSingleton(OrleansTestSettings.For(bundle));
+                services.AddOrgActorGrains(OrleansTestSettings.For(bundle));
                 services.AddSingleton<IOrleansEffectHost>(effectHost);
             })
             .Build();
@@ -250,7 +250,7 @@ public class OrleansSpikeTests
             })
             .ConfigureServices(services =>
             {
-                services.AddSingleton(OrleansTestSettings.For(b1));
+                services.AddOrgActorGrains(OrleansTestSettings.For(b1));
                 services.AddSingleton<IOrleansEffectHost>(effectHost);
             })
             .Build();
@@ -306,8 +306,8 @@ public class OrleansSpikeTests
 
         public async Task DispatchOutboxItemAsync(string correlationId, string actorName, string entityKey, PendingOutboxItemDto item, CancellationToken ct = default)
         {
-            if (FailAllOutbox || (FailIrreversibleTools && item.Kind == "irreversible_tool"))
-                throw new IOException("SIMULATED_OUTBOX_FAILURE");
+            if (FailAllOutbox) throw new IOException("SIMULATED_OUTBOX_FAILURE");
+            if (FailIrreversibleTools && item.Kind == "irreversible_tool") throw new InvalidOperationException("SIMULATED_OUTBOX_FAILURE");
 
             if (item.Kind == "emit" && _actors.TryGetValue(item.TargetOrTool, out var targetActor))
             {
@@ -401,7 +401,7 @@ public class OrleansSpikeTests
             })
             .ConfigureServices(services =>
             {
-                services.AddSingleton(OrleansTestSettings.For(bundle));
+                services.AddOrgActorGrains(OrleansTestSettings.For(bundle));
                 services.AddSingleton<IOrleansEffectHost>(sp => effectHost = new RoutingEffectHost(bundle, sp.GetRequiredService<IGrainFactory>()));
             })
             .Build();
@@ -494,7 +494,7 @@ public class OrleansSpikeTests
             })
             .ConfigureServices(services =>
             {
-                services.AddSingleton(OrleansTestSettings.For(bundle));
+                services.AddOrgActorGrains(OrleansTestSettings.For(bundle));
                 services.AddSingleton<IOrleansEffectHost>(sp =>
                 {
                     effectHost = new RoutingEffectHost(bundle, sp.GetRequiredService<IGrainFactory>()) { FailAllOutbox = true };
@@ -652,7 +652,7 @@ public class OrleansSpikeTests
                 .UseInMemoryReminderService())
             .ConfigureServices(services =>
             {
-                services.AddSingleton(OrleansTestSettings.For(bundle));
+                services.AddOrgActorGrains(OrleansTestSettings.ForWithShortWaits(bundle));
                 services.AddKeyedSingleton<Orleans.Storage.IGrainStorage>("AutoOrgStore", (sp, _) =>
                     new InterceptingGrainStorage(sp.GetRequiredKeyedService<Orleans.Storage.IGrainStorage>("RecoveryStore"))
                     {
@@ -794,7 +794,7 @@ public class OrleansSpikeTests
         {
             // Background retries count toward the same limit as these foreground flushes.
             try { await grain.FlushPendingOutboxAsync(); }
-            catch (TException) { return false; }
+            catch (Exception ex) when (ex is TException or OutboxWaitingException) { return false; }
             return (await grain.InspectStateAsync()).PendingOutbox.Count == 0;
         }, "failed outbox to reach the dead-letter threshold");
 
@@ -909,7 +909,7 @@ public class OrleansSpikeTests
             })
             .ConfigureServices(services =>
             {
-                services.AddSingleton(OrleansTestSettings.For(bundle));
+                services.AddOrgActorGrains(OrleansTestSettings.For(bundle));
                 services.AddSingleton<IOrleansEffectHost>(new FaultInjectingEffectHost());
                 services.AddKeyedSingleton<Orleans.Storage.IGrainStorage>("AutoOrgStore", (sp, _) =>
                 {
@@ -982,7 +982,7 @@ public class OrleansSpikeTests
             })
             .ConfigureServices(services =>
             {
-                services.AddSingleton(OrleansTestSettings.For(bundle));
+                services.AddOrgActorGrains(OrleansTestSettings.For(bundle));
                 services.AddSingleton<IOrleansEffectHost>(sp => effectHost = new RoutingEffectHost(bundle, sp.GetRequiredService<IGrainFactory>()));
                 services.AddKeyedSingleton<Orleans.Storage.IGrainStorage>("AutoOrgStore", (sp, _) =>
                 {
@@ -1088,7 +1088,7 @@ public class OrleansSpikeTests
                 .UseInMemoryReminderService())
             .ConfigureServices(services =>
             {
-                services.AddSingleton(OrleansTestSettings.For(bundle));
+                services.AddOrgActorGrains(OrleansTestSettings.ForWithShortWaits(bundle));
                 services.AddSingleton<IOrleansEffectHost>(sp =>
                     effectHost = new RoutingEffectHost(bundle, sp.GetRequiredService<IGrainFactory>()) { FailIrreversibleTools = true });
             })
@@ -1110,7 +1110,7 @@ public class OrleansSpikeTests
             var handoff = await executor.ExecuteAsync(entry, CancellationToken.None);
             Assert.Equal(InboxOutcome.Committed, handoff.Outcome);
             Assert.False(handoff.OutputsComplete);
-            await Assert.ThrowsAsync<IOException>(() => handoff.DeferredFlush!(CancellationToken.None));
+            await Assert.ThrowsAsync<InvalidOperationException>(() => handoff.DeferredFlush!(CancellationToken.None));
 
             var snapshot = await grain.InspectStateAsync();
             var failed = Assert.Single(snapshot.PendingOutbox.Concat(snapshot.DeadOutbox), item => item.Kind == "irreversible_tool");
@@ -1128,7 +1128,7 @@ public class OrleansSpikeTests
             });
             Assert.Equal("Committed", unrelated.Outcome);
 
-            await DrainFailingOutboxAsync<IOException>(grain);
+            await DrainFailingOutboxAsync<InvalidOperationException>(grain);
 
             var state = await grain.InspectStateAsync();
             Assert.Empty(state.PendingOutbox);

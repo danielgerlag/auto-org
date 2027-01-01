@@ -1,3 +1,4 @@
+using System.Collections.Concurrent;
 using AutoOrg.Core;
 using AutoOrg.Runtime;
 using Microsoft.Agents.AI;
@@ -425,6 +426,10 @@ public sealed class OrgFabricEngine : IOrgIngressEngine, IOutboxStatsSource, IAs
     public async ValueTask DisposeAsync()
     {
         _disposed = true;
+        // Deliveries that a sweep left running still use what is disposed below. One that hangs is left behind.
+        for (var (slot, limit) = (0, DateTime.UtcNow.AddSeconds(5)); slot < RecoveryConcurrency; slot++)
+            if (!await _recoverySlots.WaitAsync(limit > DateTime.UtcNow ? limit - DateTime.UtcNow : TimeSpan.Zero).ConfigureAwait(false)) break;
+        _outboxLeases.Close();
         await InternalDelivery.DisposeAsync().ConfigureAwait(false);
         await Timers.DisposeAsync().ConfigureAwait(false);
         ReminderScheduler? remDisp;
@@ -768,6 +773,7 @@ public sealed class OrgFabricEngine : IOrgIngressEngine, IOutboxStatsSource, IAs
     /// agent's failure is escalated instead of thrown.
     /// </param>
     /// <param name="isRetry">The emit was sent before, so it goes ahead of first deliveries at a receiver with a limit.</param>
+    /// <param name="firstFailedAtUtc">When it first failed. Once the retry window since then is over, an agent's turn doesn't start.</param>
     /// <exception cref="DeliveryDeferredException">
     /// The emit is stored, and the receiver stayed at its <c>[delivery.targets]</c> limit for <c>receiver_wait_ms</c>. Send the emit again later, without counting a failure.
     /// </exception>
@@ -782,9 +788,16 @@ public sealed class OrgFabricEngine : IOrgIngressEngine, IOutboxStatsSource, IAs
         CancellationToken ct = default,
         int hopCount = 0,
         bool isStored = true,
-        bool isRetry = false)
+        bool isRetry = false,
+        DateTimeOffset? firstFailedAtUtc = null)
     {
-        var context = _enclosing.Begin();
+        void CheckWindow()
+        {
+            if (OutboxRetry.IsWindowOver(firstFailedAtUtc, TimeProvider.GetUtcNow()))
+                throw new OutboxRetryWindowException(firstFailedAtUtc!.Value, lastError: null);
+        }
+
+        var context = _enclosing.Begin() with { CheckWindow = firstFailedAtUtc is null ? null : CheckWindow, FailingSince = () => firstFailedAtUtc };
         var root = inboxRootEnvelopeId ?? context.InboxRoot ?? envelopeId;
         return RouteAsync(
             new OrgEnvelope(envelopeId, correlationId, sender, target, msgType, payload, root),
@@ -859,6 +872,20 @@ public sealed class OrgFabricEngine : IOrgIngressEngine, IOutboxStatsSource, IAs
     public void RecordIngressEvent(string correlationId, string kind, string detail)
         => RecordFlight(correlationId, "Ingress", kind, detail);
 
+    /// <summary>For a host that keeps its own outboxes: whether a delivery that failed with this error can succeed later.</summary>
+    public static DeliveryFailureKind KindOfDeliveryFailure(Exception error) => BatchDelivery.KindOf(error, failedEffect: null);
+
+    /// <summary>For a host that keeps its own outboxes: records what happened to one of its effects.</summary>
+    public void RecordOutboxEvent(string correlationId, string actorName, string key, string kind, string detail)
+        => RecordFlight(correlationId, $"{actorName}[{key}]", kind, detail);
+
+    /// <summary>For a host that keeps its own outboxes: a message to an agent was given up, so its role takes over.</summary>
+    public void RecordUndeliveredAgentMessage(string correlationId, string agentName, string errorType)
+    {
+        if (Current.Agents.TryGetValue(agentName, out var binding))
+            _events.RecordHarnessEscalation(correlationId, binding.Agent, "AGENT_ERROR_ESCALATE", $"ModelError:{errorType}");
+    }
+
     public void RecordEmitTargetRemoved(string correlationId, string sender, string target, string msgType)
         => _events.RecordEmitTargetRemoved(Current.Spec.Name, correlationId, sender, target, msgType);
 
@@ -907,35 +934,56 @@ public sealed class OrgFabricEngine : IOrgIngressEngine, IOutboxStatsSource, IAs
     /// Redelivers stale batches, including deferred remote receiver work, using original
     /// effect identities and acknowledging each completed batch separately.
     /// </summary>
+    /// <param name="minAge">Zero for everything that is due, when a host starts.</param>
     public async Task<int> RecoverStaleDistributedOutboxesAsync(TimeSpan minAge, CancellationToken ct = default)
     {
         var stale = await ActorStore.LoadStalePendingOutboxesAsync(Current.Actors, minAge, ct).ConfigureAwait(false);
-        int recovered = 0;
         // Several actors at once, those that never failed first: a tool that is down can hold each of its calls until they time out.
-        await Parallel.ForEachAsync(stale.OrderBy(entry => entry.PendingBatches.Any(b => b.FirstFailedAtUtc is not null)),
-            new ParallelOptions { MaxDegreeOfParallelism = RecoveryConcurrency, CancellationToken = ct },
-            async (candidate, stop) =>
+        var waiting = new ConcurrentQueue<ActorPersistedEntry>(stale.OrderBy(entry => entry.PendingBatches.Any(b => b.FirstFailedAtUtc is not null)));
+        var recovered = 0;
+        var workers = new List<Task>();
+        while (workers.Count < Math.Min(stale.Count, RecoveryConcurrency) && _recoverySlots.Wait(0, CancellationToken.None))
+            workers.Add(Task.Run(WorkAsync, CancellationToken.None));
+
+        // A call that hangs keeps its slot, but the next sweep must still find what the other actors have to retry.
+        try { await Task.WhenAll(workers).WaitAsync(RecoveryWait, CancellationToken.None).ConfigureAwait(false); }
+        catch (TimeoutException) { waiting.Clear(); }
+        ct.ThrowIfCancellationRequested();
+        return Volatile.Read(ref recovered);
+
+        async Task WorkAsync()
+        {
+            try
             {
-                if (!Current.Actors.TryGetValue(candidate.ActorName, out var actor)) return;
-                foreach (var batch in candidate.PendingBatches)
+                while (!ct.IsCancellationRequested && waiting.TryDequeue(out var candidate))
                 {
-                    try
+                    if (!Current.Actors.TryGetValue(candidate.ActorName, out var actor)) continue;
+                    foreach (var batch in candidate.PendingBatches)
                     {
-                        if (!await DeliverStoredAsync((actor, candidate.Key, batch), _enclosing.Begin(), stop).ConfigureAwait(false)) continue;
-                        OrgTelemetry.OutboxRecovered.Add(1,
-                            new KeyValuePair<string, object?>("org.name", Current.Spec.Name),
-                            new KeyValuePair<string, object?>("reason", "reaper"));
-                        Interlocked.Increment(ref recovered);
-                    }
-                    catch (OperationCanceledException) when (stop.IsCancellationRequested) { throw; }
-                    catch (Exception)
-                    {
-                        // Failure and dead-letter transition were already recorded on the batch.
+                        try
+                        {
+                            if (!await DeliverStoredAsync((actor, candidate.Key, batch), _enclosing.Begin(), ct).ConfigureAwait(false)) continue;
+                            OrgTelemetry.OutboxRecovered.Add(1,
+                                new KeyValuePair<string, object?>("org.name", Current.Spec.Name),
+                                new KeyValuePair<string, object?>("reason", minAge == TimeSpan.Zero ? "startup" : "reaper"));
+                            Interlocked.Increment(ref recovered);
+                        }
+                        catch (Exception)
+                        {
+                            // Failure and dead-letter transition were already recorded on the batch.
+                        }
+                        if (ct.IsCancellationRequested) return;
                     }
                 }
-            }).ConfigureAwait(false);
-        return recovered;
+            }
+            finally { _recoverySlots.Release(); }
+        }
     }
+
+    private readonly SemaphoreSlim _recoverySlots = new(RecoveryConcurrency, RecoveryConcurrency);
+
+    /// <summary>How long a recovery sweep waits for its deliveries. Those that take longer go on, and the next sweep starts beside them.</summary>
+    public TimeSpan RecoveryWait { get; set; } = TimeSpan.FromSeconds(10);
 
     private const int RecoveryConcurrency = 8;
 

@@ -303,15 +303,17 @@ public sealed class OrleansProofPolicyTests : IDisposable
             => Task.CompletedTask;
     }
 
-    private sealed class LogCapture : ILoggerProvider, ILogger
+    internal sealed class LogCapture : ILoggerProvider, ILogger
     {
         public ConcurrentQueue<string> Errors { get; } = new();
+        public ConcurrentQueue<string> Warnings { get; } = new();
         public ILogger CreateLogger(string categoryName) => this;
         public IDisposable? BeginScope<TState>(TState state) where TState : notnull => null;
-        public bool IsEnabled(LogLevel logLevel) => logLevel >= LogLevel.Error;
+        public bool IsEnabled(LogLevel logLevel) => logLevel >= LogLevel.Warning;
         public void Log<TState>(LogLevel logLevel, EventId eventId, TState state, Exception? exception, Func<TState, Exception?, string> formatter)
         {
-            if (IsEnabled(logLevel)) Errors.Enqueue(formatter(state, exception));
+            if (logLevel >= LogLevel.Error) Errors.Enqueue(formatter(state, exception));
+            else if (logLevel == LogLevel.Warning) Warnings.Enqueue(formatter(state, exception));
         }
         public void Dispose() { }
     }
