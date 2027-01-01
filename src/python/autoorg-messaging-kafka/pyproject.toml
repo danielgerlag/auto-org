@@ -1,0 +1,21 @@
+[build-system]
+requires = ["setuptools>=77"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "autoorg-messaging-kafka"
+version = "0.1.0a12"
+description = "Kafka input and output bindings for AutoOrg"
+readme = "README.md"
+license = "MIT"
+requires-python = ">=3.11"
+dependencies = ["autoorg-core==0.1.0a12", "confluent-kafka>=2.8,<3"]
+
+[project.entry-points."autoorg.messaging"]
+kafka = "autoorg_messaging_kafka:KafkaProviderFactory"
+
+[project.optional-dependencies]
+dev = ["pytest>=8", "build>=1.2"]
+
+[tool.setuptools]
+packages = ["autoorg_messaging_kafka"]
