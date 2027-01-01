@@ -390,7 +390,10 @@ public sealed class PolicyImpactTests
     [Fact]
     public void TemporalEvaluation_IsUnsupportedOnlyForTheAffectedClaim()
     {
-        var report = Analyze(Monitors, Monitors.Replace("ready = true", "ready = 1"));
+        // A first decision without a matching row leaves the monitor without a Boolean.
+        var candidate = Monitors.Replace("actor Recorder", "decision Ready() -> Bool first { false => true }\nactor Recorder")
+            .Replace("ready = true", "ready = Ready()");
+        var report = Analyze(Monitors, candidate);
 
         var onTime = Assert.Single(report.Guarantees, g => g.Name == "OnTime");
         Assert.Equal(ImpactStatus.Unsupported, onTime.Status);

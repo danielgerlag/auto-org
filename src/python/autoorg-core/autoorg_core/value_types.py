@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import json
 import math
+from dataclasses import dataclass
 from typing import Any, Iterable, Mapping
 
 from .file_store import OrgFile, is_file_list_type, is_file_type, unwrap_optional_type
@@ -23,14 +24,38 @@ def _is_sequence(v: Any) -> bool:
     return isinstance(v, (list, tuple, set, frozenset))
 
 
+@dataclass(frozen=True)
+class _RecordMember:
+    fields: tuple[tuple[str, Any], ...]
+
+
+class MixedSet(tuple):
+    """A literal or collect result containing values Python's native set would conflate."""
+
+
+def literal_set(values: Iterable[Any]) -> set[Any] | MixedSet:
+    # Validate each distinct runtime type before narrowing to the target element type.
+    members = {(type(x), x): x for x in map(set_member, values)}
+    native = set(members.values())
+    return native if len(native) == len(members) else MixedSet(members.values())
+
+
+def member_text(value: Any) -> str:
+    if isinstance(value, (list, tuple, dict, set, frozenset, _RecordMember, OrgFile)):
+        return json.dumps(to_json_value(value), sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+    return net_str(value)
+
+
 def to_json_value(v: Any) -> Any:
     """JSON-safe form of a runtime value: sets become sorted lists (their declared type restores them on decode)."""
     if isinstance(v, OrgFile):
         return v.to_dict()
-    if isinstance(v, (set, frozenset)):
-        items = [to_json_value(x) for x in v]
+    if isinstance(v, _RecordMember):
+        return to_json_value(dict(v.fields))
+    if isinstance(v, (set, frozenset, MixedSet)):
         # Ordinal comparison in .NET orders UTF-16 code units, including surrogate pairs.
-        return sorted(items, key=lambda x: (x is not None, net_str(x).encode("utf-16-be", "surrogatepass")))
+        ordered = sorted(v, key=lambda x: (x is not None, member_text(x).encode("utf-16-be", "surrogatepass")))
+        return [to_json_value(x) for x in ordered]
     if isinstance(v, dict):
         return {k: to_json_value(x) for k, x in v.items()}
     if isinstance(v, (list, tuple)):
@@ -57,10 +82,7 @@ def set_member(value: Any) -> Any:
     if isinstance(value, (set, frozenset)):
         return frozenset(set_member(x) for x in value)
     if isinstance(value, dict):
-        file, error = OrgFile.try_from_obj(value)
-        if error:
-            raise ValueError(error)
-        return file
+        return _RecordMember(tuple((k, set_member(v)) for k, v in value.items()))
     return value
 
 
@@ -70,6 +92,8 @@ def coerce(value: Any, type_name: str | None, *, state: bool = False) -> Any:
     descriptor dict, and a structured value in a Str/Id/Hash field -> its compact JSON text."""
     if value is None or not type_name:
         return value
+    if isinstance(value, _RecordMember):
+        value = to_json_value(value)
     t = unwrap_optional_type(type_name)
     if state and isinstance(value, float) and not math.isfinite(value):
         raise ValueError(f"Expected a finite number for {type_name}.")

@@ -45,8 +45,43 @@ public static class OrgValueTypes
         => Coerce(value, typeName, state: true);
 
     public static IEnumerable<object?> OrderedMembers(IEnumerable<object?> members)
-        => members.OrderBy(x => x is not null)
-            .ThenBy(x => Convert.ToString(x, CultureInfo.InvariantCulture), StringComparer.Ordinal);
+        => members.OrderBy(MemberText, StringComparer.Ordinal);
+
+    internal static string? MemberText(object? member) => member switch
+    {
+        null => null,
+        IEnumerable and not string => JsonSerializer.Serialize(CanonicalMember(member), CompactJson),
+        _ => Convert.ToString(member, CultureInfo.InvariantCulture)
+    };
+
+    private static object? CanonicalMember(object? value) => value switch
+    {
+        IReadOnlyDictionary<string, object?> map => map.OrderBy(p => p.Key, StringComparer.Ordinal)
+            .ToDictionary(p => p.Key, p => CanonicalMember(p.Value), StringComparer.Ordinal),
+        ISet<string> or ISet<object?> => OrderedMembers((IEnumerable<object?>)value).Select(CanonicalMember).ToArray(),
+        IEnumerable items and not string => items.Cast<object?>().Select(CanonicalMember).ToArray(),
+        _ => value
+    };
+
+    // Nested collections and File descriptors are rebuilt on assignment and reload. Reference
+    // equality would count a repeated insertion as a new member every time.
+    private sealed class MemberComparer : IEqualityComparer<object?>
+    {
+        public static readonly MemberComparer Instance = new();
+        public new bool Equals(object? x, object? y) => x is IEnumerable and not string
+            ? y is IEnumerable and not string && MemberText(x) == MemberText(y)
+            : object.Equals(x, y);
+        public int GetHashCode(object? value) => value is IEnumerable and not string
+            ? StringComparer.Ordinal.GetHashCode(MemberText(value)!) : value?.GetHashCode() ?? 0;
+    }
+
+    internal static object LiteralSet(IEnumerable<object?> values)
+    {
+        var members = values.ToList();
+        return members.All(x => x is null or string)
+            ? members.Cast<string?>().ToHashSet(StringComparer.Ordinal)
+            : members.ToHashSet(MemberComparer.Instance);
+    }
 
     public static object? CoerceSetMember(object? value, string typeName)
         => TryGetElementType(OrgFile.UnwrapOptionalType(typeName), "Set", out var element)
@@ -67,8 +102,9 @@ public static class OrgValueTypes
             if (!set) return members.ToList();
             return OrgFile.UnwrapOptionalType(element) switch
             {
-                "Int" or "Int64" or "Float" or "Double" or "Decimal" or "Bool" or "File" => members.ToHashSet(),
-                _ when element.Contains('<') => members.ToHashSet(),
+                "Int" or "Int64" or "Float" or "Double" or "Decimal" or "Bool" => members.ToHashSet(),
+                "File" => members.ToHashSet(MemberComparer.Instance),
+                _ when element.Contains('<') => members.ToHashSet(MemberComparer.Instance),
                 _ => members.Select(x => x is null ? null : Convert.ToString(x, CultureInfo.InvariantCulture))
                     .ToHashSet(StringComparer.Ordinal)
             };

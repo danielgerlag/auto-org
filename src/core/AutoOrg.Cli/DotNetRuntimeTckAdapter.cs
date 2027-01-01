@@ -423,10 +423,14 @@ public partial class DotNetRuntimeTckAdapter : IRuntimeTckAdapter
         var kernel = new OrgStepKernel(bundle.Spec, tunables);
 
         ActorInstanceState state;
-        if (p["state"] is JsonObject stObj)
-            state = DeserializeState(stObj, actor);
-        else
-            state = ActorInstanceState.CreateInitial(actor);
+        try
+        {
+            state = p["state"] is JsonObject stObj ? DeserializeState(stObj, actor) : ActorInstanceState.CreateInitial(actor);
+        }
+        catch (InvalidOperationException ex)
+        {
+            return new TckResponse(true, new JsonObject { ["outcome"] = "contract_violation", ["errorCode"] = "EVAL_ERROR", ["detail"] = ex.Message });
+        }
 
         var envObj = p["envelope"]!.AsObject();
         var payload = DeserializeMap(envObj["payload"]?.AsObject());

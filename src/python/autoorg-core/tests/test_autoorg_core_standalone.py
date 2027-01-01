@@ -334,6 +334,35 @@ def test_state_collections_recurse_without_losing_null_or_numeric_type() -> None
     assert state["seen"] == {2, None} and any(type(x) is int for x in state["seen"])
 
 
+def test_collect_preserves_distinct_types_until_assignment() -> None:
+    from autoorg_core.kernel import eval_decision, eval_expr
+    from autoorg_core.value_types import coerce
+
+    def members(*values):
+        return {"$type": "set", "elements": [_lit(v) for v in values]}
+
+    assert eval_expr(_bin("==", members(1, True), members(True, 1)), {})
+    assert len(eval_expr(members(1, 1.0), {})) == 2
+    decision = {"name": "Pick", "hitPolicy": "collect", "rows": [
+        {"condition": _lit(True), "result": members(1, 2)},
+        {"condition": _lit(True), "result": _lit(True)}]}
+    result = eval_decision(decision, {}, {})
+    assert len(result) == 3
+    with pytest.raises(ValueError, match="32-bit"):
+        coerce(result, "Set<Int>", state=True)
+
+
+def test_structured_members_are_coerced_only_at_the_destination() -> None:
+    from autoorg_core.kernel import eval_expr
+    from autoorg_core.value_types import coerce, to_json_value
+
+    doc = {"id": "doc", "sha256": "abc", "media_type": "text/plain", "filename": "", "size_bytes": 3}
+    values = eval_expr({"$type": "set", "elements": [_lit(doc), _lit(doc)]}, {})
+    assert coerce(values, "Set<Str>", state=True) == {json.dumps(doc, separators=(",", ":"))}
+    assert to_json_value(coerce(values, "Set<File>", state=True)) == [doc]
+    assert to_json_value(coerce([[2], [1], [2]], "Set<List<Int>>", state=True)) == [[1], [2]]
+
+
 def test_local_set_does_not_collapse_bool_and_int_before_state_validation() -> None:
     fields = [{"name": "seen", "typeName": "Set<Str>", "defaultValue": _lit([])}]
     body = [{"$type": "assign", "targetField": "local", "value": {"$type": "set", "elements": [_lit(1), _lit(True)]}},

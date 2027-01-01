@@ -40,8 +40,7 @@ public static class ExprEvaluator
                 return null;
 
             case SetLiteralExpr setLit:
-                var items = setLit.Elements.Select(el => Evaluate(el, env, tunableOverrides, tunableKeyPrefix, nextTunableIndex)).ToList();
-                return items.All(x => x is null or string) ? items.Cast<string?>().ToHashSet(StringComparer.Ordinal) : items.ToHashSet();
+                return OrgValueTypes.LiteralSet(setLit.Elements.Select(el => Evaluate(el, env, tunableOverrides, tunableKeyPrefix, nextTunableIndex)));
 
             case UnaryExpr un when un.Op == "!":
                 return !ToBool(Evaluate(un.Operand, env, tunableOverrides, tunableKeyPrefix, nextTunableIndex));
@@ -170,7 +169,7 @@ public static class ExprEvaluator
             ">=" => ToDouble(l) >= ToDouble(r),
             "+" => l is int li && r is int ri ? checked(li + ri) : (object)(ToDouble(l) + ToDouble(r)),
             "-" => l is int li2 && r is int ri2 ? checked(li2 - ri2) : (object)(ToDouble(l) - ToDouble(r)),
-            "in" => Members(r)?.Contains(Convert.ToString(l, System.Globalization.CultureInfo.InvariantCulture)) == true,
+            "in" => Members(r)?.Contains(OrgValueTypes.MemberText(l) ?? "") == true,
             "subset_of" => Members(l) is { } sub && Members(r) is { } sup && sub.All(sup.Contains),
             _ => throw new InvalidOperationException($"Unknown binary operator '{bin.Op}'")
         };
@@ -180,7 +179,7 @@ public static class ExprEvaluator
     {
         IEnumerable<string> strings => strings.Select(x => x ?? ""),
         ISet<object?> or System.Collections.IList => ((System.Collections.IEnumerable)value).Cast<object?>()
-            .Select(item => Convert.ToString(item, System.Globalization.CultureInfo.InvariantCulture) ?? ""),
+            .Select(item => OrgValueTypes.MemberText(item) ?? ""),
         _ => null
     };
 
@@ -192,8 +191,7 @@ public static class ExprEvaluator
         if (a is ISet<string> sa && b is ISet<string> sb) return sa.SetEquals(sb);
         if (a is ISet<object?> || b is ISet<object?>)
         {
-            static IEnumerable<string?> Keys(object set) => ((IEnumerable<object?>)set)
-                .Select(x => x is null ? null : Convert.ToString(x, System.Globalization.CultureInfo.InvariantCulture));
+            static IEnumerable<string?> Keys(object set) => ((IEnumerable<object?>)set).Select(OrgValueTypes.MemberText);
             return a is (ISet<string> or ISet<object?>) && b is (ISet<string> or ISet<object?>)
                 && Keys(a).ToHashSet(StringComparer.Ordinal).SetEquals(Keys(b));
         }
@@ -279,23 +277,23 @@ public static class ExprEvaluator
 
         if (decision.HitPolicy == "collect")
         {
-            var collected = new HashSet<string>(StringComparer.Ordinal);
+            var collected = new List<object?>();
             foreach (var row in decision.Rows)
             {
                 if (ToBool(Evaluate(row.Condition, argsEnv, tunableOverrides, decision.Name, nextIdx)))
                 {
                     var val = Evaluate(row.Result, argsEnv, tunableOverrides, decision.Name, nextIdx);
-                    if (val is IEnumerable<string> items)
-                        foreach (var it in items) collected.Add(it);
+                    if (val is IEnumerable<object?> items)
+                        collected.AddRange(items);
                     else if (val is not null)
-                        collected.Add(val.ToString()!);
+                        collected.Add(val);
                 }
                 else
                 {
                     SkipTunables(row.Result, nextIdx);
                 }
             }
-            return collected;
+            return OrgValueTypes.LiteralSet(collected);
         }
 
         var matches = new List<object?>();

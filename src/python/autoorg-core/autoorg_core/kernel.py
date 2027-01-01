@@ -210,14 +210,15 @@ def _is_numeric(v: Any) -> bool:
 
 
 def _values_equal(a: Any, b: Any) -> bool:
+    from .value_types import MixedSet, member_text
     if a is None and b is None:
         return True
     if a is None or b is None:
         return False
     if _is_numeric(a) and _is_numeric(b):
         return abs(_to_num(a) - _to_num(b)) < 1e-9
-    if isinstance(a, (set, frozenset)) and isinstance(b, (set, frozenset)):
-        return {None if x is None else net_str(x) for x in a} == {None if x is None else net_str(x) for x in b}
+    if isinstance(a, (set, frozenset, MixedSet)) and isinstance(b, (set, frozenset, MixedSet)):
+        return {None if x is None else member_text(x) for x in a} == {None if x is None else member_text(x) for x in b}
     if isinstance(a, dict) and isinstance(b, dict):
         if len(a) != len(b):
             return False
@@ -280,13 +281,9 @@ def eval_expr(
             return target.get(expr["member"])
         return None
     if kind == "set":
-        from .value_types import set_member
-        members = [set_member(eval_expr(el, env, tunable_overrides, tunable_prefix, tunable_counter))
-                   for el in expr["elements"]]
-        # Native sets collapse True with 1 and False with 0 before the target type can check either.
-        if any(isinstance(x, bool) for x in members) and any(_is_numeric(x) for x in members):
-            return tuple({(type(x), x): x for x in members}.values())
-        return set(members)
+        from .value_types import literal_set
+        return literal_set(eval_expr(el, env, tunable_overrides, tunable_prefix, tunable_counter)
+                           for el in expr["elements"])
     if kind == "unary":
         if expr["op"] == "!":
             return not _to_bool(eval_expr(expr["operand"], env, tunable_overrides, tunable_prefix, tunable_counter))
@@ -336,12 +333,14 @@ def eval_expr(
         if op == "-":
             return _checked_i32(l - r) if _is_i32(l) and _is_i32(r) else _to_num(l) - _to_num(r)
         if op == "in":
-            return _is_str_collection(r) and net_str(l) in {net_str(x) for x in r}
+            from .value_types import member_text
+            return _is_str_collection(r) and member_text(l) in {member_text(x) for x in r}
         if op == "subset_of":
             if not (_is_str_collection(l) and _is_str_collection(r)):
                 return False
-            sup = {net_str(x) for x in r}
-            return all(net_str(x) in sup for x in l)
+            from .value_types import member_text
+            sup = {member_text(x) for x in r}
+            return all(member_text(x) in sup for x in l)
         raise ValueError(f"Unknown binary op {op}")
     if kind == "call":
         args = [eval_expr(a, env, tunable_overrides, tunable_prefix, tunable_counter) for a in expr["args"]]
@@ -413,17 +412,18 @@ def eval_decision(
         return set(proto.get("staticApprovers", []))
 
     if hp == "collect":
-        out: set[Any] = set()
+        from .value_types import literal_set
+        out: list[Any] = []
         for row in dec["rows"]:
             if _to_bool(eval_expr(row["condition"], args_env, tunable_overrides, dec["name"], counter)):
                 v = eval_expr(row["result"], args_env, tunable_overrides, dec["name"], counter)
-                if isinstance(v, (set, list, tuple)):
-                    out.update(v)
+                if _is_str_collection(v):
+                    out.extend(v)
                 elif v is not None:
-                    out.add(v)
+                    out.append(v)
             else:
                 _skip_tunables(row["result"], counter)
-        return out
+        return literal_set(out)
 
     matches = []
     for row in dec["rows"]:
@@ -675,7 +675,8 @@ class TurnSession:
                     if d_res is None:
                         summary = "null"
                     elif isinstance(d_res, (set, frozenset, list, tuple)):
-                        summary = "{" + ",".join(sorted(str(x) for x in d_res)) + "}"
+                        from .value_types import member_text
+                        summary = "{" + ",".join(sorted(member_text(x) for x in d_res)) + "}"
                     else:
                         summary = net_str(d_res)
                     self.decisions_evaluated.append({"decision": stmt["decisionName"], "result": summary})

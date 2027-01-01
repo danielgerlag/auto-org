@@ -737,7 +737,7 @@ public sealed class OrgStepKernel
         }
 
         private static string SummarizeDecision(object? value) => value is IEnumerable<object?> set
-            ? "{" + string.Join(",", set.Select(x => Convert.ToString(x, System.Globalization.CultureInfo.InvariantCulture)).Order(StringComparer.Ordinal)) + "}"
+            ? "{" + string.Join(",", set.Select(OrgValueTypes.MemberText).Order(StringComparer.Ordinal)) + "}"
             : value?.ToString() ?? "null";
 
         private Dictionary<string, object?> BuildEvalEnv()

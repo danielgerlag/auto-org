@@ -1,4 +1,6 @@
 using System.Text.Json;
+using System.Text.Json.Nodes;
+using AutoOrg.Cli;
 using AutoOrg.Core;
 using AutoOrg.Runtime;
 using AutoOrg.Runtime.Maf;
@@ -36,6 +38,56 @@ public sealed class RuntimeValueTypeFidelityTests
 
     private static OrgEnvelope Put(double n) => new("e", "c", "Client", "Counter", "Put",
         new Dictionary<string, object?> { ["id"] = "k", ["n"] = n, ["items"] = new List<object?> { 3 }, ["missing"] = null });
+
+    [Fact]
+    public async Task StepTurn_InvalidRestoredIntegerReportsEvaluationError()
+    {
+        var bundle = OrgBundle.Build(AorgParser.Parse(Numbers), Numbers);
+        var response = await new DotNetRuntimeTckAdapter().InvokeAsync("step_turn", new JsonObject
+        {
+            ["bundle"] = JsonNode.Parse(bundle.ToManifestJson()), ["actorName"] = "Counter", ["key"] = "k",
+            ["state"] = new JsonObject { ["fields"] = new JsonObject { ["count"] = 2.5 } },
+            ["envelope"] = new JsonObject
+            {
+                ["envelopeId"] = "e", ["correlationId"] = "c", ["sender"] = "Client",
+                ["target"] = "Counter", ["msgType"] = "Put", ["payload"] = new JsonObject()
+            }
+        });
+        Assert.True(response.Ok);
+        Assert.Equal("contract_violation", response.Result?["outcome"]?.ToString());
+        Assert.Equal("EVAL_ERROR", response.Result?["errorCode"]?.ToString());
+    }
+
+    [Fact]
+    public void CollectAndRepeatedStructuredAdds_PreserveSetMembership()
+    {
+        var spec = AorgParser.Parse("""
+            org Nested
+              msg Put(id: Id, items: List<Int>)
+              decision Pick() -> Set<Int> collect { true => {1, 2} true => 2 }
+              actor Counter[id: Id] {
+                state { nums: Set<Int> = {} groups: Set<List<Int>> = {} }
+                on m: Put from Client {
+                  nums = Pick()
+                  groups += m.items
+                  groups += m.items
+                }
+              }
+            """);
+        var actor = spec.Actors.Single();
+        var kernel = new OrgStepKernel(spec);
+        var state = ActorInstanceState.CreateInitial(actor);
+        foreach (var n in new[] { 2, 1, 2 })
+        {
+            var env = Put(n) with { EnvelopeId = Guid.NewGuid().ToString(), Payload = new Dictionary<string, object?> { ["id"] = "k", ["items"] = new[] { n } } };
+            state = Assert.IsType<Committed>(kernel.BeginTurn(actor, "k", state, env).Advance()).NewState;
+            var json = ActorStateCodec.SerializeEntry(new ActorPersistedEntry("Counter", "k", state, []));
+            state = ActorStateCodec.DeserializeEntry(json, actor).State;
+        }
+        Assert.True(Assert.IsType<HashSet<object?>>(state.Fields["nums"]).SetEquals([1, 2]));
+        var groups = Assert.IsType<HashSet<object?>>(state.Fields["groups"]);
+        Assert.Equal("[[1],[2]]", JsonSerializer.Serialize(OrgValueTypes.OrderedMembers(groups)));
+    }
 
     [Fact]
     public void Rebase_ReplaysTypedWritesAndMergesTypedSetMembers()
