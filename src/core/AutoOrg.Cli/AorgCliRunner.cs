@@ -2176,7 +2176,7 @@ public static class AorgCliRunner
         try
         {
             await using IRuntimeTckAdapter adapter = builtin is not null
-                ? new DotNetRuntimeTckAdapter()
+                ? CertificationWorker.Start()
                 : new StdioRuntimeTckAdapter(adapterCmd!);
             var targetLabel = builtin is not null ? $"builtin:{builtin}" : adapterCmd!;
             report = await t.RunWithSpinnerAsync(

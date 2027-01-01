@@ -64,7 +64,7 @@ def test_actor_features_certify_across_runtimes():
 
     dotnet = certify("--builtin", "dotnet")
     python = certify("--adapter", f'"{sys.executable}" -m autoorg.tck_adapter')
-    for check in ("11.3", "11.4", "11.5", "11.7", "11.8", "11.9", "11.10", "11.11", "11.12", "11.13"):
+    for check in ("11.3", "11.4", "11.5", "11.7", "11.8", "11.9", "11.10", "11.11", "11.12", "11.13", "11.14"):
         assert python[check] == dotnet[check]
 
 
