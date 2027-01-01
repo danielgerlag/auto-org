@@ -20,6 +20,7 @@ internal static class CliOptions
                 $"--backend --emit-tla --emit-test --trace-json --refine-depth {InductionValues}", null),
             "prove" => ($"--json --apply --write {InductionFlags}", InductionValues, null),
             "discover" => ("--json", "--max-states", null),
+            "bindings" => ("", "--bindings --fixture --input --output", null),
             "mutate" => (MutationFlags, MutationValues, null),
             "build" => ("--strict --alethe-evidence --refine-domains", "-o --backend --sign-key --tlog --refine-depth", null),
             "keygen" => ("--force", "-o", null),

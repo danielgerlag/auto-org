@@ -1,0 +1,15 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <TargetFramework>net10.0</TargetFramework>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+    <Description>Azure Storage Queues input and output bindings for auto-org.</Description>
+  </PropertyGroup>
+  <ItemGroup>
+    <ProjectReference Include="../../core/AutoOrg.Core/AutoOrg.Core.csproj" />
+    <PackageReference Include="Azure.Storage.Queues" Version="12.24.0" />
+    <InternalsVisibleTo Include="AutoOrg.Messaging.AzureStorage.Tests" />
+    <None Remove="$(MSBuildThisFileDirectory)..\..\..\README.md" />
+    <None Update="README.md" Pack="true" PackagePath="\" />
+  </ItemGroup>
+</Project>

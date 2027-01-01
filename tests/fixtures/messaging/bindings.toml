@@ -1,0 +1,37 @@
+[messaging.bus]
+provider = "test"
+prefetch = 4
+
+[inputs.read]
+connection = "bus"
+queue = "in"
+message = "Reading"
+target = "Meter"
+sender = "Client"
+correlation_id = "headers.trace.id"
+filter = { path = "headers.kind", equals = "reading" }
+
+[inputs.read.map]
+id = "metadata.id"
+count = { path = "body.values.0.count", convert = "int" }
+live = { path = "headers.live", convert = "bool", default = false }
+rate = { path = "body.rate", convert = "float", default = "1.5" }
+origin = { literal = "sensor" }
+
+[outputs.write]
+connection = "bus"
+queue = "out"
+message = "Reading"
+key = "payload.id"
+filter = { path = "payload.live", equals = false }
+
+[outputs.write.body]
+"data.total" = "payload.count"
+"data.rate" = "payload.rate"
+"data.source" = "payload.origin"
+type = { literal = "summary" }
+
+[outputs.write.headers]
+"trace.id" = "envelope.correlation_id"
+version = { literal = 1 }
+total = { path = "payload.count", convert = "string" }

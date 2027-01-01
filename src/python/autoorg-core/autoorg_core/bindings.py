@@ -15,6 +15,8 @@ import tomllib
 from types import MappingProxyType
 from typing import Any, TypeVar
 
+from .messaging import MessagingBindings, parse_messaging
+
 
 class OrgBindingsValidationError(ValueError):
     pass
@@ -712,6 +714,7 @@ class OrgBindingsConfig(_Frozen):
     sandboxes: SandboxBindingEntry | None = None
     agent_sandboxes: Mapping[str, AgentSandboxBindingEntry] = _mapping()
     mcp_server: McpServerBindingEntry | None = None
+    messaging: MessagingBindings = field(default_factory=MessagingBindings)
 
     def provider_value(self, provider: str, key: str) -> str | None:
         """A setting from a model vendor's own section, such as `[foundry]`. None when it is blank or names an
@@ -1093,7 +1096,7 @@ def _parse_agent_sandbox(s: SectionReader) -> AgentSandboxBindingEntry | None:
 _SECTIONS = frozenset((
     "models", "judges", "memories", "tools", "externs", "skills", "tunables", "threads", "actors", "files",
     "checkpointer", "telemetry", "shadow", "copilot", "server", "ingress", "delivery", "sandboxes", "agents",
-    "mcp_server", "events",
+    "mcp_server", "events", "messaging", "inputs", "outputs",
 ))
 
 
@@ -1124,6 +1127,7 @@ def parse_bindings(table: Mapping[str, Any]) -> OrgBindingsConfig:
     skills = section("skills").entries(lambda _, s: s.text("source"))
     tunables = section("tunables")
     config = OrgBindingsConfig(
+        messaging=parse_messaging(table),
         providers=_parse_providers(table),
         model_tiers=section("models").named("tiers", _parse_model_tier, dotted=True),
         decision_tiers=section("judges").named("decision_tiers", _parse_decision_tier, dotted=True),
@@ -1317,6 +1321,7 @@ def validate_against_bundle(
 ) -> dict[str, float]:
     """Checks what only the organization can tell (.NET `OrgBindingsLoader.ValidateAgainstSpec`). Returns the tunable
     overrides. `running` is the bundle an upgrade replaces, whose agent turns can still be in progress."""
+    bindings.messaging.validate(bundle["ir"])
     validate_lane_concurrency({name: target.lane_concurrency for name, target in bindings.ingress.targets.items()}, bundle["ir"])
     _validate_tool_sandboxes(bindings, bundle["ir"])
     _validate_workspace_lock_order(bindings, [version["ir"] for version in (running, bundle) if version is not None])

@@ -11,13 +11,13 @@
 **Program autonomous organizations — with rules enforced by math, not prompts.**
 
 [![Docs](https://img.shields.io/badge/Docs-auto--org.io-2563eb)](https://auto-org.io/)
-[![Discord](https://img.shields.io/badge/Discord-Join-5865F2)](https://discord.gg/5Qbu98WUcS)
+[![Discord](https://img.shields.io/badge/Discord-Join-5865F2)](https://discord.gg/39d3tYAwgY)
 [![YouTube](https://img.shields.io/badge/YouTube-@auto--org-dc2626)](https://www.youtube.com/@auto-org)
 [![NuGet](https://img.shields.io/badge/NuGet-AutoOrg.Cli-004880)](https://www.nuget.org/packages/AutoOrg.Cli)
 [![PyPI](https://img.shields.io/badge/PyPI-autoorg--langgraph-3775A9)](https://pypi.org/project/autoorg-langgraph/)
 [![Open in GitHub Codespaces](https://github.com/codespaces/badge.svg)](https://codespaces.new/danielgerlag/auto-org)
 
-[Documentation](https://auto-org.io/) · [Try in browser](https://auto-org.io/#try-it) · [Quick start](#quick-start-offline-no-api-keys) · [Examples](https://auto-org.io/examples) · [Discord](https://discord.gg/5Qbu98WUcS) · [Discussions](https://github.com/danielgerlag/auto-org/discussions) · [YouTube](https://www.youtube.com/@auto-org)
+[Documentation](https://auto-org.io/) · [Try in browser](https://auto-org.io/#try-it) · [Quick start](#quick-start-offline-no-api-keys) · [Examples](https://auto-org.io/examples) · [Discord](https://discord.gg/39d3tYAwgY) · [Discussions](https://github.com/danielgerlag/auto-org/discussions) · [YouTube](https://www.youtube.com/@auto-org)
 
 </div>
 
@@ -166,7 +166,7 @@ Full documentation lives at **[auto-org.io](https://auto-org.io/)**. Working pap
 
 ## Community & Contributing
 
-- **[Discord](https://discord.gg/5Qbu98WUcS):** Chat with the community, ask questions, and share what you're building.
+- **[Discord](https://discord.gg/39d3tYAwgY):** Chat with the community, ask questions, and share what you're building.
 - **[GitHub Discussions](https://github.com/danielgerlag/auto-org/discussions):** Q&A, *Show and Tell* for `.aorg` organizations, and language/runtime proposals.
 - **[YouTube](https://www.youtube.com/@auto-org):** Walkthroughs and demos.
 - **[GitHub Issues](https://github.com/danielgerlag/auto-org/issues):** Bug reports and scoped feature requests.

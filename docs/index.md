@@ -127,7 +127,7 @@ Finance must approve refunds over $1,000. Let the desk pay up to $10,000 automat
     <strong>Join the community.</strong> Ask questions, share your <code>.aorg</code> organizations, and follow walkthroughs.
   </div>
   <div class="home-cta-row">
-    <a class="home-cta-link" href="https://discord.gg/5Qbu98WUcS" target="_blank" rel="noopener">Discord →</a>
+    <a class="home-cta-link" href="https://discord.gg/39d3tYAwgY" target="_blank" rel="noopener">Discord →</a>
     <a class="home-cta-link" href="https://github.com/danielgerlag/auto-org/discussions" target="_blank" rel="noopener">GitHub Discussions →</a>
     <a class="home-cta-link" href="https://www.youtube.com/@auto-org" target="_blank" rel="noopener">YouTube →</a>
   </div>
