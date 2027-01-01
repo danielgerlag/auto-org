@@ -111,6 +111,7 @@ internal sealed class AmqpProvider(Func<CancellationToken, Task<Connection>> con
         using var lifetime = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, _closed.Token);
         var token = lifetime.Token;
         var delay = 1;
+        var connectedOnce = false;
         var interruptedHandshakes = 0;
         while (!token.IsCancellationRequested)
         {
@@ -128,12 +129,12 @@ internal sealed class AmqpProvider(Func<CancellationToken, Task<Connection>> con
                             ExceptionDispatchInfo.Throw(cause);
                     }
                     if (ex is not OperationCanceledException) throw;
-                    if (++interruptedHandshakes >= 3)
+                    if (!connectedOnce && ++interruptedHandshakes >= 3)
                         throw new InvalidOperationException(
                             "AMQP connection setup interrupted three times. Check the broker port and TLS settings.", ex);
                     throw new IOException("AMQP connection setup interrupted.", ex);
                 }
-                interruptedHandshakes = 0;
+                connectedOnce = true;
                 await ConsumeAsync(connection, address, credit, admit, () => delay = 1, token);
             }
             catch (Exception ex) when (IsTransient(ex))

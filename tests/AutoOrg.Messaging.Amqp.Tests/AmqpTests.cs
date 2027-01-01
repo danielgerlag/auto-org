@@ -147,7 +147,7 @@ public class AmqpTests
     }
 
     [ArtemisFact]
-    public async Task CleanCloseDuringAdmissionReconnectsAndConsumesRedelivery()
+    public async Task CleanCloseDuringAdmissionSurvivesInterruptedReconnectsAndConsumesRedelivery()
     {
         var options = new Dictionary<string, string> { ["address"] = "autoorg-dotnet" };
         var input = new MessagingInput("in", "bus", "Event", "target", "sender", options);
@@ -155,15 +155,22 @@ public class AmqpTests
         var broker = new Address(Environment.GetEnvironmentVariable("AUTOORG_AMQP_URL")!);
         var warnings = new List<string>();
         var connections = new List<Connection>();
+        var interruptions = 0;
         await using var provider = new AmqpProvider(async token =>
         {
+            // Once the sender and first receiver have connected, simulate a broker restart.
+            if (connections.Count == 2 && interruptions < 3)
+            {
+                interruptions++;
+                throw new OperationCanceledException();
+            }
             var connection = await new ConnectionFactory().CreateAsync(broker, token);
             connections.Add(connection);
             return connection;
         }, warnings.Add);
         var sent = new BrokerMessage(Guid.NewGuid().ToString(), [1],
             new Dictionary<string, string>(), new Dictionary<string, string>());
-        using var stop = new CancellationTokenSource(TimeSpan.FromSeconds(20));
+        using var stop = new CancellationTokenSource(TimeSpan.FromSeconds(60));
         await provider.SendAsync(output, sent, stop.Token);
         var seen = new List<string>();
         await provider.RunAsync(input, async (incoming, _) =>
@@ -175,7 +182,8 @@ public class AmqpTests
             return AdmissionDisposition.Accept;
         }, stop.Token);
         Assert.Equal([sent.Id, sent.Id], seen);
-        Assert.Single(warnings);
+        Assert.Equal(3, interruptions);
+        Assert.Equal(4, warnings.Count);
         Assert.Equal(3, connections.Count);
     }
 

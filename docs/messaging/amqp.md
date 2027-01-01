@@ -68,9 +68,11 @@ On .NET, set `credit = 16` under an input to prefetch up to 16 deliveries.
 The default is 1. Admission remains sequential. The consumer logs transient
 disconnects and reconnects with exponential backoff from 1 to 30 seconds.
 TLS authentication failures, authorization failures and incompatible
-settlement modes stop the consumer. If the client cancels a handshake
-without reporting a cause, the consumer retries twice before stopping.
-Check that the broker port and URL scheme match the broker's TLS settings.
+settlement modes stop the consumer. Before the first successful connection,
+three unexplained handshake cancellations stop the consumer. Check that the
+broker port and URL scheme match the broker's TLS settings. After connecting
+successfully, the consumer keeps retrying unexplained handshake cancellations
+with backoff so it can recover from a broker restart.
 
 The .NET provider reuses a connection, session and sender link per output
 address. Each send sets `message-id` to the AutoOrg output ID,
