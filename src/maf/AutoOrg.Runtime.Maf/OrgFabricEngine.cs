@@ -222,8 +222,29 @@ public sealed class OrgFabricEngine : IOrgIngressEngine, IOutboxStatsSource, IAs
         ProofTrustOptions? proofTrust = null,
         IFileStore? fileStore = null,
         IAgentThreadStore? threadStore = null)
+        : this(null, bundle, proofPolicy, config, toolAdapters, roleTaskHandler, externDispatcher, actorStateStore,
+            reminderStore, timeProvider, modelDrivers, proofTrust, fileStore, threadStore) { }
+
+    public OrgFabricEngine(
+        MessagingHost? messaging,
+        OrgBundle bundle,
+        ProofPolicy proofPolicy,
+        OrgRuntimeConfig config,
+        IEnumerable<IOrgToolAdapter> toolAdapters,
+        IRoleTaskHandler roleTaskHandler,
+        IOrgExternDispatcher? externDispatcher = null,
+        IActorStateStore? actorStateStore = null,
+        IReminderStore? reminderStore = null,
+        TimeProvider? timeProvider = null,
+        IEnumerable<IOrgModelDriver>? modelDrivers = null,
+        ProofTrustOptions? proofTrust = null,
+        IFileStore? fileStore = null,
+        IAgentThreadStore? threadStore = null)
     {
         bundle.VerifyIntegrity(proofPolicy, proofTrust);
+        if (config.Messaging != messaging?.Bindings)
+            throw new OrgBindingsValidationException("Pass a MessagingHost opened with this runtime's messaging bindings.");
+        if (messaging is not null) DeliverExternalOutput += messaging.DeliverAsync;
         var initial = BundleVersion.Load(bundle, config);
         var spec = initial.Spec;
         _proofPolicy = proofPolicy;
@@ -250,6 +271,9 @@ public sealed class OrgFabricEngine : IOrgIngressEngine, IOutboxStatsSource, IAs
         Memory = new ScopedMemoryBroker(spec, config.MemoryBindings, config.BaseDirectory, embedder);
         Threads = threadStore ?? AgentThreadStoreFactory.Create(config.ThreadBinding, config.BaseDirectory);
         ActorStore = actorStateStore ?? ActorStateStoreFactory.Create(config.ActorBinding, config.BaseDirectory);
+        if (messaging is { Bindings.Outputs.Count: > 0 }
+            && !ActorStore.Capabilities.Split([' ', ';'], 2)[0].Equals("durable", StringComparison.OrdinalIgnoreCase))
+            throw new OrgBindingsValidationException("Messaging outputs require persistent actor storage.");
         _instances = new ActorInstances(ActorStore, initial);
         _files = new CorrelationFiles(fileStore ?? FileStoreFactory.Create(config.FileBinding, config.BaseDirectory), spec.Name, config.PinAgentCorrelationKeys);
         Sandboxes = AgentSandboxManager.TryCreate(
@@ -1131,7 +1155,7 @@ public sealed class OrgFabricEngine : IOrgIngressEngine, IOutboxStatsSource, IAs
         CancellationToken ct = default)
         => _preCommitEffects.ExecuteAsync(Current, correlationId, actorName, callerKey, effect, ct);
 
-    private async Task DeliverOutputAsync(ExternalOutputEvent output, CancellationToken ct)
+    public async Task DeliverOutputAsync(ExternalOutputEvent output, CancellationToken ct)
     {
         if (DeliverExternalOutput is { } deliveries)
             foreach (Func<ExternalOutputEvent, CancellationToken, Task> deliver in deliveries.GetInvocationList())

@@ -177,8 +177,11 @@ public static partial class RuntimeCertificationHarness
                 ["bindingsPath"] = await WriteWorkspaceBindingsAsync(dir, "workspace-bindings", BaseUrl, builder, scout, ct, tool, scope).ConfigureAwait(false)
             }, ct).ConfigureAwait(false);
             var (refusedAt, message) = (r.Result?["refusedAt"]?.GetValue<string>(), r.Result?["message"]?.GetValue<string>() ?? "");
-            passed &= r.Ok && (refusal is null ? refusedAt is null : refusedAt == "start" && message.Contains(refusal, StringComparison.Ordinal));
-            results.Add(r.Ok ? $"{name}: {(refusedAt is null ? "accepted" : $"refused at {refusedAt}")}" : $"{name}: {r.ErrorCode} {r.ErrorMessage}");
+            var matched = r.Ok && r.Result?.ContainsKey("refusedAt") == true && (refusal is null
+                ? refusedAt is null && r.Result["lawSha256"]?.GetValue<string>() == bundle.LawSha256
+                : refusedAt == "start" && message.Contains(refusal, StringComparison.Ordinal));
+            passed &= matched;
+            if (!matched) results.Add($"{name}: expected {refusal ?? "accepted"}, got {r.Describe()}");
         }
         return new("14.10", "Refuses sandbox_workspace bindings whose locks could form a circle, and names that could equal another lock", passed, string.Join("; ", results));
     }
@@ -204,7 +207,8 @@ public static partial class RuntimeCertificationHarness
         var passed = refused.Ok && refused.Result?["refusedAt"]?.GetValue<string>() == "upgrade"
             && refused.Result["message"]?.GetValue<string>().Contains("left -> right -> left", StringComparison.Ordinal) == true
             && refused.Result["lawSha256"]?.GetValue<string>() == running.LawSha256
-            && alone.Ok && alone.Result?["refusedAt"] is null;
+            && alone.Ok && alone.Result?.ContainsKey("refusedAt") == true && alone.Result["refusedAt"] is null
+            && alone.Result["lawSha256"]?.GetValue<string>() == next.LawSha256;
         return new("14.11", "Refuses an upgrade whose agents could deadlock with the running ones, and keeps the running bundle", passed,
             $"upgrade: {refused.Result?.ToJsonString() ?? refused.ErrorMessage}; next alone: {alone.Result?.ToJsonString() ?? alone.ErrorMessage}");
     }

@@ -1,0 +1,129 @@
+using AutoOrg.Core;
+
+namespace AutoOrg.Runtime;
+
+/// <summary>One provider per connection. Keep alive until the engine has finished draining its outbox.</summary>
+public sealed class MessagingHost : IAsyncDisposable
+{
+    private readonly Dictionary<string, IMessagingProvider> _providers = new(StringComparer.Ordinal);
+    public MessagingBindings Bindings { get; }
+
+    private readonly string _org;
+    private MessagingHost(string org, MessagingBindings bindings) => (_org, Bindings) = (org, bindings);
+
+    public static void Validate(OrgSpec spec, MessagingBindings bindings)
+    {
+        bindings.Validate(spec);
+        if (bindings.Outputs.Count == 0) return;
+        var messages = bindings.Outputs.Values.Select(o => o.Message).ToHashSet(StringComparer.Ordinal);
+        if (spec.Agents.SelectMany(a => a.Emits).Any(e => messages.Contains(e.MsgType) && e.Targets.Contains("External"))
+            || spec.Actors.Where(a => a.IsStateless).SelectMany(a => a.Handlers)
+                .SelectMany(h => StaticAnalyzer.FlattenStmts(h.Body)).OfType<EmitStmt>()
+                .Any(e => messages.Contains(e.MsgType) && e.Targets.Contains("External")))
+            throw new OrgBindingsValidationException("Broker outputs require stateful actor emitters with a durable outbox.");
+    }
+
+    public static async Task<MessagingHost> OpenAsync(OrgSpec spec, MessagingBindings bindings,
+        IReadOnlyDictionary<string, IMessagingProviderFactory> factories)
+    {
+        Validate(spec, bindings);
+        var host = new MessagingHost(spec.Name, bindings);
+        try
+        {
+            foreach (var connection in bindings.Connections.Values)
+            {
+                if (!factories.TryGetValue(connection.Provider, out var factory))
+                    throw new OrgBindingsValidationException($"Messaging provider '{connection.Provider}' is not installed.");
+                host._providers.Add(connection.Name, factory.Create(connection));
+            }
+            return host;
+        }
+        catch
+        {
+            await host.DisposeAsync().ConfigureAwait(false);
+            throw;
+        }
+    }
+
+    public async Task RunAsync(IngressInbox inbox, CancellationToken ct)
+    {
+        if (inbox.Engine.ActiveBundle.Spec.Name != _org)
+            throw new OrgBindingsValidationException("The messaging host and ingress inbox belong to different organizations.");
+        if (!inbox.Store.Capabilities.Split(';').Contains("durable"))
+            throw new OrgBindingsValidationException("Messaging inputs require a durable ingress inbox.");
+
+        using var stop = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        async Task ConsumeAsync(MessagingInput input)
+        {
+            try
+            {
+                await _providers[input.Connection].RunAsync(input, (message, token) =>
+                    AdmitAsync(inbox, input, message, token), stop.Token).ConfigureAwait(false);
+                if (!stop.IsCancellationRequested)
+                    throw new InvalidOperationException($"Messaging input '{input.Name}' stopped unexpectedly.");
+            }
+            catch (OperationCanceledException) when (stop.IsCancellationRequested) { }
+            finally { await stop.CancelAsync().ConfigureAwait(false); }
+        }
+        await Task.WhenAll(Bindings.Inputs.Values.Select(ConsumeAsync)).ConfigureAwait(false);
+    }
+
+    private static async Task<AdmissionDisposition> AdmitAsync(IngressInbox inbox, MessagingInput input,
+        BrokerMessage message, CancellationToken ct)
+    {
+        if (ct.IsCancellationRequested) return AdmissionDisposition.Retry;
+        var spec = inbox.Engine.ActiveBundle.Spec;
+        try
+        {
+            var envelope = MessagingMapper.MapInput(spec, input, message);
+            if (envelope is null) return AdmissionDisposition.Accept;
+            var id = "mb_" + InboxEntryCodec.Sha256Hex(IngressLane.EncodeLengthPrefixed(spec.Name, input.Connection, input.Name, message.Id));
+            envelope = envelope with { EnvelopeId = id, RootEnvelopeId = id };
+            var hash = InboxEntryCodec.EnvelopeSha256(envelope);
+            await inbox.AdmitAsync(new IngressSubmission(envelope, hash, inbox.PodId, $"messaging:{input.Name}", "async"), ct)
+                .ConfigureAwait(false);
+            return AdmissionDisposition.Accept;
+        }
+        catch (IngressRejectedException ex)
+        {
+            return ex.Code is IngressRejectedException.IdempotencyConflict or IngressRejectedException.InvalidPayload
+                ? AdmissionDisposition.Reject : AdmissionDisposition.Retry;
+        }
+        catch (OperationCanceledException) { return AdmissionDisposition.Retry; }
+        catch (Exception ex) when (ex is OrgBindingsValidationException or FormatException)
+        {
+            return AdmissionDisposition.Reject;
+        }
+    }
+
+    public async Task DeliverAsync(ExternalOutputEvent output, CancellationToken ct)
+    {
+        var envelope = new OrgEnvelope(output.EnvelopeId, output.CorrelationId, output.Sender, "External",
+            output.MsgType, output.Payload, output.RootEnvelopeId);
+        async Task PublishAsync(MessagingOutput binding)
+        {
+            var message = MessagingMapper.MapOutput(binding, envelope);
+            if (message is null) return;
+            var id = "mo_" + InboxEntryCodec.Sha256Hex(IngressLane.EncodeLengthPrefixed(_org, binding.Connection, binding.Name, envelope.EnvelopeId));
+            try
+            {
+                await _providers[binding.Connection].SendAsync(binding, message with { Id = id }, ct).ConfigureAwait(false);
+            }
+            catch (Exception ex) when (!ct.IsCancellationRequested)
+            {
+                throw new UnconfirmedSendException(binding.Name, ex);
+            }
+        }
+        await Task.WhenAll(Bindings.Outputs.Values.Where(o => o.Message == output.MsgType).Select(PublishAsync)).ConfigureAwait(false);
+    }
+
+    private sealed class UnconfirmedSendException(string name, Exception cause)
+        : Exception($"Messaging output '{name}' was not confirmed.", cause), ITemporaryFailure;
+
+    public async ValueTask DisposeAsync()
+    {
+        var providers = _providers.Values.ToArray();
+        _providers.Clear();
+        await Task.WhenAll(providers.Select(async p => await p.DisposeAsync().ConfigureAwait(false))).ConfigureAwait(false);
+    }
+}

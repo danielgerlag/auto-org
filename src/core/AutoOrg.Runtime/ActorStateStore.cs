@@ -191,7 +191,8 @@ public interface IActorStateStore
     /// recover batches that other processes left behind.
     /// </summary>
     bool IsDistributed { get; }
-    /// <summary>The guarantees this store gives, for operators: durability, turn coordination, leases and delivery.</summary>
+    /// <summary>Durability, turn coordination, leases and delivery. Start with <c>durable</c> only if committed
+    /// state and pending outbox batches survive restart. Broker outputs require this capability.</summary>
     string Capabilities { get; }
     Task<IReadOnlyList<ActorPersistedEntry>> LoadAllAsync(IReadOnlyDictionary<string, ActorDecl> actors, CancellationToken ct = default);
     Task<ActorPersistedEntry?> LoadOneAsync(string actorName, string key, ActorDecl actor, CancellationToken ct = default);

@@ -428,8 +428,7 @@ def _ts(ms: int | None) -> str | None:
     return None if ms is None else format_timestamp(ms)
 
 
-def entry_to_dict(e: InboxEntry) -> dict[str, Any]:
-    env, adm = e.envelope, e.admission
+def envelope_to_dict(env: OrgEnvelope) -> dict[str, Any]:
     env_dict: dict[str, Any] = {
         "envelopeId": env.envelope_id,
         "correlationId": env.correlation_id,
@@ -440,10 +439,15 @@ def entry_to_dict(e: InboxEntry) -> dict[str, Any]:
     }
     if env.root_envelope_id is not None:
         env_dict["rootEnvelopeId"] = env.root_envelope_id
+    return env_dict
+
+
+def entry_to_dict(e: InboxEntry) -> dict[str, Any]:
+    adm = e.admission
     return {
         "schema": SCHEMA,
         "scope": e.scope,
-        "envelope": env_dict,
+        "envelope": envelope_to_dict(e.envelope),
         "lane": {"key": e.lane_key, "seq": e.lane_seq},
         "admission": {
             "admittedAtUtc": format_timestamp(adm.admitted_at_ms),
@@ -1098,6 +1102,23 @@ OUTBOX_REAP_INTERVAL_SEC = 2.0
 OUTBOX_REAP_MIN_AGE_SEC = 3.0
 
 
+def recover_outboxes_until_stopped(engine: Any, stop: threading.Event) -> None:
+    """Startup recovery, then the stale-batch reaper for standalone inbox and output-only hosts."""
+    reap = getattr(engine, "recover_stale_distributed_outboxes", None)
+    if reap is None:
+        return
+    try:
+        # Not `recover_pending_outboxes`, where one call that hangs or fails keeps the other actors waiting.
+        reap(0.0, reason="startup")
+    except Exception:
+        _log.exception("Startup outbox recovery failed")
+    while not stop.wait(OUTBOX_REAP_INTERVAL_SEC):
+        try:
+            reap(OUTBOX_REAP_MIN_AGE_SEC)
+        except Exception:
+            _log.exception("Stale outbox recovery failed")
+
+
 def classify_violation(message: str) -> str:
     if "acl deny" in message.lower():
         return InboxOutcome.ACL_DENIED
@@ -1202,23 +1223,8 @@ class IngressDispatcher:
             self._loop.start()
             self._renewer.start()
             if self._inbox.recover_outboxes:
-                threading.Thread(target=self._recover_outboxes, name="aorg-inbox-recovery", daemon=True).start()
-
-    def _recover_outboxes(self) -> None:
-        """Startup recovery, then the stale-batch reaper (.NET `IngressDispatcher.RecoverOutboxesAsync`)."""
-        reap = getattr(self._engine, "recover_stale_distributed_outboxes", None)
-        if reap is None:
-            return
-        try:
-            # Not `recover_pending_outboxes`, where one call that hangs or fails keeps the other actors waiting.
-            reap(0.0, reason="startup")
-        except Exception:
-            _log.exception("Startup outbox recovery failed")
-        while not self._stop_claiming.wait(OUTBOX_REAP_INTERVAL_SEC):
-            try:
-                reap(OUTBOX_REAP_MIN_AGE_SEC)
-            except Exception:
-                _log.exception("Stale outbox recovery failed")
+                threading.Thread(target=recover_outboxes_until_stopped, args=(self._engine, self._stop_claiming),
+                                 name="aorg-inbox-recovery", daemon=True).start()
 
     def signal(self) -> None:
         self._wake.set()

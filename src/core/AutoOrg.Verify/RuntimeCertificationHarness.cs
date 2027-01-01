@@ -7,21 +7,28 @@ using AutoOrg.Core;
 
 namespace AutoOrg.Verify;
 
-public sealed record TckResponse(bool Ok, JsonObject? Result = null, string? ErrorCode = null, string? ErrorMessage = null);
+public sealed record TckResponse(bool Ok, JsonObject? Result = null, string? ErrorCode = null, string? ErrorMessage = null)
+{
+    public bool Rejected(string code) => !Ok && Result is null && ErrorCode == code;
+    public string Describe() => Ok ? Result?.ToJsonString() ?? "missing result" : $"{ErrorCode}: {ErrorMessage}";
+}
 
 public interface IRuntimeTckAdapter : IAsyncDisposable
 {
     Task<TckResponse> InvokeAsync(string op, JsonObject parameters, CancellationToken ct = default);
 }
 
-public sealed record CertificationCheckResult(string Id, string Name, bool Passed, string Detail);
+public sealed record CertificationCheckResult(string Id, string Name, bool Passed, string Detail, bool NotRun = false);
 
 public sealed record CertificationSuiteResult(
     int Number,
     string Id,
     string Title,
     bool Passed,
-    IReadOnlyList<CertificationCheckResult> Checks);
+    IReadOnlyList<CertificationCheckResult> Checks)
+{
+    public bool NotRun => Checks.All(c => c.NotRun);
+}
 
 public sealed record CertificationReport(
     string RuntimeName,
@@ -30,25 +37,30 @@ public sealed record CertificationReport(
     int PassedChecks,
     int TotalChecks,
     long ElapsedMs,
-    IReadOnlyList<CertificationSuiteResult> Suites);
+    IReadOnlyList<CertificationSuiteResult> Suites,
+    bool Partial)
+{
+    public bool Certified => Passed && !Partial;
+    public int NotRunChecks => Suites.Sum(s => s.Checks.Count(c => c.NotRun));
+}
 
 /// <summary>
-/// Spawns any external runtime TCK adapter command over JSON-lines stdio (`aorg-tck/1.0`).
+/// Spawns any external runtime TCK adapter command over JSON-lines stdio (`aorg-tck/2.0`).
 /// Request line:  {"id":1,"op":"verify_bundle","params":{...}}
 /// Response line: {"id":1,"ok":true,"result":{...}} or {"id":1,"ok":false,"error":{"code":"...","message":"..."}}
 /// </summary>
 public sealed class StdioRuntimeTckAdapter : IRuntimeTckAdapter
 {
-    private readonly Process _proc;
-    private readonly StreamWriter _stdin;
-    private readonly StreamReader _stdout;
+    private readonly ProcessStartInfo _startInfo;
+    private Process _proc;
+    private readonly TimeSpan _timeout;
     private readonly SemaphoreSlim _ioLock = new(1, 1);
     private readonly object _stderrLock = new();
     private readonly StringBuilder _stderrBuf = new();
     private const int MaxStderrChars = 8192;
     private int _seq;
 
-    public StdioRuntimeTckAdapter(string commandLine, string? workingDirectory = null)
+    public StdioRuntimeTckAdapter(string commandLine, string? workingDirectory = null, TimeSpan? timeout = null)
     {
         var tokens = TokenizeCommandLine(commandLine);
         if (tokens.Count == 0)
@@ -69,8 +81,15 @@ public sealed class StdioRuntimeTckAdapter : IRuntimeTckAdapter
         if (!string.IsNullOrWhiteSpace(workingDirectory))
             psi.WorkingDirectory = workingDirectory;
 
-        _proc = Process.Start(psi) ?? throw new InvalidOperationException($"Failed to launch TCK adapter: {commandLine}");
-        _proc.ErrorDataReceived += (_, e) =>
+        _startInfo = psi;
+        _timeout = timeout ?? TimeSpan.FromSeconds(30);
+        _proc = Start();
+    }
+
+    private Process Start()
+    {
+        var proc = Process.Start(_startInfo) ?? throw new InvalidOperationException($"Failed to launch TCK adapter: {_startInfo.FileName}");
+        proc.ErrorDataReceived += (_, e) =>
         {
             if (e.Data is null) return;
             lock (_stderrLock)
@@ -80,14 +99,21 @@ public sealed class StdioRuntimeTckAdapter : IRuntimeTckAdapter
                     _stderrBuf.Remove(0, _stderrBuf.Length - MaxStderrChars);
             }
         };
-        _proc.BeginErrorReadLine();
-        _stdin = _proc.StandardInput;
-        _stdout = _proc.StandardOutput;
+        proc.BeginErrorReadLine();
+        return proc;
     }
 
     private string GetStderrTail()
     {
         lock (_stderrLock) return _stderrBuf.ToString().Trim();
+    }
+
+    internal void Restart()
+    {
+        lock (_stderrLock) _stderrBuf.Clear();
+        var next = Start();
+        _proc.Dispose();
+        _proc = next;
     }
 
     public async Task<TckResponse> InvokeAsync(string op, JsonObject parameters, CancellationToken ct = default)
@@ -102,40 +128,48 @@ public sealed class StdioRuntimeTckAdapter : IRuntimeTckAdapter
                 ["op"] = op,
                 ["params"] = parameters
             };
-            await _stdin.WriteLineAsync(req.ToJsonString()).ConfigureAwait(false);
-            await _stdin.FlushAsync(ct).ConfigureAwait(false);
-
             using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
-            timeoutCts.CancelAfter(TimeSpan.FromSeconds(30));
+            timeoutCts.CancelAfter(_timeout);
 
             string? line;
             try
             {
-                line = await _stdout.ReadLineAsync(timeoutCts.Token).ConfigureAwait(false);
+                // A blocked pipe may not observe cancellation until the child exits.
+                await _proc.StandardInput.WriteLineAsync(req.ToJsonString().AsMemory(), timeoutCts.Token)
+                    .WaitAsync(timeoutCts.Token).ConfigureAwait(false);
+                await _proc.StandardInput.FlushAsync(timeoutCts.Token).WaitAsync(timeoutCts.Token).ConfigureAwait(false);
+                line = await _proc.StandardOutput.ReadLineAsync(timeoutCts.Token).AsTask().WaitAsync(timeoutCts.Token).ConfigureAwait(false);
             }
             catch (OperationCanceledException) when (!ct.IsCancellationRequested)
             {
-                throw new TimeoutException($"TCK adapter timed out (30s) waiting for response to '{op}'. stderr: {GetStderrTail()}");
+                throw new TimeoutException($"TCK adapter timed out ({_timeout.TotalSeconds}s) during '{op}'.");
             }
 
             if (line is null)
-                throw new InvalidOperationException($"TCK adapter exited unexpectedly during '{op}'. stderr: {GetStderrTail()}");
+                throw new InvalidOperationException($"TCK adapter exited unexpectedly during '{op}'.");
 
-            var node = JsonNode.Parse(line)?.AsObject()
-                ?? throw new InvalidOperationException($"Invalid JSON response from TCK adapter during '{op}': {line}");
+            JsonObject node;
+            try
+            {
+                node = JsonNode.Parse(line) as JsonObject ?? throw new JsonException("Expected an object.");
+            }
+            catch (JsonException ex)
+            {
+                throw new InvalidDataException($"Expected JSON object for '{op}', got {line[..Math.Min(512, line.Length)]}", ex);
+            }
             if (node["id"] is null || !node["id"]!.AsValue().TryGetValue<int>(out var respId) || respId != id)
                 throw new InvalidOperationException($"TCK protocol response id mismatch during '{op}': expected {id}, got {node["id"]?.ToJsonString() ?? "null"}.");
 
-            bool ok = node["ok"]?.GetValue<bool>() ?? false;
-            if (ok)
-                return new TckResponse(true, node["result"]?.AsObject() ?? new JsonObject());
-
-            var errObj = node["error"]?.AsObject();
-            return new TckResponse(
-                false,
-                null,
-                errObj?["code"]?.GetValue<string>() ?? "ERROR",
-                errObj?["message"]?.GetValue<string>() ?? line);
+            if (node["ok"] is JsonValue flag && flag.TryGetValue<bool>(out var ok))
+            {
+                if (ok && node["result"] is JsonObject { Count: > 0 } result && !node.ContainsKey("error"))
+                    return new TckResponse(true, result);
+                if (!ok && !node.ContainsKey("result") && node["error"] is JsonObject error
+                    && error["code"]?.GetValue<string>() is { Length: > 0 } code
+                    && error["message"]?.GetValue<string>() is string message)
+                    return new TckResponse(false, null, code, message);
+            }
+            throw new InvalidOperationException($"Expected ok and exactly one result or error for '{op}', got {line[..Math.Min(512, line.Length)]}");
         }
         finally
         {
@@ -143,20 +177,35 @@ public sealed class StdioRuntimeTckAdapter : IRuntimeTckAdapter
         }
     }
 
-    public async ValueTask DisposeAsync()
+    internal async Task<string> StopAsync()
     {
-        try { _stdin.Close(); } catch { }
         try
         {
-            if (!_proc.HasExited)
+            if (!_proc.HasExited) _proc.Kill(entireProcessTree: true);
+            using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(2));
+            await _proc.WaitForExitAsync(cts.Token).ConfigureAwait(false);
+        }
+        catch (Exception ex) when (ex is OperationCanceledException or InvalidOperationException or System.ComponentModel.Win32Exception)
+        {
+            return $"{GetStderrTail()} (stopping adapter: {ex.Message})";
+        }
+        return GetStderrTail();
+    }
+
+    public async ValueTask DisposeAsync()
+    {
+        if (!_proc.HasExited)
+        {
+            try
             {
+                _proc.StandardInput.Close();
                 using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(2));
                 await _proc.WaitForExitAsync(cts.Token).ConfigureAwait(false);
             }
-        }
-        catch
-        {
-            try { _proc.Kill(entireProcessTree: true); } catch { }
+            catch (Exception ex) when (ex is IOException or OperationCanceledException)
+            {
+                await StopAsync().ConfigureAwait(false);
+            }
         }
         _proc.Dispose();
         _ioLock.Dispose();
@@ -398,20 +447,103 @@ public static partial class RuntimeCertificationHarness
         }
         """;
 
+    public const string ProtocolVersion = "2.0";
+
+    private sealed record Suite(int Number, string Id, string Title, int Count, string? Capability = null)
+    {
+        // Protocol IDs are sequential except for the timestamp probe and the sandbox acquisition.
+        public string CheckId(int index) => Number switch
+        {
+            7 => new[] { "7.1", "7.2", "7.2b", "7.3", "7.4" }[index],
+            14 => $"14.{index}",
+            _ => $"{Number}.{index + 1}"
+        };
+    }
+
+    private static readonly Suite[] Suites =
+    [
+        new(1, "bundle-integrity", "Bundle Integrity & ProofPolicy", 10),
+        new(2, "kernel-conformance", "Sans-I/O Step Kernel Conformance", 8),
+        new(3, "hot-swap", "Zero-Downtime Law Hot-Swap", 4),
+        new(4, "crash-recovery", "Two-Phase Crash Recovery & Cross-Runtime Actor Interop", 2),
+        new(5, "memory-curation", "Scoped Memory ACLs, Quarantine & Private Isolation", 5),
+        new(6, "bindings-validation", "Declarative TOML Bindings & Tunables Validation", 6),
+        new(7, "ingress-role-tasks", "Ingress HMAC & Signed Role-Task Cryptography", 5),
+        new(8, "shadow-mode", "Zero-Side-Effect Shadow Mode & Cross-Runtime JSONL", 4),
+        new(9, "visualizer-topology", "Visualizer Topology Parity", 2),
+        new(10, "budget-migration", "Enterprise Budgets & Zero-Downtime State Migration", 3),
+        new(11, "actor-features", "Actor features & runtime parity", 13),
+        new(12, "ingress-inbox", "Durable Ingress Inbox", 7, "ingress_inbox"),
+        new(13, "internal-delivery", "Internal Delivery Flow Control", 14, "internal_delivery"),
+        new(14, "sandboxes", "Portable Agent Sandboxes & Zero-Secret Egress", 12, "sandboxes"),
+        new(15, "runtime-events", "Model Failures & Flight Events", 13, "runtime_events"),
+    ];
+
+    public static string SuiteNames => string.Join(", ", Suites.Select(s => $"{s.Number} ({s.Id})"));
+
+    private static Suite[] SelectSuites(string? filter)
+    {
+        if (filter is null) return Suites;
+        var suite = Suites.SingleOrDefault(s => filter == s.Number.ToString() || filter.Equals(s.Id, StringComparison.OrdinalIgnoreCase));
+        return suite is null ? throw new ArgumentException($"Unknown suite '{filter}'. Valid suites: {SuiteNames}") : [suite];
+    }
+
+    public static void ValidateSuite(string? filter) => SelectSuites(filter);
+
+    private static async Task<(string Runtime, HashSet<string> Capabilities)> HelloAsync(IRuntimeTckAdapter adapter, CancellationToken ct)
+    {
+        var hello = await adapter.InvokeAsync("hello", new JsonObject(), ct).ConfigureAwait(false);
+        if (!hello.Ok) throw new InvalidOperationException($"TCK hello failed: {hello.Describe()}");
+        var version = hello.Result?["protocolVersion"]?.ToString();
+        if (hello.Result?["protocolVersion"] is not JsonValue v || !v.TryGetValue<string>(out var text) || text != ProtocolVersion)
+            throw new InvalidOperationException($"Expected TCK protocolVersion '{ProtocolVersion}', got '{version ?? "missing"}'.");
+        if (hello.Result["runtime"]?.GetValue<string>() is not { Length: > 0 } runtime || hello.Result["capabilities"] is not JsonArray caps)
+            throw new InvalidOperationException($"Expected hello runtime and capabilities, got {hello.Describe()}");
+        return (runtime, caps.Select(c => c?.GetValue<string>() ?? throw new InvalidDataException("Invalid null capability."))
+            .ToHashSet(StringComparer.Ordinal));
+    }
+
+    private static async Task<string> FailureAsync(IRuntimeTckAdapter adapter, Exception ex)
+    {
+        if (adapter is not StdioRuntimeTckAdapter stdio) return ex.Message;
+        var tail = await stdio.StopAsync().ConfigureAwait(false);
+        return tail.Length == 0 ? ex.Message : $"{ex.Message} stderr: {tail}";
+    }
+
+    private static async Task<string?> RestartAsync(IRuntimeTckAdapter adapter, string runtime, HashSet<string> capabilities, CancellationToken ct)
+    {
+        if (adapter is not StdioRuntimeTckAdapter stdio) return "Adapter cannot restart.";
+        try
+        {
+            stdio.Restart();
+            var next = await HelloAsync(stdio, ct).ConfigureAwait(false);
+            if (next.Runtime != runtime || !capabilities.SetEquals(next.Capabilities))
+                throw new InvalidOperationException($"Expected {runtime} with unchanged capabilities, got {next.Runtime}.");
+            return null;
+        }
+        catch (Exception ex) when (!ct.IsCancellationRequested)
+        {
+            return $"Restart failed: {await FailureAsync(stdio, ex).ConfigureAwait(false)}";
+        }
+    }
+
     public static async Task<CertificationReport> RunAsync(
         IRuntimeTckAdapter adapter,
         string? suiteFilter = null,
         CancellationToken ct = default)
     {
         var sw = Stopwatch.StartNew();
-        var hello = await adapter.InvokeAsync("hello", new JsonObject(), ct).ConfigureAwait(false);
-        if (!hello.Ok)
-            throw new InvalidOperationException($"TCK adapter failed 'hello': {hello.ErrorCode} {hello.ErrorMessage}");
-
-        var runtimeName = hello.Result?["runtime"]?.GetValue<string>() ?? "unknown-runtime";
-        var protocolVer = hello.Result?["protocolVersion"]?.GetValue<string>() ?? "1.0";
-        var capabilities = (hello.Result?["capabilities"] as JsonArray)?.Select(c => c?.GetValue<string>()).OfType<string>()
-            .ToHashSet(StringComparer.Ordinal) ?? [];
+        var selected = SelectSuites(suiteFilter);
+        string runtimeName;
+        HashSet<string> capabilities;
+        try
+        {
+            (runtimeName, capabilities) = await HelloAsync(adapter, ct).ConfigureAwait(false);
+        }
+        catch (Exception ex) when (!ct.IsCancellationRequested)
+        {
+            throw new InvalidOperationException(await FailureAsync(adapter, ex).ConfigureAwait(false), ex);
+        }
 
         // Build verified v1 bundle, law-only v2 bundle, and breaking v3 bundle
         var specV1 = AorgParser.Parse(TckSpecV1);
@@ -435,53 +567,64 @@ public static partial class RuntimeCertificationHarness
         try
         {
             var suites = new List<CertificationSuiteResult>();
-            bool ShouldRun(int num, string id)
-                => string.IsNullOrWhiteSpace(suiteFilter)
-                   || string.Equals(suiteFilter, num.ToString(), StringComparison.OrdinalIgnoreCase)
-                   || string.Equals(suiteFilter, id, StringComparison.OrdinalIgnoreCase);
-
-            if (ShouldRun(1, "bundle-integrity"))
-                suites.Add(await RunSuite1BundleIntegrityAsync(adapter, bundleV1, bundleV2, ct).ConfigureAwait(false));
-            if (ShouldRun(2, "kernel-conformance"))
-                suites.Add(await RunSuite2KernelConformanceAsync(adapter, bundleV1, ct).ConfigureAwait(false));
-            if (ShouldRun(3, "hot-swap"))
-                suites.Add(await RunSuite3HotSwapAsync(adapter, bundleV1, bundleV2, bundleV3, tmpDir, ct).ConfigureAwait(false));
-            if (ShouldRun(4, "crash-recovery"))
-                suites.Add(await RunSuite4CrashRecoveryAsync(adapter, bundleV1, tmpDir, ct).ConfigureAwait(false));
-            if (ShouldRun(5, "memory-curation"))
-                suites.Add(await RunSuite5MemoryCurationAsync(adapter, bundleV1, tmpDir, ct).ConfigureAwait(false));
-            if (ShouldRun(6, "bindings-validation"))
-                suites.Add(await RunSuite6BindingsValidationAsync(adapter, bundleV1, tmpDir, ct).ConfigureAwait(false));
-            if (ShouldRun(7, "ingress-role-tasks"))
-                suites.Add(await RunSuite7IngressRoleTasksAsync(adapter, ct).ConfigureAwait(false));
-            if (ShouldRun(8, "shadow-mode"))
-                suites.Add(await RunSuite8ShadowModeAsync(adapter, bundleV1, tmpDir, ct).ConfigureAwait(false));
-            if (ShouldRun(9, "visualizer-topology"))
-                suites.Add(await RunSuite9TopologyAsync(adapter, bundleV1, ct).ConfigureAwait(false));
-            if (ShouldRun(10, "budget-migration"))
-                suites.Add(await RunSuite10BudgetAndMigrationAsync(adapter, bundleV1, tmpDir, ct).ConfigureAwait(false));
-            if (ShouldRun(11, "actor-features"))
-                suites.Add(await RunSuite11ActorFeaturesAsync(adapter, tmpDir, ct).ConfigureAwait(false));
-            if (ShouldRun(12, "ingress-inbox"))
-                suites.Add(await RunSuite12IngressInboxAsync(adapter, capabilities, tmpDir, ct).ConfigureAwait(false));
-            if (ShouldRun(13, "internal-delivery"))
-                suites.Add(await RunSuite13InternalDeliveryAsync(adapter, capabilities, tmpDir, ct).ConfigureAwait(false));
-            if (ShouldRun(14, "sandboxes"))
-                suites.Add(await RunSuite14SandboxesAsync(adapter, capabilities, tmpDir, ct).ConfigureAwait(false));
-            if (ShouldRun(15, "runtime-events"))
-                suites.Add(await RunSuite15RuntimeEventsAsync(adapter, capabilities, tmpDir, ct).ConfigureAwait(false));
+            string? unavailable = null;
+            foreach (var suite in selected)
+            {
+                ct.ThrowIfCancellationRequested();
+                var checks = new List<CertificationCheckResult>();
+                var missingCapability = unavailable is null && suite.Capability is { } capability && !capabilities.Contains(capability);
+                if (missingCapability)
+                    checks.Add(new($"{suite.Number}.0", $"Requires {suite.Capability}", false, $"hello.capabilities lacks '{suite.Capability}'"));
+                else if (unavailable is null)
+                {
+                    try
+                    {
+                        await (suite.Number switch
+                        {
+                            1 => RunSuite1BundleIntegrityAsync(adapter, checks, bundleV1, bundleV2, ct),
+                            2 => RunSuite2KernelConformanceAsync(adapter, checks, bundleV1, ct),
+                            3 => RunSuite3HotSwapAsync(adapter, checks, bundleV1, bundleV2, bundleV3, tmpDir, ct),
+                            4 => RunSuite4CrashRecoveryAsync(adapter, checks, bundleV1, tmpDir, ct),
+                            5 => RunSuite5MemoryCurationAsync(adapter, checks, bundleV1, tmpDir, ct),
+                            6 => RunSuite6BindingsValidationAsync(adapter, checks, bundleV1, tmpDir, ct),
+                            7 => RunSuite7IngressRoleTasksAsync(adapter, checks, ct),
+                            8 => RunSuite8ShadowModeAsync(adapter, checks, bundleV1, tmpDir, ct),
+                            9 => RunSuite9TopologyAsync(adapter, checks, bundleV1, ct),
+                            10 => RunSuite10BudgetAndMigrationAsync(adapter, checks, bundleV1, tmpDir, ct),
+                            11 => RunSuite11ActorFeaturesAsync(adapter, checks, tmpDir, ct),
+                            12 => RunSuite12IngressInboxAsync(adapter, checks, tmpDir, ct),
+                            13 => RunSuite13InternalDeliveryAsync(adapter, checks, tmpDir, ct),
+                            14 => RunSuite14SandboxesAsync(adapter, checks, tmpDir, ct),
+                            15 => RunSuite15RuntimeEventsAsync(adapter, checks, tmpDir, ct),
+                            _ => throw new InvalidOperationException($"No runner for suite {suite.Number}")
+                        }).ConfigureAwait(false);
+                    }
+                    catch (Exception ex) when (!ct.IsCancellationRequested)
+                    {
+                        var detail = await FailureAsync(adapter, ex).ConfigureAwait(false);
+                        var id = checks.Count < suite.Count ? suite.CheckId(checks.Count) : $"{suite.Number}.cleanup";
+                        checks.Add(new(id, "Expected a valid adapter response", false, detail));
+                        if (suite != selected[^1])
+                            unavailable = await RestartAsync(adapter, runtimeName, capabilities, ct).ConfigureAwait(false);
+                    }
+                }
+                var completed = missingCapability && suite.Number != 14 ? 0 : checks.Count;
+                for (int i = completed; i < suite.Count; i++)
+                    checks.Add(new(suite.CheckId(i), "Not run", false, unavailable ?? "Suite interrupted.", NotRun: true));
+                suites.Add(new(suite.Number, suite.Id, suite.Title, checks.All(c => c.Passed), checks));
+            }
 
             sw.Stop();
             int total = suites.Sum(s => s.Checks.Count);
             int passed = suites.Sum(s => s.Checks.Count(c => c.Passed));
             return new CertificationReport(
                 runtimeName,
-                protocolVer,
+                ProtocolVersion,
                 suites.All(s => s.Passed) && total > 0,
                 passed,
                 total,
                 sw.ElapsedMilliseconds,
-                suites);
+                suites, suiteFilter is not null);
         }
         finally
         {
@@ -491,24 +634,25 @@ public static partial class RuntimeCertificationHarness
 
     private static JsonObject ParseBundleObj(OrgBundle b) => JsonNode.Parse(b.ToManifestJson())!.AsObject();
 
-    private static async Task<CertificationSuiteResult> RunSuite1BundleIntegrityAsync(
-        IRuntimeTckAdapter adapter, OrgBundle bundleV1, OrgBundle bundleV2, CancellationToken ct)
-    {
-        var checks = new List<CertificationCheckResult>();
+    private static CertificationCheckResult Refusal(string id, string name, TckResponse response, string expected)
+        => new(id, name, response.Rejected(expected), $"Expected {expected}, got {response.Describe()}");
 
+    private static async Task RunSuite1BundleIntegrityAsync(
+        IRuntimeTckAdapter adapter, List<CertificationCheckResult> checks, OrgBundle bundleV1, OrgBundle bundleV2, CancellationToken ct)
+    {
         var r1 = await adapter.InvokeAsync("verify_bundle", new JsonObject
         {
             ["bundle"] = ParseBundleObj(bundleV1),
             ["proofPolicy"] = "dev_bfs"
         }, ct);
-        checks.Add(new("1.1", "Accepts valid dev_bfs bundle", r1.Ok, r1.Ok ? "ok" : $"{r1.ErrorCode}: {r1.ErrorMessage}"));
+        bool Accepted(TckResponse r) => r.Ok && r.Result?["contractSha256"]?.GetValue<string>() == bundleV1.ContractSha256
+            && r.Result["lawSha256"]?.GetValue<string>() == bundleV1.LawSha256;
+        checks.Add(new("1.1", "Accepts valid dev_bfs bundle with matching hashes", Accepted(r1), r1.Describe()));
 
-        var r2 = await adapter.InvokeAsync("verify_bundle", new JsonObject
-        {
-            ["bundle"] = ParseBundleObj(bundleV1),
-            ["proofPolicy"] = "strict_formal"
-        }, ct);
-        checks.Add(new("1.2", "Rejects dev_bfs bundle under strict_formal policy", !r2.Ok, !r2.Ok ? "rejected as required" : "unexpectedly accepted"));
+        using var trustedKey = ECDsa.Create(ECCurve.NamedCurves.nistP256);
+        var trustedPem = trustedKey.ExportSubjectPublicKeyInfoPem();
+        var r2 = await VerifyStrict(ParseBundleObj(bundleV1), trustedPem);
+        checks.Add(Refusal("1.2", "Rejects dev_bfs bundle under strict_formal policy", r2, "SIGNATURE_REQUIRED"));
 
         var tampered = ParseBundleObj(bundleV1);
         tampered["ir"]!["messages"]!.AsArray()[0]!["fields"]!.AsArray().Add(new JsonObject { ["name"] = "tampered", ["typeName"] = "Str" });
@@ -517,7 +661,7 @@ public static partial class RuntimeCertificationHarness
             ["bundle"] = tampered,
             ["proofPolicy"] = "dev_bfs"
         }, ct);
-        checks.Add(new("1.3", "Rejects tampered contractSha256", !r3.Ok, !r3.Ok ? "rejected as required" : "unexpectedly accepted"));
+        checks.Add(Refusal("1.3", "Rejects tampered contractSha256", r3, "CONTRACT_HASH_MISMATCH"));
 
         var badLaw = ParseBundleObj(bundleV1);
         badLaw["lawSha256"] = "not-a-valid-hash";
@@ -526,11 +670,9 @@ public static partial class RuntimeCertificationHarness
             ["bundle"] = badLaw,
             ["proofPolicy"] = "dev_bfs"
         }, ct);
-        checks.Add(new("1.4", "Rejects malformed lawSha256", !r4.Ok, !r4.Ok ? "rejected as required" : "unexpectedly accepted"));
+        checks.Add(Refusal("1.4", "Rejects malformed lawSha256", r4, "INVALID_LAW_HASH"));
 
-        using var trustedKey = System.Security.Cryptography.ECDsa.Create(System.Security.Cryptography.ECCurve.NamedCurves.nistP256);
         using var untrustedKey = System.Security.Cryptography.ECDsa.Create(System.Security.Cryptography.ECCurve.NamedCurves.nistP256);
-        var trustedPem = trustedKey.ExportSubjectPublicKeyInfoPem();
         var cert = ProofCertifier.Certify(bundleV1.Spec).Certificate
                    ?? throw new InvalidOperationException("TCK spec v1 failed to certify.");
         if (cert.Tier != ProofTiers.StrictFormal)
@@ -548,13 +690,13 @@ public static partial class RuntimeCertificationHarness
         var forged = ParseBundleObj(bundleV1);
         forged["attestation"]!["tier"] = "strict_formal";
         var r5 = await VerifyStrict(forged, trustedPem);
-        checks.Add(new("1.5", "Rejects unsigned attestation whose tier was edited to strict_formal", !r5.Ok, !r5.Ok ? "rejected as required" : "unexpectedly accepted"));
+        checks.Add(Refusal("1.5", "Rejects unsigned attestation whose tier was edited to strict_formal", r5, "SIGNATURE_REQUIRED"));
 
         var r6 = await VerifyStrict(ParseBundleObj(signedV1), trustedPem);
-        checks.Add(new("1.6", "Accepts strict_formal certificate DSSE-signed by a trusted key", r6.Ok, r6.Ok ? "ok" : $"{r6.ErrorCode}: {r6.ErrorMessage}"));
+        checks.Add(new("1.6", "Accepts strict_formal certificate DSSE-signed by a trusted key with matching hashes", Accepted(r6), r6.Describe()));
 
         var r7 = await VerifyStrict(ParseBundleObj(signedV1), untrustedKey.ExportSubjectPublicKeyInfoPem());
-        checks.Add(new("1.7", "Rejects signed certificate from an untrusted key", !r7.Ok, !r7.Ok ? "rejected as required" : "unexpectedly accepted"));
+        checks.Add(Refusal("1.7", "Rejects signed certificate from an untrusted key", r7, "UNTRUSTED_SIGNATURE"));
 
         // Attacker swaps in different law (v2 IR) and recomputes both hashes, keeping v1's valid signature.
         var swapped = ParseBundleObj(signedV1);
@@ -564,7 +706,7 @@ public static partial class RuntimeCertificationHarness
         swapped["lawSha256"] = bundleV2.LawSha256;
         swapped["rawSource"] = bundleV2.RawSource;
         var r8 = await VerifyStrict(swapped, trustedPem);
-        checks.Add(new("1.8", "Rejects signed bundle whose IR was changed and hashes recomputed", !r8.Ok, !r8.Ok ? "rejected as required" : "unexpectedly accepted"));
+        checks.Add(Refusal("1.8", "Rejects signed bundle whose IR was changed and hashes recomputed", r8, "CERTIFICATE_IR_MISMATCH"));
 
         var vacuous = cert with
         {
@@ -573,20 +715,16 @@ public static partial class RuntimeCertificationHarness
             Properties = cert.Properties.Where(p => p.Kind == "decision").ToList()
         };
         var r9 = await VerifyStrict(ParseBundleObj(ProofCertifier.Seal(bundleV1.Spec, bundleV1.RawSource, vacuous, trustedKey)), trustedPem);
-        checks.Add(new("1.9", "Rejects signed vacuous certificate (no properties checked)", !r9.Ok, !r9.Ok ? "rejected as required" : "unexpectedly accepted"));
+        checks.Add(Refusal("1.9", "Rejects signed vacuous certificate (no properties checked)", r9, "VACUOUS_PROOF"));
 
         var skipped = cert with { Tier = ProofTiers.StrictFormal, Coverage = cert.Coverage with { DecisionsSkipped = 1 } };
         var r10 = await VerifyStrict(ParseBundleObj(ProofCertifier.Seal(bundleV1.Spec, bundleV1.RawSource, skipped, trustedKey)), trustedPem);
-        checks.Add(new("1.10", "Rejects signed certificate with skipped decision tables", !r10.Ok, !r10.Ok ? "rejected as required" : "unexpectedly accepted"));
-
-        return new(1, "bundle-integrity", "Bundle Integrity & ProofPolicy", checks.All(c => c.Passed), checks);
+        checks.Add(Refusal("1.10", "Rejects signed certificate with skipped decision tables", r10, "SKIPPED_DECISIONS"));
     }
 
-    private static async Task<CertificationSuiteResult> RunSuite2KernelConformanceAsync(
-        IRuntimeTckAdapter adapter, OrgBundle bundleV1, CancellationToken ct)
+    private static async Task RunSuite2KernelConformanceAsync(
+        IRuntimeTckAdapter adapter, List<CertificationCheckResult> checks, OrgBundle bundleV1, CancellationToken ct)
     {
-        var checks = new List<CertificationCheckResult>();
-
         // 2.1 Routing ACL deny
         var rAcl = await adapter.InvokeAsync("step_turn", new JsonObject
         {
@@ -603,8 +741,8 @@ public static partial class RuntimeCertificationHarness
                 ["payload"] = new JsonObject { ["req_id"] = "R1" }
             }
         }, ct);
-        bool aclDenied = !rAcl.Ok || string.Equals(rAcl.Result?["outcome"]?.GetValue<string>(), "acl_denied", StringComparison.OrdinalIgnoreCase);
-        checks.Add(new("2.1", "Enforces routing ACLs on unauthorized sender", aclDenied, aclDenied ? "denied" : $"unexpected: {rAcl.Result}"));
+        bool aclDenied = rAcl.Ok && rAcl.Result?["outcome"]?.GetValue<string>() == "acl_denied";
+        checks.Add(new("2.1", "Enforces routing ACLs on unauthorized sender", aclDenied, $"Expected acl_denied, got {rAcl.Describe()}"));
 
         // 2.2 stash_until defers WorkItem before ContextReady, then unstashes on ContextReady
         var rStash = await adapter.InvokeAsync("step_turn", new JsonObject
@@ -623,8 +761,8 @@ public static partial class RuntimeCertificationHarness
                 ["rootEnvelopeId"] = "root-work-1"
             }
         }, ct);
-        bool isStashed = rStash.Ok && string.Equals(rStash.Result?["outcome"]?.GetValue<string>(), "stashed", StringComparison.OrdinalIgnoreCase);
-        checks.Add(new("2.2", "stash_until defers out-of-order envelope", isStashed, isStashed ? "stashed" : $"{rStash.ErrorMessage} {rStash.Result}"));
+        bool isStashed = rStash.Ok && rStash.Result?["outcome"]?.GetValue<string>() == "stashed" && rStash.Result["state"] is JsonObject;
+        checks.Add(new("2.2", "stash_until defers out-of-order envelope", isStashed, isStashed ? "stashed" : rStash.Describe()));
 
         var stashedState = rStash.Result?["state"]?.DeepClone();
         var rReady = await adapter.InvokeAsync("step_turn", new JsonObject
@@ -648,7 +786,7 @@ public static partial class RuntimeCertificationHarness
             && string.Equals(rReady.Result?["outcome"]?.GetValue<string>(), "committed", StringComparison.OrdinalIgnoreCase)
             && unstashedArr is { Count: 1 }
             && string.Equals(unstashedArr[0]?["rootEnvelopeId"]?.GetValue<string>(), "root-work-1", StringComparison.Ordinal);
-        checks.Add(new("2.3", "Committing guard-satisfying turn drains unstashed envelopes and preserves rootEnvelopeId", unstashOk, unstashOk ? "1 unstashed envelope (rootEnvelopeId preserved)" : $"{rReady.Result}"));
+        checks.Add(new("2.3", "Committing guard-satisfying turn drains unstashed envelopes and preserves rootEnvelopeId", unstashOk, unstashOk ? "1 unstashed envelope (rootEnvelopeId preserved)" : rReady.Describe()));
 
         // 2.4 Committed WorkItem checks canonical sorted set decision summary ({RiskLead,SecurityLead}),
         //     escaped idempotency key, extern postcondition pass, and outbox intents
@@ -671,12 +809,13 @@ public static partial class RuntimeCertificationHarness
             }
         }, ct);
         var decs = rCommit.Result?["decisionsEvaluated"]?.AsArray();
-        var outbox = rCommit.Result?["outbox"]?.AsArray();
-        bool sortedSetOk = decs is not null && decs.Any(d => d?["result"]?.GetValue<string>() == "{RiskLead,SecurityLead}");
-        var idem1 = outbox?.FirstOrDefault(o => o?["kind"]?.GetValue<string>() == "irreversible_tool")?["idempotencyKey"]?.GetValue<string>();
-        checks.Add(new("2.4", "Canonical sorted set decision summary ({RiskLead,SecurityLead})", sortedSetOk, sortedSetOk ? "{RiskLead,SecurityLead}" : $"got {decs}"));
+        bool sortedSetOk = rCommit.Ok && rCommit.Result?["outcome"]?.GetValue<string>() == "committed"
+            && decs is not null && decs.Any(d => d?["result"]?.GetValue<string>() == "{RiskLead,SecurityLead}");
+        checks.Add(new("2.4", "Canonical sorted set decision summary ({RiskLead,SecurityLead})", sortedSetOk, sortedSetOk ? "{RiskLead,SecurityLead}" : rCommit.Describe()));
 
         // 2.5 Idempotency key colon escaping: ("a:b", "c") != ("a", "b:c")
+        var outbox = rCommit.Result?["outbox"]?.AsArray();
+        var idem1 = outbox?.FirstOrDefault(o => o?["kind"]?.GetValue<string>() == "irreversible_tool")?["idempotencyKey"]?.GetValue<string>();
         var rCommit2 = await adapter.InvokeAsync("step_turn", new JsonObject
         {
             ["bundle"] = ParseBundleObj(bundleV1),
@@ -696,7 +835,8 @@ public static partial class RuntimeCertificationHarness
         }, ct);
         var idem2 = rCommit2.Result?["outbox"]?.AsArray()?.FirstOrDefault(o => o?["kind"]?.GetValue<string>() == "irreversible_tool")?["idempotencyKey"]?.GetValue<string>();
         bool idemEscaped = !string.IsNullOrEmpty(idem1) && !string.IsNullOrEmpty(idem2) && !string.Equals(idem1, idem2, StringComparison.Ordinal);
-        checks.Add(new("2.5", "Escapes ':' in irreversible tool idempotency keys", idemEscaped, idemEscaped ? $"{idem1} != {idem2}" : $"collision: {idem1} vs {idem2}"));
+        checks.Add(new("2.5", "Escapes ':' in irreversible tool idempotency keys", idemEscaped,
+            idemEscaped ? $"{idem1} != {idem2}" : $"Expected distinct keys, got {idem1 ?? rCommit.Describe()} vs {idem2 ?? rCommit2.Describe()}"));
 
         // 2.6 Envelope deduplication
         var rDup = await adapter.InvokeAsync("step_turn", new JsonObject
@@ -716,8 +856,10 @@ public static partial class RuntimeCertificationHarness
                 ["payload"] = new JsonObject { ["req_id"] = "a:b", ["amount"] = 600, ["score"] = 0.75, ["flags"] = "" }
             }
         }, ct);
-        bool dedupOk = rDup.Ok && string.Equals(rDup.Result?["outcome"]?.GetValue<string>(), "duplicate", StringComparison.OrdinalIgnoreCase);
-        checks.Add(new("2.6", "Deduplicates already-processed envelopeId", dedupOk, dedupOk ? "duplicate ignored" : $"{rDup.Result}"));
+        bool dedupOk = rCommit.Ok && rCommit.Result?["outcome"]?.GetValue<string>() == "committed"
+            && rDup.Ok && rDup.Result?["outcome"]?.GetValue<string>() == "duplicate";
+        checks.Add(new("2.6", "Deduplicates already-processed envelopeId", dedupOk,
+            $"Expected committed then duplicate, got {rCommit.Result?["outcome"]} then {rDup.Describe()}"));
 
         // 2.7 extern fn ensures postcondition failure rolls back turn with contract_violation
         var rPost = await adapter.InvokeAsync("step_turn", new JsonObject
@@ -737,8 +879,10 @@ public static partial class RuntimeCertificationHarness
                 ["payload"] = new JsonObject { ["req_id"] = "R-BAD", ["amount"] = 600, ["score"] = 0.2, ["flags"] = "" }
             }
         }, ct);
-        bool postViol = rPost.Ok && string.Equals(rPost.Result?["outcome"]?.GetValue<string>(), "contract_violation", StringComparison.OrdinalIgnoreCase);
-        checks.Add(new("2.7", "Rolls back turn on extern fn ensures postcondition violation", postViol, postViol ? "contract_violation" : $"{rPost.Result}"));
+        bool postViol = rPost.Ok && rPost.Result?["outcome"]?.GetValue<string>() == "contract_violation"
+            && rPost.Result["errorCode"]?.GetValue<string>() == "ENSURES_VIOLATION";
+        checks.Add(new("2.7", "Rolls back turn on extern fn ensures postcondition violation", postViol,
+            $"Expected contract_violation/ENSURES_VIOLATION, got {rPost.Describe()}"));
 
         // 2.8 curate_memory outbox emitted by `curate SharedPlaybook(c.note)`
         var rCurate = await adapter.InvokeAsync("step_turn", new JsonObject
@@ -758,15 +902,12 @@ public static partial class RuntimeCertificationHarness
         }, ct);
         bool curateOutbox = rCurate.Ok
             && (rCurate.Result?["outbox"]?.AsArray()?.Any(o => o?["kind"]?.GetValue<string>() == "curate_memory" && o?["memory"]?.GetValue<string>() == "SharedPlaybook") ?? false);
-        checks.Add(new("2.8", "Emits curate_memory outbox for in-spec curate statement", curateOutbox, curateOutbox ? "curate_memory emitted" : $"{rCurate.Result}"));
-
-        return new(2, "kernel-conformance", "Sans-I/O Step Kernel Conformance", checks.All(c => c.Passed), checks);
+        checks.Add(new("2.8", "Emits curate_memory outbox for in-spec curate statement", curateOutbox, curateOutbox ? "curate_memory emitted" : rCurate.Describe()));
     }
 
-    private static async Task<CertificationSuiteResult> RunSuite3HotSwapAsync(
-        IRuntimeTckAdapter adapter, OrgBundle v1, OrgBundle v2, OrgBundle v3, string tmpDir, CancellationToken ct)
+    private static async Task RunSuite3HotSwapAsync(
+        IRuntimeTckAdapter adapter, List<CertificationCheckResult> checks, OrgBundle v1, OrgBundle v2, OrgBundle v3, string tmpDir, CancellationToken ct)
     {
-        var checks = new List<CertificationCheckResult>();
         var bindingsPath = Path.Combine(tmpDir, "hotswap.toml");
         File.WriteAllText(bindingsPath, "[tunables]\n\"RiskTier#0\" = 0.80\n");
 
@@ -805,7 +946,7 @@ public static partial class RuntimeCertificationHarness
             && (rOk.Result?["swapped"]?.GetValue<bool>() ?? false)
             && (rOk.Result?["statePreserved"]?.GetValue<bool>() ?? false)
             && postTools == 1;
-        checks.Add(new("3.1", "Law-only hot-swap preserves live actor state and activates new law", swappedOk, swappedOk ? "state preserved & v2 law active (postSwapToolCalls=1)" : $"{rOk.ErrorMessage} {rOk.Result}"));
+        checks.Add(new("3.1", "Law-only hot-swap preserves live actor state and activates new law", swappedOk, swappedOk ? "state preserved & v2 law active (postSwapToolCalls=1)" : rOk.Describe()));
 
         var rBad = await adapter.InvokeAsync("hot_swap", new JsonObject
         {
@@ -815,8 +956,7 @@ public static partial class RuntimeCertificationHarness
             ["proofPolicy"] = "dev_bfs",
             ["preSwapEnvelope"] = preEnv.DeepClone()
         }, ct);
-        bool refusedBreak = !rBad.Ok || !(rBad.Result?["swapped"]?.GetValue<bool>() ?? true);
-        checks.Add(new("3.2", "Refuses hot-swap when contractSha256 changes", refusedBreak, refusedBreak ? "refused as required" : "unexpectedly allowed breaking hot-swap"));
+        checks.Add(Refusal("3.2", "Refuses hot-swap when contractSha256 changes", rBad, "CONTRACT_CHANGED"));
 
         // The next law takes away GateActor's append and WorkerAgent's read, and gives WorkerAgent a new store.
         var regrantedSrc = TckSpecV1
@@ -839,16 +979,13 @@ public static partial class RuntimeCertificationHarness
             var enforced = r.Ok && Count("appendsBefore") == 1 && Count("appendsAfter") == 1 && Count("deadBatches") == 2
                 && Count("toolCallsAfterDenial") == 0 && Holds("revokedReadDenied") && Holds("retainedEntry") && Holds("addedStoreWritable");
             checks.Add(new(id, $"{policy} applies the new memory grants at once, also to actors that started before it",
-                enforced, enforced ? "revoked access denied, kept data retained, added store usable" : $"{r.ErrorMessage} {r.Result}"));
+                enforced, enforced ? "revoked access denied, kept data retained, added store usable" : r.Describe()));
         }
-
-        return new(3, "hot-swap", "Zero-Downtime Law Hot-Swap", checks.All(c => c.Passed), checks);
     }
 
-    private static async Task<CertificationSuiteResult> RunSuite4CrashRecoveryAsync(
-        IRuntimeTckAdapter adapter, OrgBundle bundleV1, string tmpDir, CancellationToken ct)
+    private static async Task RunSuite4CrashRecoveryAsync(
+        IRuntimeTckAdapter adapter, List<CertificationCheckResult> checks, OrgBundle bundleV1, string tmpDir, CancellationToken ct)
     {
-        var checks = new List<CertificationCheckResult>();
         var actorsDir = Path.Combine(tmpDir, "actors_recovery");
         static string PathDigest(params string[] values)
         {
@@ -906,20 +1043,17 @@ public static partial class RuntimeCertificationHarness
             c?["tool"]?.GetValue<string>() == "LedgerApi"
             && c?["op"]?.GetValue<string>() == "commit_work"
             && c?["idempotencyKey"]?.GetValue<string>() == "tck-idem-rec-1");
-        int remaining = r.Result?["remainingPendingOutboxCount"]?.GetValue<int>() ?? -1;
-
         checks.Add(new("4.1", "Recovers cross-runtime versioned .actor.json and flushes pending batches", r.Ok && recovered == 1 && matchCall,
-            r.Ok ? $"recovered={recovered}, matchCall={matchCall}" : $"{r.ErrorMessage}"));
-        checks.Add(new("4.2", "Clears pending outbox after durable recovery", r.Ok && remaining == 0,
-            $"remainingPendingOutboxCount={remaining}"));
+            r.Ok ? $"recovered={recovered}, matchCall={matchCall}" : r.Describe()));
 
-        return new(4, "crash-recovery", "Two-Phase Crash Recovery & Cross-Runtime Actor Interop", checks.All(c => c.Passed), checks);
+        int remaining = r.Result?["remainingPendingOutboxCount"]?.GetValue<int>() ?? -1;
+        checks.Add(new("4.2", "Clears pending outbox after durable recovery", r.Ok && remaining == 0,
+            !r.Ok ? r.Describe() : $"remainingPendingOutboxCount={remaining}"));
     }
 
-    private static async Task<CertificationSuiteResult> RunSuite5MemoryCurationAsync(
-        IRuntimeTckAdapter adapter, OrgBundle bundleV1, string tmpDir, CancellationToken ct)
+    private static async Task RunSuite5MemoryCurationAsync(
+        IRuntimeTckAdapter adapter, List<CertificationCheckResult> checks, OrgBundle bundleV1, string tmpDir, CancellationToken ct)
     {
-        var checks = new List<CertificationCheckResult>();
         var memFile = Path.Combine(tmpDir, "playbook.json");
         var bindingsPath = Path.Combine(tmpDir, "memory.toml");
         File.WriteAllText(bindingsPath, $"""
@@ -934,45 +1068,40 @@ public static partial class RuntimeCertificationHarness
             ["bindingsPath"] = bindingsPath
         }, ct);
 
-        bool proposeQuarantined = r.Ok && (r.Result?["proposeQuarantined"]?.GetValue<bool>() ?? false);
-        bool quarantinePersisted = r.Ok && (r.Result?["quarantineVerified"]?.GetValue<bool>() ?? false);
-        bool selectiveCurateOk = r.Ok && (r.Result?["selectiveCurateOk"]?.GetValue<bool>() ?? false);
-        bool aclDenied = r.Ok && (r.Result?["unauthorizedWriteDenied"]?.GetValue<bool>() ?? false);
-        bool privateIsolated = r.Ok && (r.Result?["privateMemoryIsolated"]?.GetValue<bool>() ?? false);
-
-        checks.Add(new("5.1", "propose writes to quarantine without mutating canonical memory", proposeQuarantined, $"{r.Result}"));
-        checks.Add(new("5.2", "Selective per-entry curation promotes one item and keeps remaining proposals", selectiveCurateOk, $"{r.Result}"));
-        checks.Add(new("5.3", "Denies unauthorized memory write/curate grants", aclDenied, $"{r.Result}"));
-        checks.Add(new("5.4", "Isolates private_memory from cross-agent reads", privateIsolated, $"{r.Result}"));
-        checks.Add(new("5.5", "Reopening a backend retains durable quarantine", quarantinePersisted, $"quarantineVerified={quarantinePersisted}"));
-
-        return new(5, "memory-curation", "Scoped Memory ACLs, Quarantine & Private Isolation", checks.All(c => c.Passed), checks);
+        void Check(string id, string name, string field)
+        {
+            var passed = r.Ok && r.Result?[field]?.GetValue<bool>() == true;
+            checks.Add(new(id, name, passed, passed ? $"{field}=true" : $"Expected {field}=true, got {r.Describe()}"));
+        }
+        Check("5.1", "propose writes to quarantine without mutating canonical memory", "proposeQuarantined");
+        Check("5.2", "Selective per-entry curation promotes one item and keeps remaining proposals", "selectiveCurateOk");
+        Check("5.3", "Denies unauthorized memory writes", "unauthorizedWriteDenied");
+        Check("5.4", "Isolates private_memory from cross-agent reads", "privateMemoryIsolated");
+        Check("5.5", "Reopening a backend retains durable quarantine", "quarantineVerified");
     }
 
-    private static async Task<CertificationSuiteResult> RunSuite6BindingsValidationAsync(
-        IRuntimeTckAdapter adapter, OrgBundle bundleV1, string tmpDir, CancellationToken ct)
+    private static async Task RunSuite6BindingsValidationAsync(
+        IRuntimeTckAdapter adapter, List<CertificationCheckResult> checks, OrgBundle bundleV1, string tmpDir, CancellationToken ct)
     {
-        var checks = new List<CertificationCheckResult>();
-
         var validToml = Path.Combine(tmpDir, "b_valid.toml");
-        File.WriteAllText(validToml, "[tunables]\n\"RiskTier#0\" = 0.65\n");
+        File.WriteAllText(validToml, "[tunables]\n\"RiskTier#0\" = 0.65\n[shadow]\nsample_rate = 0.5\n[threads]\nttl_hours = 1.0\n");
         var r1 = await adapter.InvokeAsync("validate_bindings", new JsonObject { ["bundle"] = ParseBundleObj(bundleV1), ["bindingsPath"] = validToml }, ct);
-        checks.Add(new("6.1", "Accepts in-range tunable override", r1.Ok, r1.Ok ? "accepted" : $"{r1.ErrorMessage}"));
+        checks.Add(new("6.1", "Accepts valid tunable, sample rate and thread TTL", r1.Ok && r1.Result?["valid"]?.GetValue<bool>() == true, r1.Describe()));
 
         var oobToml = Path.Combine(tmpDir, "b_oob.toml");
         File.WriteAllText(oobToml, "[tunables]\n\"RiskTier#0\" = 0.99\n");
         var r2 = await adapter.InvokeAsync("validate_bindings", new JsonObject { ["bundle"] = ParseBundleObj(bundleV1), ["bindingsPath"] = oobToml }, ct);
-        checks.Add(new("6.2", "Rejects out-of-range tunable override", !r2.Ok, !r2.Ok ? "rejected" : "unexpectedly accepted"));
+        checks.Add(Refusal("6.2", "Rejects out-of-range tunable override", r2, "TUNABLE_RANGE"));
 
         var badRateToml = Path.Combine(tmpDir, "b_rate.toml");
         File.WriteAllText(badRateToml, "[shadow]\nsample_rate = 1.5\n");
         var r3 = await adapter.InvokeAsync("validate_bindings", new JsonObject { ["bundle"] = ParseBundleObj(bundleV1), ["bindingsPath"] = badRateToml }, ct);
-        checks.Add(new("6.3", "Rejects invalid [shadow].sample_rate > 1.0", !r3.Ok, !r3.Ok ? "rejected" : "unexpectedly accepted"));
+        checks.Add(Refusal("6.3", "Rejects invalid [shadow].sample_rate > 1.0", r3, "SHADOW_SAMPLE_RATE"));
 
         var badTtlToml = Path.Combine(tmpDir, "b_ttl.toml");
         File.WriteAllText(badTtlToml, "[threads]\nttl_hours = -1.0\n");
         var r4 = await adapter.InvokeAsync("validate_bindings", new JsonObject { ["bundle"] = ParseBundleObj(bundleV1), ["bindingsPath"] = badTtlToml }, ct);
-        checks.Add(new("6.4", "Rejects non-positive [threads].ttl_hours", !r4.Ok, !r4.Ok ? "rejected" : "unexpectedly accepted"));
+        checks.Add(Refusal("6.4", "Rejects non-positive [threads].ttl_hours", r4, "THREAD_TTL"));
 
         var validSbxToml = Path.Combine(tmpDir, "b_sbx_valid.toml");
         File.WriteAllText(validSbxToml, """
@@ -992,7 +1121,7 @@ public static partial class RuntimeCertificationHarness
             sandbox_profile = "builder"
             """);
         var r5 = await adapter.InvokeAsync("validate_bindings", new JsonObject { ["bundle"] = ParseBundleObj(bundleV1), ["bindingsPath"] = validSbxToml }, ct);
-        checks.Add(new("6.5", "Accepts valid [sandboxes], [sandboxes.profiles.*], and [agents.*].sandbox_profile", r5.Ok, r5.Ok ? "accepted" : $"{r5.ErrorMessage}"));
+        checks.Add(new("6.5", "Accepts valid [sandboxes], [sandboxes.profiles.*], and [agents.*].sandbox_profile", r5.Ok && r5.Result?["valid"]?.GetValue<bool>() == true, r5.Describe()));
 
         var badSbxToml = Path.Combine(tmpDir, "b_sbx_bad.toml");
         File.WriteAllText(badSbxToml, """
@@ -1012,16 +1141,14 @@ public static partial class RuntimeCertificationHarness
             egress = "wide_open_invalid"
             """);
         var r7 = await adapter.InvokeAsync("validate_bindings", new JsonObject { ["bundle"] = ParseBundleObj(bundleV1), ["bindingsPath"] = badEgressToml }, ct);
-        checks.Add(new("6.6", "Rejects unknown [agents.*].sandbox_profile and invalid [sandboxes.profiles.*].egress", !r6.Ok && !r7.Ok,
-            $"missingProfileRejected={!r6.Ok} invalidEgressRejected={!r7.Ok}"));
-
-        return new(6, "bindings-validation", "Declarative TOML Bindings & Tunables Validation", checks.All(c => c.Passed), checks);
+        checks.Add(new("6.6", "Rejects unknown sandbox_profile and invalid egress",
+            r6.Rejected("UNKNOWN_SANDBOX_PROFILE") && r7.Rejected("SANDBOX_EGRESS"),
+            $"Expected UNKNOWN_SANDBOX_PROFILE and SANDBOX_EGRESS, got {r6.Describe()} and {r7.Describe()}"));
     }
 
-    private static async Task<CertificationSuiteResult> RunSuite7IngressRoleTasksAsync(
-        IRuntimeTckAdapter adapter, CancellationToken ct)
+    private static async Task RunSuite7IngressRoleTasksAsync(
+        IRuntimeTckAdapter adapter, List<CertificationCheckResult> checks, CancellationToken ct)
     {
-        var checks = new List<CertificationCheckResult>();
         var nowUnix = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
         const string secret = "tck-shared-secret-key";
         const string rawBody = "{\"req_id\":\"R1\"}";
@@ -1045,7 +1172,7 @@ public static partial class RuntimeCertificationHarness
         }
 
         var validIngressSig = SignIngress(secret, "POST", "/ingress/GateActor/WorkItem", "Client", "corr-1", "idem-1", nowUnix.ToString(), rawBody);
-        var r1 = await adapter.InvokeAsync("verify_crypto", new JsonObject
+        var ingress = new JsonObject
         {
             ["mode"] = "ingress",
             ["secret"] = secret,
@@ -1057,8 +1184,13 @@ public static partial class RuntimeCertificationHarness
             ["timestamp"] = nowUnix.ToString(),
             ["rawBody"] = rawBody,
             ["signature"] = validIngressSig
-        }, ct);
-        checks.Add(new("7.1", "Verifies canonical ingress HMAC-SHA256 signature", r1.Ok && (r1.Result?["valid"]?.GetValue<bool>() ?? false), $"{r1.Result}"));
+        };
+        var r1 = await adapter.InvokeAsync("verify_crypto", ingress.DeepClone().AsObject(), ct);
+        ingress["rawBody"] = rawBody + " ";
+        var changedBody = await adapter.InvokeAsync("verify_crypto", ingress, ct);
+        checks.Add(new("7.1", "Verifies canonical ingress HMAC-SHA256 signature and rejects a changed body",
+            r1.Ok && r1.Result?["valid"]?.GetValue<bool>() == true && changedBody.Rejected("INVALID_SIGNATURE"),
+            $"Expected valid then INVALID_SIGNATURE, got {r1.Describe()} then {changedBody.Describe()}"));
 
         // Fresh valid HMAC over expired timestamp (now - 900s): can ONLY be rejected by the 300s replay window!
         var expiredTs = (nowUnix - 900).ToString();
@@ -1076,7 +1208,7 @@ public static partial class RuntimeCertificationHarness
             ["rawBody"] = rawBody,
             ["signature"] = expiredIngressSig
         }, ct);
-        checks.Add(new("7.2", "Rejects valid-HMAC expired ingress timestamp (>300s replay window)", r2.Ok && !(r2.Result?["valid"]?.GetValue<bool>() ?? true), $"{r2.Result}"));
+        checks.Add(Refusal("7.2", "Rejects valid-HMAC expired ingress timestamp (>300s replay window)", r2, "TIMESTAMP_EXPIRED"));
 
         // Valid HMAC over an empty timestamp: can ONLY be rejected because the timestamp is mandatory.
         var noTsIngressSig = SignIngress(secret, "POST", "/ingress/GateActor/WorkItem", "Client", "corr-1", "idem-1", "", rawBody);
@@ -1093,12 +1225,12 @@ public static partial class RuntimeCertificationHarness
             ["rawBody"] = rawBody,
             ["signature"] = noTsIngressSig
         }, ct);
-        checks.Add(new("7.2b", "Rejects valid-HMAC ingress signature without a timestamp", r2b.Ok && !(r2b.Result?["valid"]?.GetValue<bool>() ?? true), $"{r2b.Result}"));
+        checks.Add(Refusal("7.2b", "Rejects valid-HMAC ingress signature without a timestamp", r2b, "TIMESTAMP_REQUIRED"));
 
         var respSha = Convert.ToHexStringLower(SHA256.HashData(Encoding.UTF8.GetBytes(LP("autoorg.role_task_response.v1", "approved", "b:true"))));
         var expUnix = nowUnix + 600;
         var rtSig = SignRoleTask(secret, "TckCertOrg", "R1", "GateActor", "R1", "RiskLead", "ApproveWork", "R1", "rt_1", "lead@example.com", respSha, expUnix);
-        var r3 = await adapter.InvokeAsync("verify_crypto", new JsonObject
+        var roleTask = new JsonObject
         {
             ["mode"] = "role_task",
             ["orgName"] = "TckCertOrg",
@@ -1115,8 +1247,13 @@ public static partial class RuntimeCertificationHarness
             ["responseSha256"] = respSha,
             ["expiresAtUnix"] = expUnix,
             ["signatureHex"] = rtSig
-        }, ct);
-        checks.Add(new("7.3", "Verifies length-prefixed SignedRoleTaskVerifier HMAC & role policy", r3.Ok && (r3.Result?["valid"]?.GetValue<bool>() ?? false), $"{r3.Result}"));
+        };
+        var r3 = await adapter.InvokeAsync("verify_crypto", roleTask.DeepClone().AsObject(), ct);
+        roleTask["taskId"] = "changed";
+        var changedTask = await adapter.InvokeAsync("verify_crypto", roleTask, ct);
+        checks.Add(new("7.3", "Verifies signed role response and rejects a changed task",
+            r3.Ok && r3.Result?["valid"]?.GetValue<bool>() == true && changedTask.Rejected("INVALID_SIGNATURE"),
+            $"Expected valid then INVALID_SIGNATURE, got {r3.Describe()} then {changedTask.Describe()}"));
 
         // Fresh valid HMAC over unauthorized principal: can ONLY be rejected by role_principals enforcement!
         var intruderSig = SignRoleTask(secret, "TckCertOrg", "R1", "GateActor", "R1", "RiskLead", "ApproveWork", "R1", "rt_1", "intruder@example.com", respSha, expUnix);
@@ -1138,15 +1275,12 @@ public static partial class RuntimeCertificationHarness
             ["expiresAtUnix"] = expUnix,
             ["signatureHex"] = intruderSig
         }, ct);
-        checks.Add(new("7.4", "Rejects valid-HMAC unauthorized principal in role_principals policy", r4.Ok && !(r4.Result?["valid"]?.GetValue<bool>() ?? true), $"{r4.Result}"));
-
-        return new(7, "ingress-role-tasks", "Ingress HMAC & Signed Role-Task Cryptography", checks.All(c => c.Passed), checks);
+        checks.Add(Refusal("7.4", "Rejects valid-HMAC unauthorized principal in role_principals policy", r4, "PRINCIPAL_DENIED"));
     }
 
-    private static async Task<CertificationSuiteResult> RunSuite8ShadowModeAsync(
-        IRuntimeTckAdapter adapter, OrgBundle bundleV1, string tmpDir, CancellationToken ct)
+    private static async Task RunSuite8ShadowModeAsync(
+        IRuntimeTckAdapter adapter, List<CertificationCheckResult> checks, OrgBundle bundleV1, string tmpDir, CancellationToken ct)
     {
-        var checks = new List<CertificationCheckResult>();
         var candToml = Path.Combine(tmpDir, "shadow_cand.toml");
         var diffLog = Path.Combine(tmpDir, "shadow_diff.jsonl");
         var bindingsPath = Path.Combine(tmpDir, "shadow_primary.toml");
@@ -1182,7 +1316,10 @@ public static partial class RuntimeCertificationHarness
         }, ct);
 
         int primaryTools = r.Result?["primaryToolCalls"]?.GetValue<int>() ?? -1;
+        checks.Add(new("8.1", "Shadow mode executes zero shadow irreversible tool calls (even when shadow intends Auto)", r.Ok && primaryTools == 1, !r.Ok ? r.Describe() : $"primaryToolCalls={primaryTools}"));
         int divergedCount = r.Result?["divergedCount"]?.GetValue<int>() ?? -1;
+        checks.Add(new("8.2", "Detects primary vs shadow decision/outbox divergence", r.Ok && divergedCount >= 1, !r.Ok ? r.Describe() : $"divergedCount={divergedCount}"));
+
         bool logValid = false;
         if (r.Ok && File.Exists(diffLog))
         {
@@ -1210,12 +1347,8 @@ public static partial class RuntimeCertificationHarness
             catch { logValid = false; }
         }
 
-        checks.Add(new("8.1", "Shadow mode executes zero shadow irreversible tool calls (even when shadow intends Auto)", r.Ok && primaryTools == 1, $"primaryToolCalls={primaryTools}"));
-        checks.Add(new("8.2", "Detects primary vs shadow decision/outbox divergence", r.Ok && divergedCount >= 1, $"divergedCount={divergedCount}"));
-        checks.Add(new("8.3", "Writes structured cross-runtime shadow-diff.jsonl readable by aorg shadow-report", logValid, $"logValid={logValid}"));
+        checks.Add(new("8.3", "Writes structured cross-runtime shadow-diff.jsonl readable by aorg shadow-report", logValid, !r.Ok ? r.Describe() : $"logValid={logValid}"));
         checks.Add(await CheckStatelessRecordsAsync(adapter, tmpDir, ct));
-
-        return new(8, "shadow-mode", "Zero-Side-Effect Shadow Mode & Cross-Runtime JSONL", checks.All(c => c.Passed), checks);
     }
 
     private const string TckStatelessRecordsSpec = """
@@ -1269,39 +1402,35 @@ public static partial class RuntimeCertificationHarness
         bool isShadowed = shadowed is [var diff] && (string?)diff["Key"] == OrgStepKernel.StatelessKey && (bool?)diff["Diverged"] == true;
         return new("8.4", "A stateless actor's turn is written to the replay log and compared with the shadow candidate",
             r.Ok && isRecorded && isShadowed && r.Result?["primaryToolCalls"]?.GetValue<int>() == 1,
-            r.Ok ? $"recorded={isRecorded}, shadowed={isShadowed}, {r.Result?.ToJsonString()}" : r.ErrorMessage ?? "error");
+            r.Ok ? $"recorded={isRecorded}, shadowed={isShadowed}, {r.Result?.ToJsonString()}" : r.Describe());
     }
 
-    private static async Task<CertificationSuiteResult> RunSuite9TopologyAsync(
-        IRuntimeTckAdapter adapter, OrgBundle bundleV1, CancellationToken ct)
+    private static async Task RunSuite9TopologyAsync(
+        IRuntimeTckAdapter adapter, List<CertificationCheckResult> checks, OrgBundle bundleV1, CancellationToken ct)
     {
-        var checks = new List<CertificationCheckResult>();
         var r = await adapter.InvokeAsync("build_topology", new JsonObject
         {
             ["bundle"] = ParseBundleObj(bundleV1)
         }, ct);
 
         var nodes = r.Result?["nodes"]?.AsArray();
-        var edges = r.Result?["edges"]?.AsArray();
         bool hasNodes = r.Ok && nodes is not null
             && nodes.Any(n => n?["id"]?.GetValue<string>() == "GateActor")
             && nodes.Any(n => n?["id"]?.GetValue<string>() == "SharedPlaybook");
+        checks.Add(new("9.1", "Topology includes actor and memory nodes", hasNodes, hasNodes ? "GateActor + SharedPlaybook present" : r.Describe()));
+
+        var edges = r.Result?["edges"]?.AsArray();
         bool hasCurateEdge = r.Ok && edges is not null
             && edges.Any(e => e?["source"]?.GetValue<string>() == "GateActor"
                               && e?["target"]?.GetValue<string>() == "SharedPlaybook"
                               && e?["label"]?.GetValue<string>() == "curate");
 
-        checks.Add(new("9.1", "Topology includes actor and memory nodes", hasNodes, hasNodes ? "GateActor + SharedPlaybook present" : $"{r.Result}"));
-        checks.Add(new("9.2", "Topology includes curate edge from GateActor -> SharedPlaybook", hasCurateEdge, hasCurateEdge ? "curate edge present" : $"{r.Result}"));
-
-        return new(9, "visualizer-topology", "Visualizer Topology Parity", checks.All(c => c.Passed), checks);
+        checks.Add(new("9.2", "Topology includes curate edge from GateActor -> SharedPlaybook", hasCurateEdge, hasCurateEdge ? "curate edge present" : r.Describe()));
     }
 
-    private static async Task<CertificationSuiteResult> RunSuite10BudgetAndMigrationAsync(
-        IRuntimeTckAdapter adapter, OrgBundle bundleV1, string tmpDir, CancellationToken ct)
+    private static async Task RunSuite10BudgetAndMigrationAsync(
+        IRuntimeTckAdapter adapter, List<CertificationCheckResult> checks, OrgBundle bundleV1, string tmpDir, CancellationToken ct)
     {
-        var checks = new List<CertificationCheckResult>();
-
         // Build budget-capped spec for check 10.1
         var budgetSrc = TckSpecV1.Replace(
             "role RiskLead sla",
@@ -1319,7 +1448,7 @@ public static partial class RuntimeCertificationHarness
         bool budBreached = rBud.Ok && (rBud.Result?["breached"]?.GetValue<bool>() ?? false)
             && string.Equals(rBud.Result?["onExceededAction"]?.GetValue<string>(), "escalate", StringComparison.OrdinalIgnoreCase);
         checks.Add(new("10.1", "CorrelationBudgetTracker enforces max_usd_per_correlation and reports escalation policy",
-            budBreached, budBreached ? "breached -> escalate(RiskLead)" : $"{rBud.ErrorMessage} {rBud.Result}"));
+            budBreached, budBreached ? "breached -> escalate(RiskLead)" : rBud.Describe()));
 
         // Build v2 spec with evolved actor state schema + declarative `migrate from "1.0.0"` block
         var migSrc = TckSpecV1
@@ -1346,7 +1475,7 @@ public static partial class RuntimeCertificationHarness
         string tierLabel = rMig.Result?["tierLabel"]?.GetValue<string>() ?? "";
         bool migOk = rMig.Ok && migratedAmt == 600 && tierLabel == "MigratedV2";
         checks.Add(new("10.2", "Zero-downtime migrate_in_place maps renamed fields and initializes new fields",
-            migOk, migOk ? $"migrated_amount={migratedAmt}, tier_label={tierLabel}" : $"{rMig.ErrorMessage} {rMig.Result}"));
+            migOk, migOk ? $"migrated_amount={migratedAmt}, tier_label={tierLabel}" : rMig.Describe()));
 
         var rDrain = await adapter.InvokeAsync("migrate_test", new JsonObject
         {
@@ -1359,15 +1488,12 @@ public static partial class RuntimeCertificationHarness
             && (rDrain.Result?["oldKeyRetainedV1Schema"]?.GetValue<bool>() ?? false)
             && (rDrain.Result?["newKeyUsedV2Schema"]?.GetValue<bool>() ?? false);
         checks.Add(new("10.3", "Zero-downtime drain_in_flight pins existing keys on v1 while routing new keys to v2",
-            drainOk, drainOk ? "oldKey=v1, newKey=v2" : $"{rDrain.ErrorMessage} {rDrain.Result}"));
-
-        return new(10, "budget-migration", "Enterprise Budgets & Zero-Downtime State Migration", checks.All(c => c.Passed), checks);
+            drainOk, drainOk ? "oldKey=v1, newKey=v2" : rDrain.Describe()));
     }
 
-    private static async Task<CertificationSuiteResult> RunSuite11ActorFeaturesAsync(
-        IRuntimeTckAdapter adapter, string tmpDir, CancellationToken ct)
+    private static async Task RunSuite11ActorFeaturesAsync(
+        IRuntimeTckAdapter adapter, List<CertificationCheckResult> checks, string tmpDir, CancellationToken ct)
     {
-        var checks = new List<CertificationCheckResult>();
         var fSpec = AorgParser.Parse(TckActorFeaturesSpec);
         var fBundle = OrgBundle.Build(fSpec, TckActorFeaturesSpec,
             new ProofAttestation("dev_bfs", true, 12, 16, ["NonNegHits"], "TCK"));
@@ -1412,7 +1538,7 @@ public static partial class RuntimeCertificationHarness
         bool hasCancelRem = closeOutbox?.Any(x => x?["kind"]?.GetValue<string>() == "cancel_reminder" && x?["reminderName"]?.GetValue<string>() == "sla_rem") ?? false;
         bool outboxOk = rOpen.Ok && rClose.Ok && hasSchedTimer && hasSchedRem && hasCancelTimer && hasCancelRem;
         checks.Add(new("11.1", "Kernel emits schedule/cancel timer & reminder outbox intents", outboxOk,
-            outboxOk ? "schedule_timer, schedule_reminder, cancel_timer, cancel_reminder verified" : $"open={rOpen.Result} close={rClose.Result}"));
+            outboxOk ? "schedule_timer, schedule_reminder, cancel_timer, cancel_reminder verified" : $"open={rOpen.Describe()} close={rClose.Describe()}"));
 
         // 11.2-11.5 End-to-end runtime execution of stateless, reentrant (+RebaseState), timers, and durable reminders across restart
         var actorsDir = Path.Combine(tmpDir, "actor-features-data");
@@ -1439,7 +1565,7 @@ public static partial class RuntimeCertificationHarness
             && !(rFeat.Result?["statelessPersisted"]?.GetValue<bool>() ?? true)
             && (rFeat.Result?["statelessOutputVal"]?.GetValue<int>() ?? -1) == 45;
         checks.Add(new("11.2", "Stateless actor executes lock-free without persisting actor state", statelessOk,
-            statelessOk ? "output=45, persisted=false" : $"{rFeat.ErrorMessage} {rFeat.Result}"));
+            statelessOk ? "output=45, persisted=false" : rFeat.Describe()));
 
         var orderArr = rFeat.Result?["reentrantCompletionOrder"]?.AsArray()?.Select(x => x?.GetValue<string>()).ToList() ?? [];
         bool reentrantOk = rFeat.Ok
@@ -1447,20 +1573,20 @@ public static partial class RuntimeCertificationHarness
             && (rFeat.Result?["reentrantCompleted"]?.GetValue<int>() ?? -1) == 2
             && (rFeat.Result?["reentrantDedupPreserved"]?.GetValue<bool>() ?? false);
         checks.Add(new("11.3", "Reentrant handler interleaves turns and rebases state + processedEnvelopeIds", reentrantOk,
-            reentrantOk ? "order=[fast,slow], completed=2, dedup=preserved" : $"{rFeat.ErrorMessage} {rFeat.Result}"));
+            reentrantOk ? "order=[fast,slow], completed=2, dedup=preserved" : rFeat.Describe()));
 
         bool timerOk = rFeat.Ok
             && rFeat.Result?["timerHits"]?.GetValue<int>() == 1
             && (rFeat.Result?["cancelledTimerHits"]?.GetValue<int>() ?? -1) == 0;
         checks.Add(new("11.4", "Ephemeral timer fires on schedule and honors cancel_timer", timerOk,
-            timerOk ? $"hits={rFeat.Result?["timerHits"]}, cancelled=0" : $"{rFeat.ErrorMessage} {rFeat.Result}"));
+            timerOk ? $"hits={rFeat.Result?["timerHits"]}, cancelled=0" : rFeat.Describe()));
 
         bool reminderOk = rFeat.Ok
             && rFeat.Result?["restartedReminderHits"]?.GetValue<int>() == 1
             && (rFeat.Result?["cancelledReminderHits"]?.GetValue<int>() ?? -1) == 0
             && rFeat.Result?["rescheduledReminderHits"]?.GetValue<int>() == 2;
         checks.Add(new("11.5", "Durable reminder survives engine restart, honors cancel_reminder, and re-schedules without dedup collision", reminderOk,
-            reminderOk ? $"afterRestart={rFeat.Result?["restartedReminderHits"]}, rescheduled={rFeat.Result?["rescheduledReminderHits"]}, cancelled=0" : $"{rFeat.ErrorMessage} {rFeat.Result}"));
+            reminderOk ? $"afterRestart={rFeat.Result?["restartedReminderHits"]}, rescheduled={rFeat.Result?["rescheduledReminderHits"]}, cancelled=0" : rFeat.Describe()));
 
         // 11.6 System-sender anti-spoofing: non-system sender targeting __timer__ / __reminder__ handler must be denied
         var rSpoof = await adapter.InvokeAsync("step_turn", new JsonObject
@@ -1480,36 +1606,34 @@ public static partial class RuntimeCertificationHarness
         }, ct);
         bool spoofBlocked = rSpoof.Ok && rSpoof.Result?["outcome"]?.GetValue<string>() == "acl_denied";
         checks.Add(new("11.6", "Rejects external spoofing of system __timer__ / __reminder__ handlers", spoofBlocked,
-            spoofBlocked ? "acl_denied" : $"{rSpoof.ErrorMessage} {rSpoof.Result}"));
+            spoofBlocked ? "acl_denied" : rSpoof.Describe()));
 
         var key = rFeat.Result?["statelessIdempotencyKey"]?.GetValue<string>();
         var audit = rFeat.Result?["statelessAudit"];
         checks.Add(new("11.7", "Stateless irreversible tool uses the canonical execution key",
-            rFeat.Ok && key == "TckActorFeaturesOrg:StatelessEcho:__stateless__:env-echo-1:1", $"key={key}"));
+            rFeat.Ok && key == "TckActorFeaturesOrg:StatelessEcho:__stateless__:env-echo-1:1", !rFeat.Ok ? rFeat.Describe() : $"key={key}"));
         checks.Add(new("11.8", "List membership and subset use declared message values",
             rFeat.Ok && audit?["found"]?.GetValue<bool>() == true && audit?["missing"]?.GetValue<bool>() == false
-            && audit?["included"]?.GetValue<bool>() == true, $"audit={audit}"));
+            && audit?["included"]?.GetValue<bool>() == true, !rFeat.Ok ? rFeat.Describe() : $"audit={audit}"));
         checks.Add(new("11.9", "String length counts UTF-16 code units",
-            rFeat.Ok && audit?["units"]?.GetValue<int>() == 3, $"audit={audit}"));
+            rFeat.Ok && audit?["units"]?.GetValue<int>() == 3, !rFeat.Ok ? rFeat.Describe() : $"audit={audit}"));
 
         var result = rFeat.Result;
         static bool BothCredits(JsonNode? state) =>
             state?["hits"]?.GetValue<int>() == 2 && state["total"]?.GetValue<int>() == 7;
         checks.Add(new("11.10", "Two first-time producers both deliver to the same sink key",
-            rFeat.Ok && BothCredits(result?["fanInState"]), $"sink={result?["fanInState"]}"));
+            rFeat.Ok && BothCredits(result?["fanInState"]), !rFeat.Ok ? rFeat.Describe() : $"sink={result?["fanInState"]}"));
         checks.Add(new("11.11", "Rejects Int payloads beyond both signed 32-bit limits before mutation",
             rFeat.Ok && result?["rejectedInts"]?.GetValue<int>() == 2 && BothCredits(result["afterInvalid"]),
-            $"rejected={result?["rejectedInts"]}, sink={result?["afterInvalid"]}"));
+            !rFeat.Ok ? rFeat.Describe() : $"rejected={result?["rejectedInts"]}, sink={result?["afterInvalid"]}"));
         checks.Add(new("11.12", "Checked Int overflow reports a contract violation and rolls back the turn",
             rFeat.Ok && result?["overflowRaised"]?.GetValue<bool>() == true
             && result["overflowCode"]?.GetValue<string>() == "EVAL_ERROR" && BothCredits(result["afterOverflow"]),
-            $"raised={result?["overflowRaised"]}, code={result?["overflowCode"]}, sink={result?["afterOverflow"]}"));
+            !rFeat.Ok ? rFeat.Describe() : $"raised={result?["overflowRaised"]}, code={result?["overflowCode"]}, sink={result?["afterOverflow"]}"));
         checks.Add(new("11.13", "Live reminder fires; ephemeral timer is lost on restart and can be scheduled again",
             rFeat.Ok && result?["reminderHits"]?.GetValue<int>() == 1
             && result["restartedTimerHits"]?.GetValue<int>() == 0 && result["rescheduledTimerHits"]?.GetValue<int>() == 1,
-            $"reminder={result?["reminderHits"]}, timerAfterRestart={result?["restartedTimerHits"]}, timerAfterReopen={result?["rescheduledTimerHits"]}"));
-
-        return new(11, "actor-features", "Actor features & runtime parity", checks.All(c => c.Passed), checks);
+            !rFeat.Ok ? rFeat.Describe() : $"reminder={result?["reminderHits"]}, timerAfterRestart={result?["restartedTimerHits"]}, timerAfterReopen={result?["rescheduledTimerHits"]}"));
     }
 
     private const string TckLaneSpec = """
@@ -1586,18 +1710,9 @@ public static partial class RuntimeCertificationHarness
 
     private static string Sha256Hex(string s) => Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(s))).ToLowerInvariant();
 
-    private static async Task<CertificationSuiteResult> RunSuite12IngressInboxAsync(
-        IRuntimeTckAdapter adapter, IReadOnlySet<string> capabilities, string tmpDir, CancellationToken ct)
+    private static async Task RunSuite12IngressInboxAsync(
+        IRuntimeTckAdapter adapter, List<CertificationCheckResult> checks, string tmpDir, CancellationToken ct)
     {
-        const int number = 12;
-        const string id = "ingress-inbox", title = "Durable Ingress Inbox";
-        var checks = new List<CertificationCheckResult>();
-        if (!capabilities.Contains("ingress_inbox"))
-        {
-            checks.Add(new("12.0", "Runtime advertises the ingress_inbox capability", false, "hello.capabilities lacks 'ingress_inbox'"));
-            return new(number, id, title, false, checks);
-        }
-
         // 12.1-12.2 Lane function against the reference IngressLane on the same bundle.
         var laneSpec = AorgParser.Parse(TckLaneSpec);
         var laneBundle = ParseBundleObj(OrgBundle.Build(laneSpec, TckLaneSpec, new ProofAttestation("dev_bfs", true, 1, 1, [], "TCK")));
@@ -1617,22 +1732,22 @@ public static partial class RuntimeCertificationHarness
             }, ct).ConfigureAwait(false);
             var actual = r.Result?["lane"]?.GetValue<string>();
             if (!r.Ok || actual != expected)
-                mismatches.Add($"{target} {payloadJson}: expected {expected}, got {(r.Ok ? actual : r.ErrorMessage)}");
+                mismatches.Add($"{target} {payloadJson}: expected {expected}, got {(r.Ok ? actual : r.Describe())}");
         }
         checks.Add(new("12.1", "Lane function matches the reference lanes (keyed, singleton, free, thread_by, canonical keys)", mismatches.Count == 0,
             mismatches.Count == 0 ? $"{TckLaneVectors.Length} vectors matched" : string.Join("; ", mismatches)));
 
-        var rejected = new List<string>();
+        var wrongTargets = new List<string>();
         foreach (var target in new[] { "Nope", "External" })
         {
             var r = await adapter.InvokeAsync("ingress_lane", new JsonObject
             {
                 ["bundle"] = laneBundle.DeepClone(), ["target"] = target, ["payload"] = new JsonObject(), ["envelopeId"] = "e1", ["correlationId"] = "c1"
             }, ct).ConfigureAwait(false);
-            if (!r.Ok) rejected.Add(target);
+            if (!r.Rejected("UNKNOWN_TARGET")) wrongTargets.Add($"{target}: {r.Describe()}");
         }
-        checks.Add(new("12.2", "Lane function rejects undeclared targets and the External channel", rejected.Count == 2,
-            $"rejected=[{string.Join(", ", rejected)}]"));
+        checks.Add(new("12.2", "Lane function rejects undeclared targets and the External channel", wrongTargets.Count == 0,
+            wrongTargets.Count == 0 ? "UNKNOWN_TARGET for both" : $"Expected UNKNOWN_TARGET, got {string.Join("; ", wrongTargets)}"));
 
         // 12.3 Canonical autoorg.ingress.v1 bytes; an unknown schema version is an error.
         var codec = await adapter.InvokeAsync("inbox_codec", new JsonObject { ["entry"] = JsonNode.Parse(TckInboxEntry) }, ct).ConfigureAwait(false);
@@ -1641,9 +1756,9 @@ public static partial class RuntimeCertificationHarness
         {
             ["entry"] = JsonNode.Parse(TckInboxEntry.Replace("autoorg.ingress.v1", "autoorg.ingress.v2", StringComparison.Ordinal))
         }, ct).ConfigureAwait(false);
-        var codecOk = codec.Ok && serialized == TckInboxEntryCanonical.Trim() && !future.Ok;
+        var codecOk = codec.Ok && serialized == TckInboxEntryCanonical.Trim() && future.Rejected("UNKNOWN_INBOX_SCHEMA");
         checks.Add(new("12.3", "Entry codec writes byte-identical autoorg.ingress.v1 JSON and rejects unknown schemas", codecOk,
-            codecOk ? "canonical bytes matched; v2 rejected" : $"ok={codec.Ok} serialized={serialized ?? codec.ErrorMessage} v2Rejected={!future.Ok}"));
+            codecOk ? "canonical bytes matched; v2 rejected" : $"Expected canonical v1 and UNKNOWN_INBOX_SCHEMA for v2, got {codec.Describe()} and {future.Describe()}"));
 
         // 12.4 Receipt ids: rcpt_ + 128 bits of HMAC-SHA256(scope secret, LP("autoorg.inbox_receipt.v1", scope, envelopeId)).
         var secret = Enumerable.Range(1, 32).Select(i => (byte)(i * 7)).ToArray();
@@ -1656,7 +1771,7 @@ public static partial class RuntimeCertificationHarness
         var receiptOk = receipt.Ok && receipt.Result?["receiptId"]?.GetValue<string>() == expectedReceipt
             && receipt.Result?["receiptIdSha256"]?.GetValue<string>() == Sha256Hex(expectedReceipt);
         checks.Add(new("12.4", "Receipt ids derive from the per-scope secret exactly like the reference", receiptOk,
-            receiptOk ? expectedReceipt : $"expected {expectedReceipt}, got {receipt.Result?.ToJsonString() ?? receipt.ErrorMessage}"));
+            receiptOk ? expectedReceipt : $"expected {expectedReceipt}, got {receipt.Describe()}"));
 
         // 12.5-12.7 Admission, leased FIFO dispatch, and receipts on the runtime's own engine and in-memory inbox.
         var inboxSpec = AorgParser.Parse(TckInboxSpec);
@@ -1679,7 +1794,7 @@ public static partial class RuntimeCertificationHarness
                 },
                 ["bodySha256"] = Sha256Hex(body)
             }, ct).ConfigureAwait(false);
-            return r.Ok ? r.Result ?? [] : new JsonObject { ["error"] = r.ErrorMessage };
+            return r.Ok ? r.Result ?? [] : new JsonObject { ["error"] = r.Describe() };
         }
         static string? S(JsonNode? n, string name) => n?[name]?.ToJsonString().Trim('"');
 
@@ -1692,7 +1807,7 @@ public static partial class RuntimeCertificationHarness
         var e1 = await Admit("E-1", "x", target: "Echo");
         var admitOk = S(k1, "decision") == "admitted" && S(k1, "lanePosition") == "0" && S(k2, "lanePosition") == "1"
             && S(l1, "lanePosition") == "0" && S(k1, "laneKey") == "5:actor;7:Counter;1:K"
-            && S(dup, "decision") == "duplicate" && S(dup, "receiptId") == S(k1, "receiptId") && S(k1, "receiptId")!.StartsWith("rcpt_", StringComparison.Ordinal)
+            && S(dup, "decision") == "duplicate" && S(dup, "receiptId") == S(k1, "receiptId") && S(k1, "receiptId")?.StartsWith("rcpt_", StringComparison.Ordinal) == true
             && S(conflict, "decision") == "conflict" && S(conflict, "statusCode") == "409"
             && S(full, "decision") == "lane_full" && S(full, "statusCode") == "429" && int.TryParse(S(full, "retryAfter"), out var retry) && retry >= 1
             && S(e1, "decision") == "admitted" && S(e1, "laneKey") == "4:free;3:E-1";
@@ -1708,7 +1823,7 @@ public static partial class RuntimeCertificationHarness
         async Task<JsonObject> Status(string? receiptId)
         {
             var r = await adapter.InvokeAsync("inbox_status", new JsonObject { ["session"] = session, ["receiptId"] = receiptId }, ct).ConfigureAwait(false);
-            return r.Ok ? r.Result ?? [] : new JsonObject { ["error"] = r.ErrorMessage };
+            return r.Ok ? r.Result ?? [] : new JsonObject { ["error"] = r.Describe() };
         }
         string? Hits(JsonObject status) => status["externalOutputs"] is JsonArray { Count: 1 } outs ? S(outs[0]?["payload"], "hits") : null;
         var s1 = await Status(S(k1, "receiptId"));
@@ -1731,8 +1846,6 @@ public static partial class RuntimeCertificationHarness
             && S(unknown, "found") == "false";
         checks.Add(new("12.7", "Receipts report terminal status and outputs; replays after completion stay deduplicated", statusOk,
             $"status={s1.ToJsonString()} replay={replay.ToJsonString()} unknown={unknown.ToJsonString()}"));
-
-        return new(number, id, title, checks.All(c => c.Passed), checks);
     }
 
     private const string TckInternalDeliverySpec = """
@@ -1831,18 +1944,9 @@ public static partial class RuntimeCertificationHarness
     private sealed record FailedDeliveryStep(
         int Calls, bool Pending, bool Dead, int Attempts, int DeliveredThrough, double? NextInSec, string? Change);
 
-    private static async Task<CertificationSuiteResult> RunSuite13InternalDeliveryAsync(
-        IRuntimeTckAdapter adapter, IReadOnlySet<string> capabilities, string tmpDir, CancellationToken ct)
+    private static async Task RunSuite13InternalDeliveryAsync(
+        IRuntimeTckAdapter adapter, List<CertificationCheckResult> checks, string tmpDir, CancellationToken ct)
     {
-        const int number = 13;
-        const string id = "internal-delivery", title = "Internal Delivery Flow Control";
-        var checks = new List<CertificationCheckResult>();
-        if (!capabilities.Contains("internal_delivery"))
-        {
-            checks.Add(new("13.0", "Runtime advertises the internal_delivery capability", false, "hello.capabilities lacks 'internal_delivery'"));
-            return new(number, id, title, false, checks);
-        }
-
         var spec = AorgParser.Parse(TckInternalDeliverySpec);
         var bundleObj = ParseBundleObj(OrgBundle.Build(spec, TckInternalDeliverySpec, new ProofAttestation("dev_bfs", true, 1, 1, [], "TCK")));
 
@@ -1876,20 +1980,25 @@ public static partial class RuntimeCertificationHarness
         var rValid = await adapter.InvokeAsync("validate_bindings", new JsonObject { ["bundle"] = bundleObj.DeepClone(), ["bindingsPath"] = validToml }, ct).ConfigureAwait(false);
         var rBad = await adapter.InvokeAsync("validate_bindings", new JsonObject { ["bundle"] = bundleObj.DeepClone(), ["bindingsPath"] = badToml }, ct).ConfigureAwait(false);
         var rUnk = await adapter.InvokeAsync("validate_bindings", new JsonObject { ["bundle"] = bundleObj.DeepClone(), ["bindingsPath"] = unknownKeyToml }, ct).ConfigureAwait(false);
-        var acceptedFailureKeys = new List<string>();
-        foreach (var line in new[] { "failure_backoff_sec = [60, 1]", "failure_window_hours = -1", "failure_max_attempts = 0" })
+        var errors = new List<string>();
+        if (!rValid.Ok || rValid.Result?["valid"]?.GetValue<bool>() != true) errors.Add($"Expected valid, got {rValid.Describe()}");
+        if (!rBad.Rejected("DELIVERY_RECEIVER_WAIT")) errors.Add($"Expected DELIVERY_RECEIVER_WAIT, got {rBad.Describe()}");
+        if (!rUnk.Rejected("UNKNOWN_DELIVERY_KEY")) errors.Add($"Expected UNKNOWN_DELIVERY_KEY, got {rUnk.Describe()}");
+        foreach (var (line, code) in new[]
+        {
+            ("failure_backoff_sec = [60, 1]", "DELIVERY_BACKOFF"),
+            ("failure_window_hours = -1", "DELIVERY_WINDOW"),
+            ("failure_max_attempts = 0", "DELIVERY_ATTEMPTS")
+        })
         {
             var failureToml = Path.Combine(tmpDir, "delivery-failure.toml");
             File.WriteAllText(failureToml, $"[delivery]\n{line}\n");
             var response = await adapter.InvokeAsync("validate_bindings",
                 new JsonObject { ["bundle"] = bundleObj.DeepClone(), ["bindingsPath"] = failureToml }, ct).ConfigureAwait(false);
-            if (response.Ok && response.Result?["valid"]?.GetValue<bool>() != false) acceptedFailureKeys.Add(line);
+            if (!response.Rejected(code)) errors.Add($"Expected {code}, got {response.Describe()}");
         }
-        var bindingsOk = acceptedFailureKeys.Count == 0 && rValid.Ok && rValid.Result?["valid"]?.GetValue<bool>() == true
-            && (!rBad.Ok || rBad.Result?["valid"]?.GetValue<bool>() == false)
-            && (!rUnk.Ok || rUnk.Result?["valid"]?.GetValue<bool>() == false);
-        checks.Add(new("13.1", "[delivery] and [delivery.targets.<Target>] bindings parse and reject invalid values", bindingsOk,
-            $"valid={rValid.Ok}/{rValid.Result?["valid"]} negRejected={!rBad.Ok || rBad.Result?["valid"]?.GetValue<bool>() == false} unkRejected={!rUnk.Ok || rUnk.Result?["valid"]?.GetValue<bool>() == false} wronglyAccepted=[{string.Join("; ", acceptedFailureKeys)}]"));
+        checks.Add(new("13.1", "[delivery] and [delivery.targets.<Target>] bindings parse and reject invalid values", errors.Count == 0,
+            errors.Count == 0 ? "valid settings accepted; five expected refusals" : string.Join("; ", errors)));
 
         // 13.2 Lease-fenced delivered_through cursor persistence.
         var rCursor = await adapter.InvokeAsync("internal_delivery_test", new JsonObject
@@ -1903,7 +2012,7 @@ public static partial class RuntimeCertificationHarness
             && rCursor.Result?["staleWriteRejected"]?.GetValue<bool>() == true
             && rCursor.Result?["persistedCursor"]?.GetValue<int>() == 1;
         checks.Add(new("13.2", "actor-v1 delivered_through is omitted when 0 and requires a live lease fence to advance", cursorOk,
-            rCursor.Ok ? rCursor.Result?.ToJsonString() ?? "" : rCursor.ErrorMessage ?? "error"));
+            rCursor.Describe()));
 
         // 13.3 Checkpoint-then-defer resumes at delivered_through without re-appending Memory.AppendDirect.
         var rDefer = await adapter.InvokeAsync("internal_delivery_test", new JsonObject
@@ -1917,7 +2026,7 @@ public static partial class RuntimeCertificationHarness
             && rDefer.Result?["receiverHits"]?.GetValue<int>() == 1
             && rDefer.Result?["remainingPendingBatches"]?.GetValue<int>() == 0;
         checks.Add(new("13.3", "Checkpointed deferral resumes at delivered_through without re-appending Memory.AppendDirect", deferOk,
-            rDefer.Ok ? rDefer.Result?.ToJsonString() ?? "" : rDefer.ErrorMessage ?? "error"));
+            rDefer.Describe()));
 
         // 13.4 max_hops cycle breaker stops Ping <-> Pong cleanly.
         var rHops = await adapter.InvokeAsync("internal_delivery_test", new JsonObject
@@ -1931,7 +2040,7 @@ public static partial class RuntimeCertificationHarness
             && rHops.Result?["pongHits"]?.GetValue<int>() <= 4
             && rHops.Result?["remainingPendingBatches"]?.GetValue<int>() == 0;
         checks.Add(new("13.4", "[delivery].max_hops breaks cyclic emit graphs cleanly and acknowledges all batches", hopsOk,
-            rHops.Ok ? rHops.Result?.ToJsonString() ?? "" : rHops.ErrorMessage ?? "error"));
+            rHops.Describe()));
 
         // 13.5 Contended 2-cycle under bounded per-target max_concurrency=1 and receiver_wait_ms=20 completes without deadlock.
         var rCycle = await adapter.InvokeAsync("internal_delivery_test", new JsonObject
@@ -1943,7 +2052,7 @@ public static partial class RuntimeCertificationHarness
             && rCycle.Result?["completed"]?.GetValue<bool>() == true
             && rCycle.Result?["remainingPendingBatches"]?.GetValue<int>() == 0;
         checks.Add(new("13.5", "Bounded per-target max_concurrency + receiver_wait_ms drains contended 2-cycle without deadlock", cycleOk,
-            rCycle.Ok ? rCycle.Result?.ToJsonString() ?? "" : rCycle.ErrorMessage ?? "error"));
+            rCycle.Describe()));
 
         // 13.6 A stateless turn has no stored cursor, so deferring its emit would run the turn's side effects again.
         var rStateless = await adapter.InvokeAsync("internal_delivery_test", new JsonObject
@@ -1957,7 +2066,7 @@ public static partial class RuntimeCertificationHarness
             && rStateless.Result?["receiverHits"]?.GetValue<int>() == 1
             && rStateless.Result?["remainingPendingBatches"]?.GetValue<int>() == 0;
         checks.Add(new("13.6", "A stateless actor's emit waits for a busy receiver instead of running the stateless turn again", statelessOk,
-            rStateless.Ok ? rStateless.Result?.ToJsonString() ?? "" : rStateless.ErrorMessage ?? "error"));
+            rStateless.Describe()));
 
         // 13.7 Each of the four rounds takes two hops, so all of them fit in max_hops = 2 only if every answer starts at 0.
         var rAnswer = await adapter.InvokeAsync("internal_delivery_test", new JsonObject
@@ -1970,7 +2079,7 @@ public static partial class RuntimeCertificationHarness
             && rAnswer.Result?["rounds"]?.GetValue<int>() == 4
             && rAnswer.Result?["remainingPendingBatches"]?.GetValue<int>() == 0;
         checks.Add(new("13.7", "A role's answer starts a new count of hops for [delivery].max_hops", answerOk,
-            rAnswer.Ok ? rAnswer.Result?.ToJsonString() ?? "" : rAnswer.ErrorMessage ?? "error"));
+            rAnswer.Describe()));
 
         // 13.8 The limit applies before the stateless turn starts, so its sender can defer without repeating anything.
         var rLimit = await adapter.InvokeAsync("internal_delivery_test", new JsonObject
@@ -1985,7 +2094,7 @@ public static partial class RuntimeCertificationHarness
             && rLimit.Result?["receiverHits"]?.GetValue<int>() == 1
             && rLimit.Result?["remainingPendingBatches"]?.GetValue<int>() == 0;
         checks.Add(new("13.8", "A stateless actor at its max_concurrency defers a stored message before its turn starts", limitOk,
-            rLimit.Ok ? rLimit.Result?.ToJsonString() ?? "" : rLimit.ErrorMessage ?? "error"));
+            rLimit.Describe()));
 
         // 13.9 to 13.14 Failed deliveries. The tool answers with these statuses: 0 refuses the connection, -1 is an unknown error.
         // The turn pays twice, so a call that succeeds is followed by the second one with its own key.
@@ -2001,7 +2110,7 @@ public static partial class RuntimeCertificationHarness
                 ["answers"] = new JsonArray([.. answers.Select(a => (JsonNode)a)]),
                 ["steps"] = new JsonArray([.. steps])
             }, ct).ConfigureAwait(false);
-            if (!response.Ok || response.Result is null) return (null, response.ErrorMessage ?? "error");
+            if (!response.Ok || response.Result is null) return (null, response.Describe());
             return (response.Result.Deserialize<FailedDeliveries>(JsonSerializerOptions.Web), response.Result.ToJsonString());
         }
         static JsonObject After(double seconds, bool restart = false, string? operation = null, int recoveries = 1, double every = 0)
@@ -2048,28 +2157,19 @@ public static partial class RuntimeCertificationHarness
         checks.Add(new("13.14", "An operator can try a waiting delivery at once, stop it, and requeue it",
             operated is { Steps: [_, { Calls: 2, Change: "done" }, { Calls: 2, Change: "done", Dead: true }, { Calls: 2, Dead: true },
                 { Calls: 3, Change: "done", Dead: false }, _] }, operatedDetail));
-
-        return new(number, id, title, checks.All(c => c.Passed), checks);
     }
 
     // -------------------------------------------------------------------------
     // Suite 14: Portable Agent Sandboxes (thread isolation, path jail, seed files,
     //           Node A -> Node B migration, zero-secret egress proxy, cleanup)
     // -------------------------------------------------------------------------
-    private static async Task<CertificationSuiteResult> RunSuite14SandboxesAsync(
-        IRuntimeTckAdapter adapter, IReadOnlySet<string> capabilities, string tmpDir, CancellationToken ct)
+    private static async Task RunSuite14SandboxesAsync(
+        IRuntimeTckAdapter adapter, List<CertificationCheckResult> checks, string tmpDir, CancellationToken ct)
     {
-        const int number = 14;
-        const string id = "sandboxes";
-        const string title = "Portable Agent Sandboxes & Zero-Secret Egress";
-        var checks = new List<CertificationCheckResult>();
-
-        if (!capabilities.Contains("sandboxes"))
-        {
-            checks.Add(new("14.0", "Runtime advertises the sandboxes capability", false, "hello.capabilities lacks 'sandboxes'"));
-            return new(number, id, title, false, checks);
-        }
-        checks.Add(new("14.0", "Runtime advertises the sandboxes capability", true, "sandboxes advertised"));
+        static bool Acquired(TckResponse r) => r.Ok && r.Result?["sandboxId"]?.GetValue<string>() is { Length: > 0 };
+        static bool Succeeded(TckResponse r) => r.Ok && r.Result?["ok"]?.GetValue<bool>() == true;
+        static bool Denied(TckResponse r, string code) => r.Ok && r.Result?["ok"]?.GetValue<bool>() == false
+            && r.Result["errorCode"]?.GetValue<string>() == code;
 
         var sbxDir = Path.Combine(tmpDir, "suite14");
         var nodeADir = Path.Combine(sbxDir, "node-a");
@@ -2169,34 +2269,34 @@ public static partial class RuntimeCertificationHarness
 
             // 14.1 Thread & agent isolation
             var acq1 = await adapter.InvokeAsync("sandbox_acquire", new JsonObject { ["bindingsPath"] = bindingsA, ["agentName"] = "AgentA", ["threadKey"] = "t1", ["hostNode"] = "node-a" }, ct).ConfigureAwait(false);
+            checks.Add(new("14.0", "Runtime advertises sandboxes and acquires a workspace", Acquired(acq1), $"Expected sandboxId, got {acq1.Describe()}"));
             var w1 = await adapter.InvokeAsync("sandbox_op", new JsonObject { ["bindingsPath"] = bindingsA, ["agentName"] = "AgentA", ["threadKey"] = "t1", ["action"] = "write", ["path"] = "note.txt", ["content"] = "secret-from-t1" }, ct).ConfigureAwait(false);
-            await adapter.InvokeAsync("sandbox_acquire", new JsonObject { ["bindingsPath"] = bindingsA, ["agentName"] = "AgentA", ["threadKey"] = "t2", ["hostNode"] = "node-a" }, ct).ConfigureAwait(false);
+            var own = await adapter.InvokeAsync("sandbox_op", new JsonObject { ["bindingsPath"] = bindingsA, ["agentName"] = "AgentA", ["threadKey"] = "t1", ["action"] = "read", ["path"] = "note.txt" }, ct).ConfigureAwait(false);
+            var acq2 = await adapter.InvokeAsync("sandbox_acquire", new JsonObject { ["bindingsPath"] = bindingsA, ["agentName"] = "AgentA", ["threadKey"] = "t2", ["hostNode"] = "node-a" }, ct).ConfigureAwait(false);
             var rOtherThread = await adapter.InvokeAsync("sandbox_op", new JsonObject { ["bindingsPath"] = bindingsA, ["agentName"] = "AgentA", ["threadKey"] = "t2", ["action"] = "read", ["path"] = "note.txt" }, ct).ConfigureAwait(false);
-            await adapter.InvokeAsync("sandbox_acquire", new JsonObject { ["bindingsPath"] = bindingsA, ["agentName"] = "AgentB", ["threadKey"] = "t1", ["hostNode"] = "node-a" }, ct).ConfigureAwait(false);
+            var acqB = await adapter.InvokeAsync("sandbox_acquire", new JsonObject { ["bindingsPath"] = bindingsA, ["agentName"] = "AgentB", ["threadKey"] = "t1", ["hostNode"] = "node-a" }, ct).ConfigureAwait(false);
             var rOtherAgent = await adapter.InvokeAsync("sandbox_op", new JsonObject { ["bindingsPath"] = bindingsA, ["agentName"] = "AgentB", ["threadKey"] = "t1", ["action"] = "read", ["path"] = "note.txt" }, ct).ConfigureAwait(false);
-            bool isolated = acq1.Ok && w1.Ok
-                && (!rOtherThread.Ok || rOtherThread.Result?["ok"]?.GetValue<bool>() == false)
-                && (!rOtherAgent.Ok || rOtherAgent.Result?["ok"]?.GetValue<bool>() == false);
+            bool isolated = Acquired(acq1) && Acquired(acq2) && Acquired(acqB) && Succeeded(w1)
+                && Succeeded(own) && own.Result?["content"]?.GetValue<string>() == "secret-from-t1"
+                && Denied(rOtherThread, "NOT_FOUND") && Denied(rOtherAgent, "NOT_FOUND");
             checks.Add(new("14.1", "Per-(agent, thread_key) workspace isolation", isolated,
-                $"t1Write={w1.Ok} t2Hidden={(!rOtherThread.Ok || rOtherThread.Result?["ok"]?.GetValue<bool>() == false)} agentBHidden={(!rOtherAgent.Ok || rOtherAgent.Result?["ok"]?.GetValue<bool>() == false)}"));
+                $"Expected successful write/read and NOT_FOUND elsewhere; got write={w1.Describe()} own={own.Describe()} thread={rOtherThread.Describe()} agent={rOtherAgent.Describe()}"));
 
             // 14.2 Path-jail traversal rejection (POSIX + Windows separators + absolute path)
             var esc1 = await adapter.InvokeAsync("sandbox_op", new JsonObject { ["bindingsPath"] = bindingsA, ["agentName"] = "AgentA", ["threadKey"] = "t1", ["action"] = "write", ["path"] = "../escape.txt", ["content"] = "nope" }, ct).ConfigureAwait(false);
             var esc2 = await adapter.InvokeAsync("sandbox_op", new JsonObject { ["bindingsPath"] = bindingsA, ["agentName"] = "AgentA", ["threadKey"] = "t1", ["action"] = "read", ["path"] = "..\\..\\etc\\passwd" }, ct).ConfigureAwait(false);
             var esc3 = await adapter.InvokeAsync("sandbox_op", new JsonObject { ["bindingsPath"] = bindingsA, ["agentName"] = "AgentA", ["threadKey"] = "t1", ["action"] = "read", ["path"] = "/etc/passwd" }, ct).ConfigureAwait(false);
-            bool jailed = (!esc1.Ok || esc1.Result?["ok"]?.GetValue<bool>() == false)
-                && (!esc2.Ok || esc2.Result?["ok"]?.GetValue<bool>() == false)
-                && (!esc3.Ok || esc3.Result?["ok"]?.GetValue<bool>() == false);
+            bool jailed = Denied(esc1, "PATH_JAIL_VIOLATION") && Denied(esc2, "PATH_JAIL_VIOLATION") && Denied(esc3, "PATH_JAIL_VIOLATION");
             checks.Add(new("14.2", "Cross-OS path-jail blocks traversal and absolute escapes", jailed,
-                $"dotdot={esc1.Result?["errorCode"] ?? esc1.ErrorCode} winSep={esc2.Result?["errorCode"] ?? esc2.ErrorCode} abs={esc3.Result?["errorCode"] ?? esc3.ErrorCode}"));
+                $"Expected PATH_JAIL_VIOLATION, got dotdot={esc1.Describe()} winSep={esc2.Describe()} abs={esc3.Describe()}"));
 
             // 14.3 Seed files present & read-only enforcement
             var rSeed = await adapter.InvokeAsync("sandbox_op", new JsonObject { ["bindingsPath"] = bindingsA, ["agentName"] = "AgentA", ["threadKey"] = "t1", ["action"] = "read", ["path"] = "seed/policy.txt" }, ct).ConfigureAwait(false);
             var wSeed = await adapter.InvokeAsync("sandbox_op", new JsonObject { ["bindingsPath"] = bindingsA, ["agentName"] = "AgentA", ["threadKey"] = "t1", ["action"] = "write", ["path"] = "seed/policy.txt", ["content"] = "tampered" }, ct).ConfigureAwait(false);
-            bool seedOk = rSeed.Ok && rSeed.Result?["content"]?.GetValue<string>() == "immutable-seed-v1"
-                && (!wSeed.Ok || wSeed.Result?["ok"]?.GetValue<bool>() == false);
+            bool seedOk = Succeeded(rSeed) && rSeed.Result?["content"]?.GetValue<string>() == "immutable-seed-v1"
+                && Denied(wSeed, "READ_ONLY_VIOLATION");
             checks.Add(new("14.3", "Profile seed_files populated and readonly=true blocks writes", seedOk,
-                $"seedRead={rSeed.Result?["content"]} roWriteBlocked={!wSeed.Ok || wSeed.Result?["ok"]?.GetValue<bool>() == false}"));
+                $"Expected seed read and READ_ONLY_VIOLATION, got {rSeed.Describe()} and {wSeed.Describe()}"));
 
             // 14.4 Non-secret env & workspace toolchain redirection
             var execEnv = await adapter.InvokeAsync("sandbox_op", new JsonObject
@@ -2208,7 +2308,7 @@ public static partial class RuntimeCertificationHarness
                 ["cmd"] = OperatingSystem.IsWindows() ? "echo %AORG_TCK_MARKER%^|%PIP_TARGET%" : "printf '%s|%s' \"$AORG_TCK_MARKER\" \"$PIP_TARGET\""
             }, ct).ConfigureAwait(false);
             var envOut = execEnv.Result?["stdout"]?.GetValue<string>() ?? "";
-            bool envOk = execEnv.Ok && envOut.Contains("tck-env-ok", StringComparison.Ordinal) && envOut.Contains(".aorg-tools", StringComparison.Ordinal);
+            bool envOk = Succeeded(execEnv) && envOut.Contains("tck-env-ok", StringComparison.Ordinal) && envOut.Contains(".aorg-tools", StringComparison.Ordinal);
             checks.Add(new("14.4", "Non-secret profile env and workspace-local toolchain prefixes applied", envOk, $"stdout={envOut.Trim()}"));
 
             // 14.5 Node A -> Node B migration via snapshot + rehydrate
@@ -2217,7 +2317,7 @@ public static partial class RuntimeCertificationHarness
             var readNodeB = await adapter.InvokeAsync("sandbox_op", new JsonObject { ["bindingsPath"] = bindingsB, ["agentName"] = "AgentA", ["threadKey"] = "t1", ["action"] = "read", ["path"] = "note.txt" }, ct).ConfigureAwait(false);
             bool migrated = snap.Ok
                 && acqNodeB.Ok && acqNodeB.Result?["hydrated"]?.GetValue<bool>() == true
-                && readNodeB.Ok && readNodeB.Result?["content"]?.GetValue<string>() == "secret-from-t1";
+                && Succeeded(readNodeB) && readNodeB.Result?["content"]?.GetValue<string>() == "secret-from-t1";
             checks.Add(new("14.5", "Node A -> Node B snapshot & rehydration preserves workspace files", migrated,
                 $"hydrated={acqNodeB.Result?["hydrated"]} content={readNodeB.Result?["content"]}"));
 
@@ -2265,7 +2365,5 @@ public static partial class RuntimeCertificationHarness
             try { upstreamListener.Stop(); } catch { }
             try { await upstreamTask.ConfigureAwait(false); } catch { }
         }
-
-        return new(number, id, title, checks.All(c => c.Passed), checks);
     }
 }

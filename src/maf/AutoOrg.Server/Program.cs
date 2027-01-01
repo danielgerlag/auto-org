@@ -75,7 +75,7 @@ try
 {
     server = await StartupRetry.RunAsync(ct => ApplianceHostBuilder.BuildAsync(options, ct), startupBudget, Console.Error);
 }
-catch (InvalidDataException ex)
+catch (Exception ex) when (ex is InvalidDataException or AutoOrg.Core.OrgBindingsValidationException)
 {
     Console.Error.WriteLine($"error: {ex.Message}");
     return 1;

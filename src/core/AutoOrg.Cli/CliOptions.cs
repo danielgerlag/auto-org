@@ -59,6 +59,8 @@ internal static class CliOptions
         for (int i = 0; i < args.Length; i++)
         {
             var arg = args[i];
+            if (command == "certify" && !arg.StartsWith('-'))
+                throw new ArgumentException($"Unexpected argument '{arg}'. Run `aorg certify --help` for usage.");
             if (!arg.StartsWith('-') || flags.Contains(arg)) continue;
 
             bool optional = arg == options.OptionalValue;

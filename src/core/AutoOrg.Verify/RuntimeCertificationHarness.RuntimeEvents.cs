@@ -95,18 +95,9 @@ public static partial class RuntimeCertificationHarness
     // -------------------------------------------------------------------------
     // Suite 15: Model failures (record, retry or escalate) and the flight events every host reads
     // -------------------------------------------------------------------------
-    private static async Task<CertificationSuiteResult> RunSuite15RuntimeEventsAsync(
-        IRuntimeTckAdapter adapter, IReadOnlySet<string> capabilities, string tmpDir, CancellationToken ct)
+    private static async Task RunSuite15RuntimeEventsAsync(
+        IRuntimeTckAdapter adapter, List<CertificationCheckResult> checks, string tmpDir, CancellationToken ct)
     {
-        const int number = 15;
-        const string id = "runtime-events", title = "Model Failures & Flight Events";
-        var checks = new List<CertificationCheckResult>();
-        if (!capabilities.Contains("runtime_events"))
-        {
-            checks.Add(new("15.0", "Runtime advertises the runtime_events capability", false, "hello.capabilities lacks 'runtime_events'"));
-            return new(number, id, title, false, checks);
-        }
-
         var spec = AorgParser.Parse(TckRuntimeEventsSpec);
         var bundle = ParseBundleObj(OrgBundle.Build(spec, TckRuntimeEventsSpec, new ProofAttestation("dev_bfs", true, 1, 1, [], "TCK")));
         await using var model = new TckModelServer();
@@ -254,8 +245,6 @@ public static partial class RuntimeCertificationHarness
         checks.Add(new("15.13", "[delivery].max_hops stops agents that only message each other, at the same message again after a redelivery",
             relayed is { Thrown: 0, Escalations.Count: 0 } && relayed.Count("AGENT_RUN") == 3 && relayed.Count("AGENT_DUPLICATE_IGNORED") == 3
             && relayed.Count("DELIVERY_MAX_HOPS_EXCEEDED") == 2 && relayed.Count("EXTERNAL_OUT") == 6, relayed.Summary));
-
-        return new(number, id, title, checks.All(c => c.Passed), checks);
     }
 
     private static bool HasFlightFields(JsonObject e)

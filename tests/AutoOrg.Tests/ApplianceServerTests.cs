@@ -778,38 +778,45 @@ public sealed class ApplianceServerTests
                 egress_hmac_secret = "{egSecret}"
                 """);
             var orlPort = GetFreePort();
-            await using var orlSrv = await ApplianceHostBuilder.BuildAsync(new AutoOrgServerOptions
+            await using (var orlSrv = await ApplianceHostBuilder.BuildAsync(new AutoOrgServerOptions
             {
                 SpecPath = specPath, BindingsPath = orlToml, MockTools = true, ClusterMode = "orleans",
                 OrleansUseLocalhost = true, OrleansSiloPort = GetFreePort(), OrleansGatewayPort = GetFreePort(),
                 BindHost = "127.0.0.1", Port = orlPort, EnableUi = true
-            });
-            await orlSrv.App.StartAsync();
-            using var orlHttp = new HttpClient { BaseAddress = new Uri($"http://127.0.0.1:{orlPort}") };
-            using var orlDiscovery = JsonDocument.Parse(await orlHttp.GetStringAsync("/mission/discovery"));
-            Assert.Equal("orleans", orlDiscovery.RootElement.GetProperty("cluster").GetString());
-            var capabilities = orlDiscovery.RootElement.GetProperty("capabilities").EnumerateArray().Select(c => c.GetString()).ToArray();
-            Assert.Contains("roleTasks", capabilities);
-            Assert.DoesNotContain("stream", capabilities);
-            Assert.DoesNotContain("bootstrap", capabilities);
-            Assert.DoesNotContain("flights", capabilities);
-            Assert.Contains("Mission Control", await orlHttp.GetStringAsync("/ui"));
-            int beforeEgress = whEgress.Count;
-            var orlIng = await new HttpClient().PostAsync($"http://127.0.0.1:{orlPort}/v1/ingress/CheckoutActor/PlaceOrder",
-                new StringContent(JsonSerializer.Serialize(new
-                {
-                    correlationId = "ORL-EG-1", sender = "Gateway", envelopeId = "env-orl-eg-1",
-                    payload = new { order_id = "ORL-EG-1", amount_usd = 100 }
-                }), Encoding.UTF8, "application/json"));
-            orlIng.EnsureSuccessStatusCode();
-            Assert.True(whEgress.Count > beforeEgress);
-            Assert.Contains(whEgress, e =>
-                e.Body.Contains("\"correlation_id\":\"ORL-EG-1\"", StringComparison.Ordinal)
-                && e.Body.Contains("\"envelope_id\":", StringComparison.Ordinal)
-                && e.Body.Contains("\"msg_type\":\"OrderSettled\"", StringComparison.Ordinal)
-                && e.Body.Contains("\"timestamp\":", StringComparison.Ordinal)
+            }))
+            {
+                await orlSrv.App.StartAsync();
+                using var orlHttp = new HttpClient { BaseAddress = new Uri($"http://127.0.0.1:{orlPort}") };
+                using var orlDiscovery = JsonDocument.Parse(await orlHttp.GetStringAsync("/mission/discovery"));
+                Assert.Equal("orleans", orlDiscovery.RootElement.GetProperty("cluster").GetString());
+                var capabilities = orlDiscovery.RootElement.GetProperty("capabilities").EnumerateArray().Select(c => c.GetString()).ToArray();
+                Assert.Contains("roleTasks", capabilities);
+                Assert.DoesNotContain("stream", capabilities);
+                Assert.DoesNotContain("bootstrap", capabilities);
+                Assert.DoesNotContain("flights", capabilities);
+                Assert.Contains("Mission Control", await orlHttp.GetStringAsync("/ui"));
+                int beforeEgress = whEgress.Count;
+                var orlIng = await new HttpClient().PostAsync($"http://127.0.0.1:{orlPort}/v1/ingress/CheckoutActor/PlaceOrder",
+                    new StringContent(JsonSerializer.Serialize(new
+                    {
+                        correlationId = "ORL-EG-1", sender = "Gateway", envelopeId = "env-orl-eg-1",
+                        payload = new { order_id = "ORL-EG-1", amount_usd = 100 }
+                    }), Encoding.UTF8, "application/json"));
+                orlIng.EnsureSuccessStatusCode();
+                Assert.True(whEgress.Count > beforeEgress);
+                Assert.Contains(whEgress, e =>
+                    e.Body.Contains("\"correlation_id\":\"ORL-EG-1\"", StringComparison.Ordinal)
+                    && e.Body.Contains("\"envelope_id\":", StringComparison.Ordinal)
+                    && e.Body.Contains("\"msg_type\":\"OrderSettled\"", StringComparison.Ordinal)
+                    && e.Body.Contains("\"timestamp\":", StringComparison.Ordinal)
+                    && !string.IsNullOrWhiteSpace(e.Sig));
+                orlSrv.App.Lifetime.ApplicationStopping.Register(() =>
+                    orlSrv.Engine!.DeliverOutputAsync(new ExternalOutputEvent(DateTimeOffset.UtcNow, "last-emit",
+                        "ORL-DRAIN", "CheckoutActor", "OrderSettled", new Dictionary<string, object?>()), default)
+                        .GetAwaiter().GetResult());
+            }
+            Assert.Contains(whEgress, e => e.Body.Contains("\"correlation_id\":\"ORL-DRAIN\"", StringComparison.Ordinal)
                 && !string.IsNullOrWhiteSpace(e.Sig));
-            await orlSrv.App.StopAsync();
 
             // 6. Bound misconfigured extern (missing url) MUST throw even when --mock-tools is enabled!
             var badExtToml = Path.Combine(tmpDir, "bad-ext.toml");

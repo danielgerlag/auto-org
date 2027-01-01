@@ -1,5 +1,5 @@
 """
-Reusable Python JSON-lines stdio TCK adapter (`aorg-tck/1.0`) for `aorg certify --adapter "..."`.
+Reusable Python JSON-lines stdio TCK adapter (`aorg-tck/2.0`) for `aorg certify --adapter "..."`.
 
 Any Python runtime built on `autoorg-core` (LangGraph, Google ADK, CrewAI, custom) can certify itself
 in 3 lines of Python by calling `run_stdio_tck_adapter(runtime_name="my-runtime", engine_factory=...)`.
@@ -15,13 +15,64 @@ import time
 from typing import Any, Callable
 
 from .outbox_retry import OutboxRetryPolicy, parse_utc
-from .bindings import OrgBindingsConfig, load_bindings, resolve_path, validate_against_bundle
-from .bundle import ProofPolicy, verify_bundle_integrity
+from .bindings import OrgBindingsConfig, OrgBindingsValidationError, load_bindings, resolve_path, validate_against_bundle
+from .bundle import OrgBundleIntegrityError, ProofPolicy, verify_bundle_integrity
 from .effects import decode_effect_ledger
 from .ingress import SignedRoleTaskVerifier
 from .kernel import ActorInstanceState, OrgAclDeniedError, OrgEnvelope, PythonOrgStepKernel
-from .memory_backends import MemoryAccessDeniedError, OrgSecurityViolationError, ScopedMemoryBroker
+from .memory_backends import MemoryAccessDeniedError, ScopedMemoryBroker
 from .visualizer import build_topology
+
+
+class _Refusal(Exception):
+    def __init__(self, code: str, message: str) -> None:
+        super().__init__(message)
+        self.code = code
+
+
+def _error_code(op: str, exc: Exception) -> str:
+    """Translate known validator diagnostics only; never infer a refusal from the request."""
+    if isinstance(exc, _Refusal):
+        return exc.code
+    message = str(exc)
+    if op == "verify_bundle" and isinstance(exc, OrgBundleIntegrityError):
+        if message.startswith("OrgBundle contract_sha256 mismatch"):
+            return "CONTRACT_HASH_MISMATCH"
+        if message.startswith(("OrgBundle law_sha256 for ", "OrgBundle law_sha256 mismatch")):
+            return "INVALID_LAW_HASH"
+        for diagnostic, code in (
+            ("signature: attestation carries no signed certificate envelope", "SIGNATURE_REQUIRED"),
+            ("signature: no DSSE signature verifies against a trusted proof key", "UNTRUSTED_SIGNATURE"),
+            ("ir_sha256 mismatch", "CERTIFICATE_IR_MISMATCH"),
+            ("vacuous proof:", "VACUOUS_PROOF"),
+            ("decision table(s) lack a universal proof (skipped)", "SKIPPED_DECISIONS"),
+        ):
+            if diagnostic in message:
+                return code
+    if op == "hot_swap" and isinstance(exc, OrgBundleIntegrityError) and message.startswith("Hot-swap refused: Contract mismatch"):
+        return "CONTRACT_CHANGED"
+    if op == "ingress_lane" and isinstance(exc, ValueError) and message.startswith("Unknown actor or agent "):
+        return "UNKNOWN_TARGET"
+    if op == "inbox_codec" and isinstance(exc, ValueError) and message.startswith("Unsupported inbox entry schema"):
+        return "UNKNOWN_INBOX_SCHEMA"
+    if op == "validate_bindings" and isinstance(exc, OrgBindingsValidationError):
+        if ".sandbox_profile " in message and "is not defined under" in message:
+            return "UNKNOWN_SANDBOX_PROFILE"
+        if "Unknown key " in message and " in [delivery]." in message:
+            return "UNKNOWN_DELIVERY_KEY"
+        for diagnostic, code in (
+            ("outside proven finite range", "TUNABLE_RANGE"),
+            ("[shadow].sample_rate must", "SHADOW_SAMPLE_RATE"),
+            ("[threads].ttl_hours must", "THREAD_TTL"),
+            ("].egress must", "SANDBOX_EGRESS"),
+            ("[delivery].receiver_wait_ms must", "DELIVERY_RECEIVER_WAIT"),
+            ("[delivery].failure_backoff_sec must", "DELIVERY_BACKOFF"),
+            ("[delivery].failure_window_hours must", "DELIVERY_WINDOW"),
+            ("[delivery].failure_max_attempts must", "DELIVERY_ATTEMPTS"),
+        ):
+            if diagnostic in message:
+                return code
+    return "ADAPTER_ERROR"
 
 
 def _serialize_envelope(e: OrgEnvelope) -> dict[str, Any]:
@@ -107,7 +158,7 @@ def handle_tck_request(
     if op == "hello":
         return {
             "runtime": runtime_name,
-            "protocolVersion": "1.0",
+            "protocolVersion": "2.0",
             "capabilities": ["bundle", "kernel", "hot_swap", "crash_recovery", "memory", "bindings", "crypto", "shadow", "topology", "budget", "migration", "actor_features", "ingress_inbox", "internal_delivery", "sandboxes", "runtime_events"],
         }
 
@@ -261,14 +312,14 @@ def handle_tck_request(
         unauth_denied = False
         try:
             broker.write_canonical("WorkerAgent", [{"groupName": "OpsReadOnly", "attenuatedPerms": None}], "SharedPlaybook", None, "evil")
-        except (OrgSecurityViolationError, PermissionError):
+        except MemoryAccessDeniedError:
             unauth_denied = True
 
         priv_isolated = False
         broker.write_private("WorkerAgent", "WorkerAgent", "scratch", "k", "secret")
         try:
             broker.read_private("OtherAgent", "WorkerAgent", "scratch")
-        except (OrgSecurityViolationError, PermissionError):
+        except MemoryAccessDeniedError:
             priv_isolated = True
 
         return {
@@ -289,7 +340,7 @@ def handle_tck_request(
     if op == "verify_crypto":
         mode = p["mode"]
         if mode == "ingress":
-            valid = SignedRoleTaskVerifier.verify_ingress_signature(
+            error = SignedRoleTaskVerifier.ingress_signature_error(
                 secret=p["secret"],
                 method=p["method"],
                 path=p["path"],
@@ -300,7 +351,9 @@ def handle_tck_request(
                 raw_body=p["rawBody"].encode("utf-8"),
                 header_value=p["signature"],
             )
-            return {"valid": valid}
+            if error:
+                raise _Refusal(error, error)
+            return {"valid": True}
         if mode == "role_task":
             role = p["roleName"]
             verifier = SignedRoleTaskVerifier(
@@ -308,7 +361,7 @@ def handle_tck_request(
                 p["secret"],
                 role_principals={role: list(p["allowedPrincipals"])},
             )
-            ok, _ = verifier.verify({
+            ok, reason = verifier.verify({
                 "correlationId": p["correlationId"],
                 "actorName": p["actorName"],
                 "actorKey": p["actorKey"],
@@ -321,7 +374,13 @@ def handle_tck_request(
                 "expiresAtUnix": p["expiresAtUnix"],
                 "signatureHex": p["signatureHex"],
             })
-            return {"valid": ok}
+            if not ok:
+                if "is not authorized for role" in reason:
+                    raise _Refusal("PRINCIPAL_DENIED", reason)
+                if reason == "Cryptographic role task response signature verification failed.":
+                    raise _Refusal("INVALID_SIGNATURE", reason)
+                raise _Refusal("ADAPTER_ERROR", reason)
+            return {"valid": True}
         raise ValueError(f"Unsupported crypto mode: {mode}")
 
     if op == "shadow_turn":
@@ -674,7 +733,7 @@ def handle_tck_request(
     if sandbox_result is not None:
         return sandbox_result
 
-    raise ValueError(f"Unsupported TCK op '{op}'")
+    raise _Refusal("UNSUPPORTED_OP", f"Unsupported TCK op '{op}'")
 
 
 def _handle_runtime_events_test(p: dict[str, Any], engine_factory: Callable[..., Any] | None) -> dict[str, Any]:
@@ -831,7 +890,6 @@ def _failed_deliveries(p: dict[str, Any], engine_factory: Callable[..., Any], bi
 
 def _handle_workspace_binding_test(p: dict[str, Any], engine_factory: Callable[..., Any] | None) -> dict[str, Any]:
     """Starts an engine with these bindings, and upgrades it when there is a next bundle. Reports which step refused them."""
-    from .bindings import OrgBindingsValidationError
 
     if engine_factory is None:
         raise RuntimeError("workspace_binding_test requires an engine_factory")
@@ -1203,7 +1261,7 @@ def run_stdio_tck_adapter(
     runtime_name: str = "autoorg-core/python",
     engine_factory: Callable[..., Any] | None = None,
 ) -> None:
-    """Serve `aorg-tck/1.0` JSON-lines requests over stdin/stdout until EOF."""
+    """Serve `aorg-tck/2.0` JSON-lines requests over stdin/stdout until EOF."""
     for raw_line in sys.stdin:
         line = raw_line.strip()
         if not line:
@@ -1216,7 +1274,7 @@ def run_stdio_tck_adapter(
             res = handle_tck_request(op, params, runtime_name=runtime_name, engine_factory=engine_factory)
             resp = {"id": req_id, "ok": True, "result": res}
         except Exception as exc:
-            resp = {"id": req_id, "ok": False, "error": {"code": type(exc).__name__, "message": str(exc)}}
+            resp = {"id": req_id, "ok": False, "error": {"code": _error_code(op, exc), "message": str(exc)}}
         sys.stdout.write(json.dumps(resp) + "\n")
         sys.stdout.flush()
     _close_inbox_sessions()
