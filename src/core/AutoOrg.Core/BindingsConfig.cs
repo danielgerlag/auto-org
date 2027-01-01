@@ -843,6 +843,8 @@ public static class OrgBindingsLoader
         {
             var line = StripComment(rawLine).Trim();
             if (line.Length == 0) continue;
+            if (line.StartsWith('[') && !line.EndsWith(']') && MessagingTables.Owns(line.TrimStart('[').Trim()))
+                throw new OrgBindingsValidationException("Unterminated messaging section.");
 
             if (line.StartsWith("[[", StringComparison.Ordinal) && line.EndsWith("]]", StringComparison.Ordinal))
             {
@@ -865,11 +867,16 @@ public static class OrgBindingsLoader
                 throw new OrgBindingsValidationException($"Invalid assignment in [{section}].");
             if (eq <= 0) continue;
             var key = Unquote(line[..eq].Trim());
-            if (MessagingTables.Owns(section) && key.Contains('.') && key == line[..eq].Trim())
-                throw new OrgBindingsValidationException($"Quote dotted destinations in [{section}].");
             var val = line[(eq + 1)..].Trim();
 
-            if (!sectionIsArrayTable && IsProviderSection(section))
+            if (MessagingTables.Owns(section))
+            {
+                if (key.Contains('.') && key == line[..eq].Trim())
+                    throw new OrgBindingsValidationException($"Quote dotted destinations in [{section}].");
+                if (!currentRawProps.TryAdd(key, val))
+                    throw new OrgBindingsValidationException($"Duplicate key '{key}' in [{section}].");
+            }
+            else if (!sectionIsArrayTable && IsProviderSection(section))
             {
                 if (!providerSections.TryGetValue(section, out var bag))
                 {
@@ -882,7 +889,7 @@ public static class OrgBindingsLoader
                 tunables[key] = double.Parse(val, CultureInfo.InvariantCulture);
             else
             {
-                if ((MessagingTables.Owns(section) || section == "mcp_server" || section.StartsWith("mcp_server.tools.", StringComparison.Ordinal) || section.StartsWith("events.", StringComparison.Ordinal)) && currentRawProps.ContainsKey(key))
+                if ((section == "mcp_server" || section.StartsWith("mcp_server.tools.", StringComparison.Ordinal) || section.StartsWith("events.", StringComparison.Ordinal)) && currentRawProps.ContainsKey(key))
                     throw new OrgBindingsValidationException($"Duplicate key '{key}' in [{section}].");
                 currentProps[key] = Expand(Unquote(val));
                 currentRawProps[key] = val;
