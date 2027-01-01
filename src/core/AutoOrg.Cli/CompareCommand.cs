@@ -112,6 +112,12 @@ internal static class CompareCommand
                 ct.ThrowIfCancellationRequested();
                 var candidate = sample with { Inputs = sample.Inputs.DeepClone().AsObject() };
                 int start = sample.AtomicRanges?.GetValueOrDefault(i, i) ?? i;
+                // Don't shift a deleted role task's scripted pause onto the next submission.
+                if (start < i && candidate.Inputs["roles"] is JsonObject roles)
+                    foreach (var role in roles)
+                        if (role.Value is JsonArray { Count: > 0 } answers && answers[0]?["pause"] is { } pause
+                            && JsonNode.DeepEquals(pause, candidate.Steps[i]!["name"]))
+                            answers.RemoveAt(0);
                 for (int j = i; j >= start; j--) candidate.Steps.RemoveAt(j);
                 i = start;
                 if (candidate.Steps.Count > 0 && await compare(candidate) is { } d && d with { Step = failure.Step } == failure)

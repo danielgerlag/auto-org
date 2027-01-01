@@ -90,8 +90,7 @@ internal sealed class AdvancedScenarios(Func<int, int> next)
             scripts["roles"]!["Check"]![0]!["pause"] = "human";
             Advance(86_400_000);
             Step(new { op = "resume", name = "human" });
-            // Removing the paused task would shift its scripted pause onto the second submission.
-            atomic[steps.Count] = 0;
+            atomic[steps.Count - 1] = 0;
         }
         Submit("Gate", Pick("A", "B"));
         return Program($$"""

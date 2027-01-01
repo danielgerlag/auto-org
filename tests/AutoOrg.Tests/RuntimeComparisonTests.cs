@@ -227,6 +227,23 @@ public sealed class RuntimeComparisonTests
             Assert.Contains(retry.Last()!["events"]!.AsArray(), e => e!["detail"]!.ToString().Contains("next=1970-01-01T00:00:04.001000Z"));
             var role = await Run(51);
             Assert.Contains("EXTERNAL_OUT", Events(role[2]));
+            foreach (var keepPause in new[] { true, false })
+            {
+                var sample = ComparisonCase.Generate(42, 51);
+                var failure = new ScenarioDifference(0, "state", "1", "2");
+                var errors = new StringWriter();
+                async Task<ScenarioDifference?> Trial(ComparisonCase candidate)
+                {
+                    var request = candidate.Request(dir.FullName, candidate.Manifest());
+                    var response = await runtime.InvokeAsync("run_scenario", request);
+                    Assert.Null(ScenarioEvidence.Compare(request, response, response));
+                    return candidate.Steps.Any(s => s!["op"]!.ToString() == "resume") == keepPause ? failure : null;
+                }
+                var reduced = await CompareCommand.Shrink(sample, failure, Trial, Path.Combine(dir.FullName, "role"), errors, CancellationToken.None);
+                Assert.Empty(errors.ToString());
+                Assert.Equal(keepPause ? 3 : 1, reduced.Steps.Count);
+                if (!keepPause) Assert.True(JsonNode.DeepEquals(sample.Inputs["roles"]!["Check"]![1], reduced.Inputs["roles"]!["Check"]![0]));
+            }
             var memory = await Run(53);
             Assert.Single(memory[1]!["memory"]!["Notes"]!["staged"]!.AsArray());
             Assert.Empty(memory.Last()!["memory"]!["Notes"]!["staged"]!.AsArray());
