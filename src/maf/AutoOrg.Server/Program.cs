@@ -3,6 +3,9 @@ using AutoOrg.Server;
 
 AutoOrgSelfUpdater.CleanupStaleBackup();
 
+if (args is ["certify-orleans"])
+    return await OrleansCertificationAdapter.ServeAsync();
+
 if (args is ["plugin", .. var pluginArgs])
     return PluginCommands.Run(pluginArgs, Console.Out, Console.Error);
 

@@ -3,6 +3,7 @@ using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
 using System.Text.Json.Nodes;
+using System.Text.Json.Serialization;
 using AutoOrg.Core;
 
 namespace AutoOrg.Verify;
@@ -40,7 +41,11 @@ public sealed record CertificationReport(
     IReadOnlyList<CertificationSuiteResult> Suites,
     bool Partial)
 {
-    public bool Certified => Passed && !Partial;
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public string? Profile { get; init; }
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public IReadOnlyList<string>? NotApplicable { get; init; }
+    public bool Certified => Passed && !Partial && Profile is null;
     public int NotRunChecks => Suites.Sum(s => s.Checks.Count(c => c.NotRun));
 }
 
@@ -509,7 +514,7 @@ public static partial class RuntimeCertificationHarness
             .ToHashSet(StringComparer.Ordinal));
     }
 
-    private static async Task<string> FailureAsync(IRuntimeTckAdapter adapter, Exception ex)
+    internal static async Task<string> FailureAsync(IRuntimeTckAdapter adapter, Exception ex)
     {
         if (adapter is not StdioRuntimeTckAdapter stdio) return ex.Message;
         var tail = await stdio.StopAsync().ConfigureAwait(false);

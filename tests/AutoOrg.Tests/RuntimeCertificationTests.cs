@@ -94,6 +94,39 @@ public sealed class RuntimeCertificationTests
         Assert.Equal(0, Convert.ToInt32(engine.GetActorState("Watch", "A")!["reminder_hits"]));
     }
 
+    [Theory]
+    [InlineData(@"\\server\shared tools\aorg-server.exe")]
+    [InlineData("tools with \"quotes\"/aorg-server")]
+    public void Orleans_command_preserves_the_sibling_executable_path(string executable)
+        => Assert.Equal([executable, "certify-orleans"], AorgCliRunner.OrleansCommand(executable));
+
+    [Fact]
+    [Trait("Category", "OrleansCertification")]
+    public async Task Orleans_profile_distinguishes_exclusions_and_never_claims_portable_certification()
+    {
+        var output = new StringWriter();
+        var errors = new StringWriter();
+        int code = await AorgCliRunner.RunAsync(["certify", "--builtin", "orleans", "--json"], output, errors);
+        Assert.True(code == 0, $"{errors}{output}");
+        using var doc = JsonDocument.Parse(output.ToString());
+        var report = doc.RootElement;
+        Assert.Equal("orleans", report.GetProperty("profile").GetString());
+        Assert.True(report.GetProperty("passed").GetBoolean());
+        Assert.False(report.GetProperty("partial").GetBoolean());
+        Assert.False(report.GetProperty("certified").GetBoolean());
+        Assert.Equal(21, report.GetProperty("passedChecks").GetInt32());
+        Assert.Equal(21, report.GetProperty("totalChecks").GetInt32());
+        var exclusions = report.GetProperty("notApplicable").EnumerateArray().ToArray();
+        Assert.Equal(3, exclusions.Length);
+        Assert.All(exclusions, e => Assert.Contains("doesn't apply", e.GetString()));
+
+        output.GetStringBuilder().Clear();
+        Assert.Equal(0, await AorgCliRunner.RunAsync(["certify", "--builtin", "orleans", "--suite", "recovery"], output, errors));
+        Assert.Contains("PARTIAL PASS (4/4", output.ToString());
+        Assert.Contains("[N/A]", output.ToString());
+        Assert.DoesNotContain("CERTIFIED", output.ToString());
+    }
+
     [Fact]
     public async Task AorgCertify_Certifies_Builtin_DotNet_Runtime()
     {

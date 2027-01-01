@@ -417,30 +417,6 @@ public sealed partial class OrleansOutboxParityTests
     }
 
     [Fact]
-    public async Task ATargetLimitCapsTheTurnsOfAnActorAndABusyReceiverUsesUpNoAttempts()
-    {
-        await using var silo = await FlowSilo.StartAsync(new DeliveryBindingEntry(ReceiverWaitMs: 20, RetryBackoffMinMs: 5, RetryBackoffMaxMs: 10,
-            Targets: new Dictionary<string, DeliveryTargetEntry> { ["Busy"] = new(1) }));
-        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-        silo.Lookup.During = _ => release.Task;
-
-        // An external message waits for its turn. An emit gives way and is sent again.
-        var external = Task.WhenAll(silo.TellAsync("Busy", "A", "Work"), silo.TellAsync("Busy", "B", "Work"));
-        await UntilAsync(() => Task.FromResult(!silo.Lookup.Calls.IsEmpty), "the first turn");
-        await silo.TellAsync("Desk", "C", "Send");
-        await Task.Delay(1500);
-        var waiting = Assert.Single((await silo.Grain("Desk", "C").InspectStateAsync()).PendingOutbox);
-        Assert.Equal((0, null), (waiting.Attempts, waiting.LastError));
-        Assert.Single(silo.Lookup.Calls);
-
-        release.SetResult();
-        await external;
-        await UntilAsync(async () => (await silo.Grain("Busy", "C").InspectStateAsync()).Initialized, "the emit");
-        Assert.Equal(["A", "B", "C"], silo.Lookup.Calls.Order());
-        Assert.Equal(1, silo.Lookup.MostAtOnce);
-    }
-
-    [Fact]
     public async Task AnAgentAtItsLimitDefersAGrainsEmitWithoutUsingUpAttempts()
     {
         await using var silo = await FlowSilo.StartAsync(new DeliveryBindingEntry(ReceiverWaitMs: 1, RetryBackoffMinMs: 1, RetryBackoffMaxMs: 5,

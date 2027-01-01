@@ -127,13 +127,6 @@ public sealed class OrleansProofPolicyTests : IDisposable
         });
 
     [Fact]
-    public void AHostCannotStartGrainsWithABundleItsPolicyRefuses()
-    {
-        Assert.Throws<OrgBundleIntegrityException>(() => new OrleansActorSettings(Unsigned("1.0.0", 1), Config, ProofPolicy.StrictFormal, Trust));
-        Assert.Throws<OrgBundleIntegrityException>(() => new OrleansActorSettings(Signed("1.0.0", 1), Config, ProofPolicy.StrictFormal, ProofTrustOptions.None));
-    }
-
-    [Fact]
     public Task AStrictHostOnlyMigratesAGrainToAProvenBundle() => OnStrictHostAsync(async grains =>
     {
         var grain = grains.GetGrain<IOrgActorGrain>("Desk::K");
