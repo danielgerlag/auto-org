@@ -25,6 +25,7 @@ public sealed record OutboxRetryPolicy
     /// <summary>The wait after the first failure. It doubles after each further one.</summary>
     public TimeSpan BackoffMin { get; init; } = TimeSpan.FromSeconds(1);
     public TimeSpan BackoffMax { get; init; } = TimeSpan.FromMinutes(5);
+    public bool Jitter { get; init; } = true;
 
     /// <summary>
     /// How long after its first failure a delivery may be repeated. Keep it shorter than the tools remember idempotency keys:
@@ -57,7 +58,7 @@ public sealed record OutboxRetryPolicy
         if (kind == DeliveryFailureKind.Permanent || (kind == DeliveryFailureKind.Limited && limitedAttempts >= MaxAttempts)) return null;
         var seconds = Math.Min(BackoffMax.TotalSeconds, BackoffMin.TotalSeconds * Math.Pow(2, Math.Clamp(attempts - 1, 0, 40)));
         // The jitter is small, so that the waits still grow. It spreads the retries of everything that one outage stopped.
-        var next = now + TimeSpan.FromSeconds(seconds * (0.8 + Random.Shared.NextDouble() * 0.2));
+        var next = now + TimeSpan.FromSeconds(seconds * (Jitter ? 0.8 + Random.Shared.NextDouble() * 0.2 : 1));
         return next < (firstFailedAt ?? now) + Window ? next : null;
     }
 

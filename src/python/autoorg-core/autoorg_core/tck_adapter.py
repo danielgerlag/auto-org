@@ -163,7 +163,7 @@ def handle_tck_request(
         return {
             "runtime": runtime_name,
             "protocolVersion": "3.0",
-            "capabilities": ["bundle", "kernel", "hot_swap", "crash_recovery", "memory", "bindings", "crypto", "shadow", "topology", "budget", "migration", "actor_features", "ingress_inbox", "internal_delivery", "sandboxes", "runtime_events"],
+            "capabilities": ["bundle", "kernel", "hot_swap", "crash_recovery", "memory", "bindings", "crypto", "shadow", "topology", "budget", "migration", "actor_features", "ingress_inbox", "internal_delivery", "sandboxes", "runtime_events", "run_scenario"],
         }
 
     if op == "verify_bundle":
@@ -706,6 +706,12 @@ def handle_tck_request(
     inbox_result = _handle_inbox_op(op, p, engine_factory)
     if inbox_result is not None:
         return inbox_result
+
+    if op == "run_scenario":
+        from .tck_scenario import run_scenario
+        if engine_factory is None:
+            raise RuntimeError("run_scenario requires an engine_factory")
+        return run_scenario(p, engine_factory)
 
     if op in ("runtime_events_test", "budget_test"):
         return _handle_runtime_events_test(p, engine_factory, include_budgets=op == "budget_test")

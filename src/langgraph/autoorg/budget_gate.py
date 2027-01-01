@@ -19,11 +19,12 @@ class BudgetGate:
         bindings: OrgBindingsConfig,
         record_flight: Callable[..., None],
         record_escalation: Callable[[str], None],
+        clock: Callable[[], float] | None = None,
     ):
         self._bindings = bindings
         self._record_flight = record_flight
         self._record_escalation = record_escalation
-        self.tracker = CorrelationBudgetTracker(ir.get("budgetDecls"), bindings, ir_tools=ir.get("tools"))
+        self.tracker = CorrelationBudgetTracker(ir.get("budgetDecls"), bindings, ir_tools=ir.get("tools"), clock=clock)
 
     def update_rules(self, ir: dict[str, Any]) -> None:
         """Applies a hot-swapped bundle's budgets and prices without resetting accumulated spend."""

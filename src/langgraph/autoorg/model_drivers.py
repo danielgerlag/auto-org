@@ -36,6 +36,7 @@ class RetryPolicy:
     server errors are repeated here too. A driver must keep its SDK from retrying anything this policy covers."""
     max_retries: int = 3
     all_transient: bool = False
+    wait: Callable[[float], None] | None = None
 
 
 @dataclass(frozen=True)
@@ -50,6 +51,8 @@ class ModelTurnRequest:
     tools: list[dict[str, Any]]
     max_output_tokens: int
     temperature: float | None = None
+    agent_name: str | None = None
+    correlation_id: str | None = None
 
 
 @dataclass(frozen=True)

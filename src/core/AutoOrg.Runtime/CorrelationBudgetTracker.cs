@@ -1,5 +1,4 @@
 using System.Collections.Concurrent;
-using System.Diagnostics;
 using AutoOrg.Core;
 
 namespace AutoOrg.Runtime;
@@ -51,10 +50,11 @@ public sealed record BudgetDecision(
 /// </summary>
 public sealed class CorrelationBudgetTracker
 {
-    private sealed class CorrelationLedger
+    private sealed class CorrelationLedger(TimeProvider clock)
     {
         public readonly object Gate = new();
-        public readonly Stopwatch Timer = Stopwatch.StartNew();
+        private readonly long _started = clock.GetTimestamp();
+        public long ElapsedMs => clock.GetElapsedTime(_started).Ticks / TimeSpan.TicksPerMillisecond;
         public double TotalUsd;
         public double ReservedUsd;
         public HashSet<string>? PricedEffects;
@@ -79,14 +79,19 @@ public sealed class CorrelationBudgetTracker
     private volatile IReadOnlyDictionary<string, (double InputPer1M, double OutputPer1M)> _tierPricing;
     private volatile IReadOnlyDictionary<string, double> _toolCallPricing;
     private readonly ConcurrentDictionary<string, CorrelationLedger> _ledgers = new(StringComparer.Ordinal);
+    private readonly TimeProvider _clock;
+
+    private CorrelationLedger Ledger(string id) => _ledgers.GetOrAdd(id, static (_, clock) => new CorrelationLedger(clock), _clock);
 
     public bool HasBudgets => _budgets.Count > 0;
 
     public CorrelationBudgetTracker(
         IReadOnlyList<BudgetDecl> budgets,
         IReadOnlyDictionary<string, (double InputPer1M, double OutputPer1M)>? tierPricing = null,
-        IReadOnlyDictionary<string, double>? toolCallPricing = null)
+        IReadOnlyDictionary<string, double>? toolCallPricing = null,
+        TimeProvider? timeProvider = null)
     {
+        _clock = timeProvider ?? TimeProvider.System;
         _budgets = budgets;
         _tierPricing = tierPricing ?? new Dictionary<string, (double, double)>(StringComparer.Ordinal);
         _toolCallPricing = toolCallPricing ?? new Dictionary<string, double>(StringComparer.Ordinal);
@@ -114,7 +119,7 @@ public sealed class CorrelationBudgetTracker
 
     public BudgetDecision TryAuthorizeStep(string correlationId, int projectedTokens, double projectedUsd)
     {
-        var ledger = _ledgers.GetOrAdd(correlationId, _ => new CorrelationLedger());
+        var ledger = Ledger(correlationId);
         lock (ledger.Gate)
         {
             EvaluateLocked(ledger, projectedTokens, projectedUsd);
@@ -189,7 +194,7 @@ public sealed class CorrelationBudgetTracker
     /// </summary>
     public ToolCallReservation TryReserveToolCall(string correlationId, string toolName, string? idempotencyKey = null)
     {
-        var ledger = _ledgers.GetOrAdd(correlationId, _ => new CorrelationLedger());
+        var ledger = Ledger(correlationId);
         lock (ledger.Gate)
         {
             ledger.EnsureToolHistoryOpen();
@@ -222,7 +227,7 @@ public sealed class CorrelationBudgetTracker
     /// <summary>Rebuild known spend from the durable completed prefix of an unacknowledged batch.</summary>
     public void RestoreToolCharge(string correlationId, string toolName, string idempotencyKey)
     {
-        var ledger = _ledgers.GetOrAdd(correlationId, _ => new CorrelationLedger());
+        var ledger = Ledger(correlationId);
         lock (ledger.Gate)
         {
             ledger.EnsureToolHistoryOpen();
@@ -252,7 +257,7 @@ public sealed class CorrelationBudgetTracker
 
     private BudgetDecision RecordUsageCore(string correlationId, int tokens, double usd, bool isTool)
     {
-        var ledger = _ledgers.GetOrAdd(correlationId, _ => new CorrelationLedger());
+        var ledger = Ledger(correlationId);
         lock (ledger.Gate)
         {
             if (isTool) ledger.EnsureToolHistoryOpen();
@@ -265,7 +270,7 @@ public sealed class CorrelationBudgetTracker
 
     public BudgetSnapshot GetSnapshot(string correlationId)
     {
-        var ledger = _ledgers.GetOrAdd(correlationId, _ => new CorrelationLedger());
+        var ledger = Ledger(correlationId);
         lock (ledger.Gate)
             return ToSnapshotLocked(correlationId, ledger);
     }
@@ -273,7 +278,7 @@ public sealed class CorrelationBudgetTracker
     private void EvaluateLocked(CorrelationLedger ledger, int projectedTokens = 0, double projectedUsd = 0.0)
     {
         if (ledger.Breached || _budgets.Count == 0) return;
-        long elapsed = ledger.Timer.ElapsedMilliseconds;
+        long elapsed = ledger.ElapsedMs;
         double checkUsd = ledger.TotalUsd + ledger.ReservedUsd + Math.Max(0.0, projectedUsd);
         int checkTokens = ledger.TotalTokens + Math.Max(0, projectedTokens);
         foreach (var b in _budgets)
@@ -310,7 +315,7 @@ public sealed class CorrelationBudgetTracker
         corrId,
         Math.Round(l.TotalUsd, 6),
         l.TotalTokens,
-        l.Timer.ElapsedMilliseconds,
+        l.ElapsedMs,
         l.Breached,
         l.BreachedBudgetName,
         l.OnExceededAction,

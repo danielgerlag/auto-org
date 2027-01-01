@@ -57,10 +57,12 @@ def call_with_retry(call: Callable[[], _T], policy: RetryPolicy, on_retry: Calla
             cause = _retry_cause(exc, policy)
             if cause is None or attempt > policy.max_retries:
                 raise
-            delay = max(0.5, _retry_after_sec(exc) or 2.0 ** min(attempt, 6)) + random.uniform(0.0, 0.5)
+            delay = max(0.5, _retry_after_sec(exc) or 2.0 ** min(attempt, 6))
+            if policy.wait is None:
+                delay += random.uniform(0.0, 0.5)
             delay = min(_MAX_RETRY_DELAY_SEC, delay)
             on_retry(cause, delay, attempt)
-        time.sleep(delay)
+        (policy.wait or time.sleep)(delay)
 
 
 def summarize_error(exc: BaseException) -> str:

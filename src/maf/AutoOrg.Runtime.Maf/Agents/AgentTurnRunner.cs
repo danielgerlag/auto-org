@@ -260,6 +260,7 @@ internal sealed class AgentTurnRunner(
             bool isRemote = sandbox is not null && !string.Equals(sandbox.Backend, "local_dir", StringComparison.OrdinalIgnoreCase);
             turn.Prepared = await turn.Driver!.PrepareAgentAsync(new ModelAgentRequest
             {
+                CorrelationId = turn.CorrelationId,
                 Agent = agent,
                 Tier = turn.Tier,
                 Instructions = turn.Instructions,

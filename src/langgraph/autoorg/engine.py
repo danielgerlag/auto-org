@@ -199,7 +199,7 @@ class AutoOrgLangGraphEngine:
             self.bindings.actors, base_dir
         )
         self._instances = ActorInstances(self.actor_store, BundleVersion.load(bundle, tunables))
-        self.budget_gate = BudgetGate(self.ir, self.bindings, self._record_flight, self._record_escalation)
+        self.budget_gate = BudgetGate(self.ir, self.bindings, self._record_flight, self._record_escalation, clock)
         self.tools = build_declarative_tools(self.bindings, base_dir=base_dir)
         if tools:
             self.tools.update(tools)
@@ -623,6 +623,15 @@ class AutoOrgLangGraphEngine:
     @on_actor_turn_executed.setter
     def on_actor_turn_executed(self, value: Callable[[str, str, str, str, str], None] | None) -> None:
         self._actor_turns.on_executed = value
+
+    @property
+    def on_actor_committed(self) -> Callable[[OrgEnvelope, str, ActorInstanceState, dict[str, Any] | None], None] | None:
+        """Observe a successful local state write and its new batch under the turn lock. Do not mutate or reenter."""
+        return self._actor_turns.on_committed
+
+    @on_actor_committed.setter
+    def on_actor_committed(self, value: Callable[[OrgEnvelope, str, ActorInstanceState, dict[str, Any] | None], None] | None) -> None:
+        self._actor_turns.on_committed = value
 
     @property
     def outbox_lease_owner(self) -> str:
