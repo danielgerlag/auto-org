@@ -255,6 +255,53 @@ public sealed partial class OrleansOutboxParityTests
         Assert.Equal(calls + 2, rig.Silo.Ledger.Calls.Count);
     }
 
+    private sealed class Broker : IMessagingProviderFactory, IMessagingProvider
+    {
+        public bool IsDown { get; set; } = true;
+        public ConcurrentQueue<string> Ids { get; } = new();
+        public string Provider => "fixture";
+        public IMessagingProvider Create(MessagingConnection connection) => this;
+        public Task RunAsync(MessagingInput input, Func<BrokerMessage, CancellationToken, Task<AdmissionDisposition>> admit, CancellationToken cancellationToken) => Task.CompletedTask;
+        public Task SendAsync(MessagingOutput output, BrokerMessage message, CancellationToken cancellationToken)
+        {
+            Ids.Enqueue(message.Id);
+            // Not an error that the shared rules know as temporary by itself.
+            return IsDown ? Task.FromException(new InvalidOperationException("no confirmation")) : Task.CompletedTask;
+        }
+        public ValueTask DisposeAsync() => ValueTask.CompletedTask;
+    }
+
+    /// <summary>Receivers of outputs must recognize repeated messages anyway, so no one has to confirm a late one.</summary>
+    [Fact]
+    public async Task ABrokerOutageGetsTheWholeWindowAndThenNeedsNoConfirmation()
+    {
+        await using var rig = await RetryRig.StartAsync();
+        var (broker, engine) = (new Broker(), rig.Silo.Engine);
+        var bindings = OrgRuntimeConfig.FromParsed(OrgBindingsLoader.Parse("""
+            [messaging.bus]
+            provider = "fixture"
+            [outputs.done]
+            connection = "bus"
+            message = "Done"
+            """), engine.ActiveBundle.Spec, null).Messaging!;
+        await using var messaging = await MessagingHost.OpenAsync(engine.ActiveBundle.Spec, bindings, new Dictionary<string, IMessagingProviderFactory> { ["fixture"] = broker });
+        engine.DeliverExternalOutput += messaging.DeliverAsync;
+        await rig.TellAsync("Done");
+        await rig.FlushAsync();
+        await rig.RunUntilAsync(TimeSpan.FromHours(24), () => broker.Ids.Count);
+        Assert.InRange(broker.Ids.Count, 270, 360);
+        Assert.Empty(engine.GetExternalOutputs());
+
+        var dead = Assert.Single((await rig.Desk.InspectStateAsync()).DeadOutbox);
+        Assert.Equal(0, dead.LimitedAttempts);
+        rig.Clock.Elapsed = TimeSpan.FromHours(24);
+        broker.IsDown = false;
+        Assert.Equal(OutboxItemChange.Done, (await rig.Desk.RequeueDeadOutboxAsync(dead.ItemId)).Change);
+        await rig.DrainAsync();
+        Assert.Single(broker.Ids.Distinct());
+        Assert.Single(engine.GetExternalOutputs());
+    }
+
     [Fact]
     public async Task ARequeueKeepsTheAgeOfTheCall()
     {

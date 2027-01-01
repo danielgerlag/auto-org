@@ -17,7 +17,8 @@ public sealed partial class OrleansOutboxParityTests
         var bundle = TunableBundle("1.0.0", "0.8");
         var config = TunableConfig();
         await using var engine = TunableEngine(bundle, config);
-        using var silo = TunableSilo(engine, config);
+        var clock = new Clock();
+        using var silo = TunableSilo(engine, config, time: clock);
         var attempts = new List<ExternalOutputEvent>();
         engine.DeliverExternalOutput += async (output, _) =>
         {
@@ -50,6 +51,8 @@ public sealed partial class OrleansOutboxParityTests
                 var commit = await grain.CommitEnvelopeAsync(input);
                 Assert.True(commit.HasPendingWork);
                 await Assert.ThrowsAsync<IOException>(grain.FlushPendingOutboxAsync);
+                Assert.Empty(engine.GetExternalOutputs());
+                clock.Elapsed += TimeSpan.FromSeconds(1);
                 await grain.FlushPendingOutboxAsync();
                 Assert.Empty((await grain.InspectStateAsync()).PendingOutbox);
             }
