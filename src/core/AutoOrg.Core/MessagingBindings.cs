@@ -60,7 +60,10 @@ internal sealed class MessagingTables
 {
     private readonly Dictionary<string, Dictionary<string, object>> tables = new(StringComparer.Ordinal);
 
-    public static bool Owns(string section) => section.Split('.', 2)[0] is "messaging" or "inputs" or "outputs";
+    public static bool Owns(string section) => section is "messaging" or "inputs" or "outputs"
+        || section.StartsWith("messaging.", StringComparison.Ordinal)
+        || section.StartsWith("inputs.", StringComparison.Ordinal)
+        || section.StartsWith("outputs.", StringComparison.Ordinal);
 
     public void Add(string section, bool array, Dictionary<string, string> raw, Func<string, JsonElement?> parse)
     {
@@ -70,7 +73,8 @@ internal sealed class MessagingTables
         var values = new Dictionary<string, object>(StringComparer.Ordinal);
         foreach (var (key, text) in raw)
         {
-            if (parse(text) is not { } json || OrgValueTypes.FromJson(json) is not { } value)
+            if (!Regex.IsMatch(key, @"\A[\w-]+(?:\.[\w-]+)*\z") ||
+                parse(text) is not { } json || OrgValueTypes.FromJson(json) is not { } value)
                 throw new OrgBindingsValidationException($"Invalid TOML value for [{section}].{key}.");
             values.Add(key, value);
         }

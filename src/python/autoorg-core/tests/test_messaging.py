@@ -6,7 +6,7 @@ import tomllib
 import pytest
 
 from autoorg_core.bindings import OrgBindingsValidationError, parse_bindings
-from autoorg_core.messaging import BrokerMessage, map_input, map_output
+from autoorg_core.messaging import BrokerMessage, discover_provider, map_input, map_output
 
 
 FIXTURES = Path(__file__).resolve().parents[4] / "tests/fixtures/messaging"
@@ -16,6 +16,30 @@ CONFIG = parse_bindings(tomllib.loads(TOML))
 INPUT = CONFIG.messaging.inputs["read"]
 OUTPUT = CONFIG.messaging.outputs["write"]
 MESSAGE = BrokerMessage("stable-1", json.dumps(V["body"]).encode(), V["headers"], {"id": "ignored"})
+
+
+def test_provider_discovery_requires_one_matching_factory(monkeypatch):
+    class Factory:
+        provider = "test"
+
+    class Entry:
+        def load(self):
+            return Factory
+
+    entries = []
+
+    def discover(*, group, name):
+        assert group == "autoorg.messaging" and name == "test"
+        return entries
+
+    monkeypatch.setattr("autoorg_core.messaging.entry_points", discover)
+    with pytest.raises(ValueError):
+        discover_provider("test")
+    entries.append(Entry())
+    assert isinstance(discover_provider("test"), Factory)
+    entries.append(Entry())
+    with pytest.raises(ValueError):
+        discover_provider("test")
 
 
 def test_messaging_round_trip():

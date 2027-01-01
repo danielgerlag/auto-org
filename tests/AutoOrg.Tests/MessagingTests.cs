@@ -8,6 +8,20 @@ namespace AutoOrg.Tests;
 
 public class MessagingTests
 {
+    public sealed class TestFactory : IMessagingProviderFactory
+    {
+        public string Provider => "mapping-test";
+        public IMessagingProvider Create(MessagingConnection connection) => throw new NotSupportedException();
+    }
+
+    [Fact]
+    public void DiscoveryUsesOnlySuppliedAssembliesAndDoesNotOpenConnections()
+    {
+        Assert.Empty(MessagingProviders.Discover([]));
+        var assembly = typeof(TestFactory).Assembly;
+        Assert.IsType<TestFactory>(MessagingProviders.Discover([assembly, assembly])["mapping-test"]);
+    }
+
     private static string Fixture(string name)
     {
         var dir = new DirectoryInfo(AppContext.BaseDirectory);

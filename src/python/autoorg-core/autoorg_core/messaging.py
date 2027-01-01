@@ -187,7 +187,8 @@ def parse_messaging(table: Mapping[str, Any]) -> MessagingBindings:
 
     def options() -> Mapping[str, str]:
         for k, v in props.items():
-            if k in {"map", "body", "headers", "filter", "correlation_id", "key", "target", "sender"} or not _scalar(v):
+            if (not _PATH.fullmatch(k) or k in {"map", "body", "headers", "filter", "correlation_id", "key", "target", "sender"}
+                    or not _scalar(v)):
                 raise bad(k)
         return MappingProxyType({k: _text(v) for k, v in props.items()})
 
