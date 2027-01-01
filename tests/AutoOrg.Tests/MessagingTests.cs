@@ -85,6 +85,50 @@ public class MessagingTests
     }
 
     [Fact]
+    public void NumericAndRoleBoundaries()
+    {
+        var vectors = JsonNode.Parse(Fixture("boundaries.json"))!;
+        var spec = AorgParser.Parse(vectors["aorg"]!.GetValue<string>());
+        var toml = vectors["toml"]!.GetValue<string>();
+        var direct = OrgBindingsLoader.Parse(toml).Messaging.Inputs["receive"];
+        var input = OrgBindingsLoader.Parse(toml + vectors["numbers"] + vectors["map"]).Messaging.Inputs["receive"];
+        Assert.True(JsonNode.DeepEquals(vectors["options"], JsonSerializer.SerializeToNode(input.Options)));
+        foreach (var invalid in vectors["invalidNumbers"]!.AsArray())
+            Assert.Throws<OrgBindingsValidationException>(() => OrgBindingsLoader.Parse(toml + $"prefetch={invalid}"));
+        OrgEnvelope Map(MessagingInput route, string json) =>
+            MessagingMapper.MapInput(spec, route, Message with { Body = Encoding.UTF8.GetBytes(json) })!;
+        foreach (var item in vectors["valid"]!.AsArray())
+        {
+            var payload = Map(input, item!["body"]!.GetValue<string>()).Payload;
+            Assert.Equal(item["n"]!.GetValue<string>(), IngressLane.CanonicalKey(payload["n"]));
+            Assert.Equal(item["value"]!.GetValue<double>(), payload["value"]);
+            Assert.Equal(item["text"]!.GetValue<string>(), payload["text"]);
+            Assert.Equal("Reviewer", payload["owner"]);
+            Assert.Equal("Reviewer", Assert.Single(Assert.IsType<HashSet<string>>(payload["team"])));
+        }
+        foreach (var n in vectors["invalidIntegers"]!.AsArray())
+        {
+            Assert.Throws<FormatException>(() => Map(input, $$"""{"n":{{n}},"team":["Reviewer"]}"""));
+            var json = $$"""{"n":{{n}},"value":1,"text":"x","owner":"Reviewer","team":[]}""";
+            Assert.Throws<FormatException>(() => Map(direct, json));
+            Assert.Throws<FormatException>(() => MessagingMapper.ValidatePayload(spec, spec.Messages.Single(),
+                JsonSerializer.Deserialize<Dictionary<string, object?>>(json)!));
+        }
+        foreach (var roles in vectors["invalidRoles"]!.AsArray())
+        {
+            var body = roles!.DeepClone();
+            body["n"] = 0;
+            body["value"] = 1;
+            body["text"] = "x";
+            Assert.Throws<FormatException>(() => Map(direct, body.ToJsonString()));
+        }
+        var huge = "1" + new string('0', 400);
+        Assert.Throws<FormatException>(() => Map(input, $$"""{"n":0,"value":{{huge}},"team":[]}"""));
+        Assert.Throws<FormatException>(() => Map(direct,
+            $$"""{"n":0,"value":{{huge}},"text":"x","owner":"Reviewer","team":[]}"""));
+    }
+
+    [Fact]
     public void RejectsInvalidPayloadsAndConfigurations()
     {
         Assert.Throws<OrgBindingsValidationException>(() => OrgBindingsLoader.Parse("[inputs.unclosed"));

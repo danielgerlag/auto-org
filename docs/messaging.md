@@ -59,7 +59,10 @@ A string is a source path, not a constant. Use `{ literal = "text" }` for a scal
 `{ path = "body.n", default = 0, convert = "int" }` for a lookup. A missing or null lookup uses
 the scalar default **before** conversion, or fails without one. Invalid values never use the default.
 Conversions are `int` (signed 32-bit), `float` (finite), `bool` (`true` or `false`) and `string`
-(scalar text). No expressions or code run. A `filter` on either route compares a path to a scalar
+(scalar text). Use a direct path for `Int64`: integer tokens must fit the signed 64-bit range.
+For explicit `float` or `string` conversion, larger integers use finite double precision and may
+lose digits. Quote identifiers on the wire if every digit matters. `Role` and `Set<Role>` fields
+accept only declared role names. No expressions or code run. A `filter` on either route compares a path to a scalar
 `equals` value without conversion. A missing path or mismatch skips the message before field mapping.
 
 An omitted input map takes the JSON object as the payload. An explicit map must cover all required
