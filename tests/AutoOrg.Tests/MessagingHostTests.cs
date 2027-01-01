@@ -295,7 +295,7 @@ public sealed class MessagingHostTests : IDisposable
             if (failConsumer)
             {
                 Assert.Equal(1, await server.RunUntilShutdownAsync().WaitAsync(TimeSpan.FromSeconds(15)));
-                Assert.True(server.App.Lifetime.ApplicationStopping.IsCancellationRequested);
+                Assert.True(server.App.Lifetime.ApplicationStopped.IsCancellationRequested);
                 return;
             }
             await server.Background!.StartAsync(default);

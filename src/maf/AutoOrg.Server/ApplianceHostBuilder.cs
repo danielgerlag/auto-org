@@ -52,10 +52,14 @@ public sealed class BuiltApplianceServer : IAsyncDisposable
         try
         {
             await App.StartAsync().ConfigureAwait(false);
-            await App.WaitForShutdownAsync().ConfigureAwait(false);
         }
-        // A failed consumer can stop the host while Kestrel is still binding.
-        catch (OperationCanceledException) when (Consumer?.Failed == true) { }
+        catch (OperationCanceledException) when (Consumer?.Failed == true)
+        {
+            // Kestrel may still be binding after other hosted services, including the silo, started.
+            await App.StopAsync().ConfigureAwait(false);
+            return 1;
+        }
+        await App.WaitForShutdownAsync().ConfigureAwait(false);
         return Consumer?.Failed == true ? 1 : 0;
     }
 
