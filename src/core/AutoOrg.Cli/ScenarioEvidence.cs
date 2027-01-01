@@ -180,6 +180,8 @@ internal static class ScenarioEvidence
     {
         var observations = Rows(step, "observations").ToList();
         var events = Rows(step, "events").ToList();
+        if (input["op"]!.ToString() == "submit")
+            CheckStatefulIngress(step, ir, input["envelope"]!, events, previous);
         var commits = observations.Where(o => o["kind"]!.ToString() == "commit").ToList();
         foreach (var commit in commits) CheckEffects(commit, ir);
         var outputs = observations.Where(o => o["kind"]!.ToString() == "output").ToList();
@@ -653,8 +655,6 @@ internal static class ScenarioEvidence
             throw new InvalidDataException("Missing or unexpected ingress event");
         if (ir["actors"]!.AsArray().Any(a => a!["isStateless"]!.GetValue<bool>()))
             CheckActorTrace(step, ir, input, events, paused.Count);
-        else if (submit)
-            CheckStatefulIngress(step, ir, input["envelope"]!, events);
         CheckCalls(step, input, events, paused);
     }
 
@@ -678,7 +678,7 @@ internal static class ScenarioEvidence
         }
     }
 
-    private static void CheckStatefulIngress(JsonObject step, JsonNode ir, JsonNode envelope, List<JsonObject> events)
+    private static void CheckStatefulIngress(JsonObject step, JsonNode ir, JsonNode envelope, List<JsonObject> events, JsonObject? previous)
     {
         // Advanced programs use fresh ingress IDs, unguarded entry handlers and no paused pre-commit work.
         var target = envelope["target"]!.ToString();
@@ -693,9 +693,18 @@ internal static class ScenarioEvidence
                 throw new InvalidDataException($"Missing or duplicate stateful ingress commit for {target}[{key}]");
         }
         else if (!observations.Any(o => o["kind"]!.ToString() == "model" && o["agent"]!.ToString() == target
-                     && o["correlationId"]!.ToString() == correlation)
-                 && !events.Any(e => e["eventKind"]!.ToString() == "BUDGET_EXCEEDED" && e["correlationId"]!.ToString() == correlation))
-            throw new InvalidDataException($"Missing agent ingress outcome for {target}");
+                     && o["correlationId"]!.ToString() == correlation))
+        {
+            // Generated agent budgets are token caps. Admission denial cannot incur new usage.
+            JsonObject? Budget(JsonObject snapshot) => Rows(snapshot, "budgets").SingleOrDefault(b => b["correlationId"]!.ToString() == correlation);
+            var prior = previous == null ? null : Budget(previous);
+            var current = Budget(step);
+            if (prior?["breached"]?.GetValue<bool>() != true
+                || !JsonNode.DeepEquals(prior["totalTokens"], current?["totalTokens"])
+                || !JsonNode.DeepEquals(prior["totalUsd"], current?["totalUsd"])
+                || !events.Any(e => e["eventKind"]!.ToString() == "BUDGET_EXCEEDED" && e["correlationId"]!.ToString() == correlation))
+                throw new InvalidDataException($"Missing agent ingress outcome for {target}");
+        }
     }
 
     private static void CheckActorTrace(JsonObject step, JsonNode ir, JsonNode input, List<JsonObject> events, int previouslyPaused)

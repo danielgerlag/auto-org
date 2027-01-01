@@ -47,6 +47,17 @@ public sealed class RuntimeComparisonTests
                     events.Remove(events.Single(e => e!["eventKind"]!.ToString() == "BUDGET_EXCEEDED"));
                     settled["escalations"]!.AsArray().Clear();
                     Assert.Throws<InvalidDataException>(() => ScenarioEvidence.Compare(request, missing, missing));
+
+                    missing = new TckResponse(true, result.Result.DeepClone().AsObject());
+                    settled = missing.Result!["steps"]![0]!;
+                    settled["observations"]!.AsArray().Clear();
+                    events = settled["events"]!.AsArray();
+                    foreach (var flight in events.Where(e => e!["eventKind"]!.ToString() is not ("EXTERNAL_IN" or "BUDGET_EXCEEDED")).ToList())
+                        events.Remove(flight);
+                    Assert.Throws<InvalidDataException>(() => ScenarioEvidence.Compare(request, missing, missing));
+                    missing = new TckResponse(true, result.Result.DeepClone().AsObject());
+                    missing.Result!["steps"]![1]!["budgets"]![0]!["totalTokens"] = 100;
+                    Assert.Throws<InvalidDataException>(() => ScenarioEvidence.Compare(request, missing, missing));
                 }
                 if (index is 72 or 97)
                 {
