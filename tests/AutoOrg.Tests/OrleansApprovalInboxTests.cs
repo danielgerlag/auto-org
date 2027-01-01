@@ -99,7 +99,7 @@ public sealed class OrleansApprovalInboxTests
                 .UseInMemoryReminderService())
             .ConfigureServices(services =>
             {
-                services.AddSingleton(OrleansTestSettings.NoActors);
+                services.AddOrgActorGrains(OrleansTestSettings.NoActors);
                 services.AddSingleton<IOrleansRoleTaskDeliverer>(deliverer);
                 services.AddKeyedSingleton<IGrainStorage>("AutoOrgStore",
                     (sp, _) => new FaultyApprovalStorage(sp.GetRequiredKeyedService<IGrainStorage>("AutoOrgStoreInner")));

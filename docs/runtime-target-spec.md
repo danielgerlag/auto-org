@@ -115,6 +115,8 @@ Rules that every runtime and store must keep:
 6. **Warn.** After failed attempt 5 and every 12th one after it, log a warning and record `OUTBOX_BATCH_RETRYING` with the first failure, the next attempt and the end of the window.
 7. **No attempts for a busy receiver.** A deferral uses `retry_backoff_ms` and changes none of these fields.
 
+A store can also keep each effect as a queued item of its own, as the Orleans grains do. The failure fields then belong to the item, so rule 3 and `failed_effect` don't apply. Rule 2 still does: a waiting effect holds back the rest of its turn, and later turns with a tool call if its turn has one.
+
 Rule 4 has a gap. If the process dies during the first attempt of a call, no failure is stored, so recovery sends the call again whatever its age. The age of the batch can't replace the missing record: a call that waited behind a stuck one is just as old and was never sent. To close the gap, a store would have to write "about to send" before every irreversible call. No runtime does that, because it adds a write to every call to cover a crash that is followed by an outage longer than the window.
 
 ### Cross-runtime actor and reminder schemas
@@ -351,6 +353,7 @@ The following tests instead change an input or the adapter's **answer**. They ch
 | 2.5, 4.2, 5.5, 8.2, 9.2 | Malformed later field in a shared response; completed checks must stand and only the remaining checks are skipped |
 | 2.1, 2.5, 2.6, 2.7, 4.1 | Unsupported instead of ACL denial, missing execution keys, forgotten processed IDs, wrong contract error, lost recovery key |
 | 3.3, 5.3 | Remove the recorded read or write denial |
+| 10.1 | Drop the permitted model answer or return a second one after token exhaustion |
 | 6.6, 12.3, 13.1, 14.2 | Wrong reason for invalid egress, unknown schema, invalid backoff or path escape |
 
 No targeted mutation yet: 1.1–1.6, 1.8–1.10, 2.2–2.4, 2.8, 3.2, 3.4, 5.1–5.2, 6.1–6.5, 7.2, 7.2b, 7.4, 8.4, 9.1, 10.2–10.3, 11.1–11.6, 11.8–11.13, 12.1–12.2, 12.4–12.7, 13.2–13.3, 13.5–13.10, 13.13–13.14, 14.0–14.1, 14.3–14.11, 15.2, 15.7, 15.9 and 15.11–15.12.

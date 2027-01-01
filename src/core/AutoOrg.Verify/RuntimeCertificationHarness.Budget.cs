@@ -83,13 +83,15 @@ public static partial class RuntimeCertificationHarness
                 && s["reservedUsd"]?.GetValue<double>() == 0 && s["totalTokens"]?.GetValue<int>() == tokens) == 1;
             bool Charged(string correlation, string id) => run.ToolCalls.Any(c => c["correlationId"]?.ToString() == correlation
                 && c["tool"]?.ToString() == "LedgerApi" && c["op"]?.ToString() == "charge" && c["args"]?["id"]?.ToString() == id);
-            var denied = run.Events.Where(e => e["eventKind"]?.ToString() == "BUDGET_EXCEEDED" && e["principal"]?.ToString() == "Budget:TightCap")
-                .Select(e => e["correlationId"]?.ToString()).ToHashSet();
+            // A host may log both crossing the cap and denying the following turn.
+            var breaches = run.Events.Where(e => e["eventKind"]?.ToString() == "BUDGET_EXCEEDED").ToList();
             bool passed = run.Valid && budgets?.Count == 3 && Spent("cap", 0.10, 0) && Spent("control", 0.10, 0) && Spent("model", 0.0024, 220)
                 && run.ToolCalls.Count == 2 && Charged("cap", "A") && Charged("control", "C")
                 && run.ToolCalls.Select(c => c["idempotencyKey"]?.GetValue<string>()).Where(k => !string.IsNullOrWhiteSpace(k)).Distinct().Count() == 2
                 && run.FailedBatch("charge-B", "cap", dead: true, delivered: 0)
-                && calls == 2 && run.Count("AGENT_RUN") == 1 && denied.SetEquals(["cap", "model"])
+                && calls == 2 && run.Count("AGENT_RUN") == 1 && run.Answers("model", 1, "Helper")
+                && breaches.All(e => e["principal"]?.ToString() == "Budget:TightCap")
+                && breaches.Select(e => e["correlationId"]?.ToString()).ToHashSet().SetEquals(["cap", "model"])
                 && (action == "halt" ? run.Escalations.Count == 0 : run.Escalations.Order().SequenceEqual(["RiskLead:cap:BudgetExceeded", "RiskLead:model:BudgetExceeded"]));
             if (!passed)
                 failures.Add($"{action}: expected only cap and model breached; model calls={calls}; {run.Summary}; budgets={budgets?.ToJsonString()}; calls={response.Result?["toolCalls"]?.ToJsonString()}");

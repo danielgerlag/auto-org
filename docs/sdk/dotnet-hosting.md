@@ -170,9 +170,11 @@ builder.UseOrleans(silo =>
 var proofTrust = ProofTrustOptions.FromEnvironment(); // AORG_PROOF_TRUSTED_KEYS and the other AORG_PROOF_* settings
 var bundle = OrgBundle.FromManifestJson(manifestJson, ProofPolicy.StrictFormal, proofTrust);
 var config = OrgRuntimeConfig.FromBindingsFile("bindings/aorg.prod.toml", bundle.Spec);
-builder.Services.AddSingleton(new OrleansActorSettings(bundle, config, ProofPolicy.StrictFormal, proofTrust));
+builder.Services.AddOrgActorGrains(new OrleansActorSettings(bundle, config, ProofPolicy.StrictFormal, proofTrust));
 builder.Services.AddSingleton<IOrleansEffectHost, MyOrleansEffectHost>();
 ```
+
+`AddOrgActorGrains` registers the settings and lets exceptions of every library travel between silos. Without that, Orleans replaces most of them with a serialization error, and a grain can't tell why another silo refused its message or whether trying again can help.
 
 `OrleansActorSettings` gives the grains the bundle they start from, the `[tunables]` overrides they decide with and the [`[delivery]` limits](/server/clustering-and-security#delivery-on-orleans) they share on a silo. It throws `OrgBindingsValidationException` for a `[delivery]` setting that grains can't apply. A silo doesn't start without it, or when an override isn't declared by the bundle or is outside its proven range. `MigrateStateAsync` checks the overrides against the next bundle and leaves the grain unchanged when they don't fit, as `UpgradeBundleAsync` does for a whole engine. A grain can also come back with a stored bundle that newly deployed overrides don't fit. It then rejects messages with `OrgBindingsValidationException` until it is migrated or the overrides are changed.
 
@@ -185,7 +187,7 @@ A stored bundle can stop meeting the policy, for example because you moved from 
 - **Turns, timeouts and reminders** don't run. Calls fail with `ActorBundleRejectedException`, which names the actor, the key and the reason. Reminders stay registered, so their next tick after recovery runs. The activation logs the same reason as an error.
 - **The outbox is held**, not delivered and not dead-lettered, and no attempts are used up. Its effects were decided by a program without accepted proof, and an irreversible tool call can't be taken back. Order matters too, so the harmless effects wait with the others.
 - **`InspectStateAsync`** still works.
-- **Senders give up after their usual retries.** Another actor's emit to the stopped grain is dead-lettered in the sender after 8 attempts. A durable inbox entry is dead-lettered after `max_attempts`, and you can requeue it later. A role-task response stays recorded and is retried once a minute. It wins over a deadline that passes in the meantime.
+- **Senders give up after their usual retries.** Another actor's emit to the stopped grain is dead-lettered in the sender after `failure_max_attempts`, about 2 minutes with the default waits. A durable inbox entry is dead-lettered after `max_attempts`, and you can requeue it later. A role-task response stays recorded and is retried once a minute. It wins over a deadline that passes in the meantime.
 
 To recover:
 
@@ -211,6 +213,7 @@ public sealed class MyOrleansEffectHost(
         // For "emit" targeting another actor, call OrleansOrgRouter.DeliverAsync(grains, target, targetKey, ...)
         // with HopCount = item.HopCount + 1, FromOutbox = item.ItemId != Guid.Empty and IsRetry = item.IsRetry.
         // Let ActorBusyException through: the grain then sends the emit again without counting a failure.
+        // Pass item.FirstFailedAtUtc on too. After the retry window, a receiver then doesn't repeat its tool calls.
     }
 
     public Task RecordSlaEscalationAsync(string corrId, string actor, string key, string role, string outcome, CancellationToken ct = default)
@@ -222,6 +225,8 @@ public sealed class MyOrleansEffectHost(
 
 - `ExecutePreCommitAsync`: call `ExecutePreCommitEffectAsync` for judges, read-only tools and externs.
 - `DispatchOutboxItemAsync`: convert the item to an `ActorDeliveryBatch` with one effect and pass it to `engine.Outbox.DispatchAsync`, with an `IOutboxHost` that sends emits to grains and parks role tasks. The dispatcher runs tools, memory writes and escalations, and enforces `[delivery] max_hops`.
+- `KindOf`: return `OrgFabricEngine.KindOfDeliveryFailure(error)`. It decides [how long a failed effect is repeated](/persistence#failed-deliveries). The default knows the same errors, except those of model providers.
+- `OnOutboxEvent`: call `RecordOutboxEvent` for the `OUTBOX_BATCH_*` flight events. When a message to an agent is dead, also call `RecordUndeliveredAgentMessage`, so that the agent escalates.
 - `OnTurnDecided`: call `RecordActorDecision` for `[telemetry] replay_log` and `[shadow]`.
 - `OnTurnStarted` and `OnTurnExecutedAsync`: call `RecordActorTurnStarted` and `RecordActorTurn` for `ACTOR_TURN`, `DECISION_EVAL` and the other turn events. The grain records the `org.turn` span itself.
 

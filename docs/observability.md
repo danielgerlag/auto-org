@@ -62,7 +62,7 @@ Both runtimes also publish internal delivery, outbox, and cluster-forwarding met
 | `aorg.delivery.receiver_wait` | histogram (s) | `org.name`, `target.kind` (`actor` \| `agent`) | Time a hop waits for the receiver's actor lock or agent thread lock |
 | `aorg.delivery.lease_hold` | histogram (s) | `org.name` | Duration an outbox batch delivery lease is held |
 | `aorg.delivery.effect_latency` | histogram (s) | `org.name`, `effect.kind` | Execution duration of each outbox effect (`irreversible_tool`, `emit_message`, `assign_role_task`, etc.) |
-| `aorg.delivery.batch_late` | counter | `org.name`, `org.actor` | How often an outbox delivery became late: its 5th attempt failed (about 15 seconds), and it is still retried. The hourly warnings don't count. A batch counts again if a later effect gets stuck too, or if it is still failing after an operator retried it. Not on Orleans. Alert on this to hear about an outage early |
+| `aorg.delivery.batch_late` | counter | `org.name`, `org.actor` | How often an outbox delivery became late: its 5th attempt failed (about 15 seconds), and it is still retried. The hourly warnings don't count. A batch counts again if a later effect gets stuck too, or if it is still failing after an operator retried it. On Orleans each effect counts by itself. Alert on this to hear about an outage early |
 | `aorg.delivery.batch_dead_lettered` | counter | `org.name`, `org.actor`, `org.permanent` | Outbox batches that were given up and need a person |
 | `aorg.outbox.pending` | observable gauge | `org.name` | Pending outbox batches awaiting delivery (cheap count query, not the reaper's JSON scan) |
 | `aorg.outbox.oldest_pending_age_seconds` | observable gauge (s) | `org.name` | Age of the oldest pending outbox batch |
@@ -75,7 +75,7 @@ Both runtimes also publish internal delivery, outbox, and cluster-forwarding met
 | `aorg.db.pool_wait` | histogram (s) | | Time spent acquiring a PostgreSQL connection from the pool |
 | `aorg.db.lock_wait` | histogram (s) | `lock.kind` | PostgreSQL advisory lock acquisition attempts, including connection admission and failed waits |
 | `aorg.db.lock_hold` | histogram (s) | `lock.kind` | Time from successful acquisition through local release, including model calls for threaded agents |
-| `aorg.orleans.flush_failures` | counter | `org.name`, `org.actor`, `effect.kind` | Orleans grain outbox flush failures |
+| `aorg.orleans.flush_failures` | counter | `org.name`, `org.actor`, `effect.kind` | Failed delivery attempts of Orleans grain outboxes |
 
 Each hop is wrapped in an `org.delivery` span. When a cascade's hop depth exceeds the bundle's verified `max_mailboxes` bound, the runtime records a `CASCADE_BOUND_EXCEEDED` flight event.
 

@@ -21,6 +21,13 @@ class ScopeTests(unittest.TestCase):
     def test_runtime_and_harness_dependencies(self):
         shared_runtime = set(JOBS) - {"helm", "tlaps", "microsaas_macos", "desktop_safeguards"}
         cases = {
+            "src/messaging/AutoOrg.Messaging.Kafka/Kafka.cs": {"dotnet"},
+            "tests/AutoOrg.Messaging.Amqp.Tests/AmqpTests.cs": {"dotnet"},
+            "scripts/package_server_plugin.py": {"dotnet"},
+            "scripts/package_server_plugins.sh": {"dotnet"},
+            "scripts/test_package_server_plugin.py": {"dotnet"},
+            "src/python/autoorg-messaging-aws/pyproject.toml": {"python"},
+            "src/python/autoorg-messaging-azure-storage/tests/test_queue.py": {"python"},
             "src/core/AutoOrg.Core/OrgStepKernel.cs": shared_runtime,
             "src/core/AutoOrg.Runtime/OrgActor.cs": shared_runtime,
             "src/maf/AutoOrg.Server/Program.cs":
@@ -42,7 +49,8 @@ class ScopeTests(unittest.TestCase):
                 {"python", "persistence", "dotnet", "snippets", "desktop"},
             "src/python/autoorg-core/pyproject.toml":
                 {"python", "persistence", "dotnet", "snippets"},
-            "src/langgraph/autoorg/engine.py": {"python", "persistence", "snippets"},
+            "src/langgraph/autoorg/engine.py": {"python", "persistence", "dotnet", "snippets"},
+            "tests/AutoOrg.Tests/tck_event_fault.py": {"dotnet"},
             "tests/AutoOrg.Tests/OrleansProviderTests.cs":
                 {"dotnet", "orleans"},
             "tests/AutoOrg.Tests/PersistenceContractTests.cs": {"dotnet", "persistence"},

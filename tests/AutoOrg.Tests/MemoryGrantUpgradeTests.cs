@@ -327,7 +327,7 @@ public sealed class MemoryGrantUpgradeTests
         using var host = Host.CreateDefaultBuilder()
             .UseOrleans(silo => silo.UseLocalhostClustering(siloPort: GetFreePort(), gatewayPort: GetFreePort())
                 .AddMemoryGrainStorage("AutoOrgStore").UseInMemoryReminderService())
-            .ConfigureServices(services => services.AddSingleton(OrleansTestSettings.For(Bundle(Source))).AddSingleton<IOrleansEffectHost>(
+            .ConfigureServices(services => services.AddOrgActorGrains(OrleansTestSettings.For(Bundle(Source))).AddSingleton<IOrleansEffectHost>(
                 sp => new DeclarativeOrleansEffectHost(desk.Engine, sp.GetRequiredService<IGrainFactory>())))
             .Build();
         await host.StartAsync();

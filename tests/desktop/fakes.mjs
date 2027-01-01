@@ -63,7 +63,7 @@ export async function modelService() {
     if (pathname !== '/api/v1/chat/completions' && pathname !== '/chat/completions') return reply.json(200, { data: [] });
 
     const body = JSON.parse(request.body);
-    self.calls.push({ key: request.bearer, model: body.model, limit: body.max_completion_tokens ?? body.max_tokens, body });
+    self.calls.push({ at: Date.now(), key: request.bearer, model: body.model, limit: body.max_completion_tokens ?? body.max_tokens, body });
     self.mostRunning = Math.max(self.mostRunning, ++self.running);
     await sleep(self.hold);
     self.running--;

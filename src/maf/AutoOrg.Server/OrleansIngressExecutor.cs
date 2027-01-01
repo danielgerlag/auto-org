@@ -1,3 +1,4 @@
+using System.Runtime.ExceptionServices;
 using System.Text.Json;
 using AutoOrg.Core;
 using AutoOrg.Runtime;
@@ -100,9 +101,15 @@ public sealed class OrleansIngressExecutor(
     /// </summary>
     private static async Task DeliverAsync(IOrgActorGrain grain, string rootEnvelopeId, CancellationToken ct)
     {
-        await grain.FlushPendingOutboxAsync().WaitAsync(ct).ConfigureAwait(false);
-        if (await FindDeadAsync(grain, rootEnvelopeId, ct).ConfigureAwait(false) is { } dead)
+        Exception? failure = null;
+        try { await grain.FlushPendingOutboxAsync().WaitAsync(ct).ConfigureAwait(false); }
+        catch (Exception ex) when (!ct.IsCancellationRequested) { failure = ex; }
+        var state = await grain.InspectStateAsync().WaitAsync(ct).ConfigureAwait(false);
+        if (state.DeadOutbox.Find(item => item.InboxRootEnvelopeId == rootEnvelopeId) is { } dead)
             throw new InvalidOperationException($"Effects of inbox envelope '{rootEnvelopeId}' were dead-lettered: {dead.LastError}");
+        // The failure can be another entry's: its effects may wait for hours without holding these back.
+        if (failure is not null && state.PendingOutbox.Exists(item => item.InboxRootEnvelopeId == rootEnvelopeId))
+            ExceptionDispatchInfo.Throw(failure);
     }
 
     private static async Task<PendingOutboxItemDto?> FindDeadAsync(IOrgActorGrain grain, string rootEnvelopeId, CancellationToken ct)

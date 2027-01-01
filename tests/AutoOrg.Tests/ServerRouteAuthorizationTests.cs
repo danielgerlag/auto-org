@@ -79,6 +79,8 @@ public sealed partial class ServerRouteAuthorizationTests : IDisposable
         ["GET /v1/state/{actor}/keys"] = Access.Read,
         ["GET /v1/state/{actor}/{key}"] = Access.Read,
         ["POST /v1/state/{actor}/{key}/outbox/dead/{itemId}/requeue"] = Access.Admin,
+        ["POST /v1/state/{actor}/{key}/outbox/retrying/{itemId}/retry"] = Access.Admin,
+        ["POST /v1/state/{actor}/{key}/outbox/retrying/{itemId}/stop"] = Access.Admin,
         ["GET /v1/memories/{storeName}"] = Access.Read,
         ["POST /v1/memories/{storeName}/curate"] = Access.AdminOrSession,
         ["GET /v1/role-tasks/pending"] = Access.Read,
