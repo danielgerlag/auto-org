@@ -115,6 +115,12 @@ internal static class ScenarioEvidence
         if (step["shadow"]!.AsArray().Count != 0 || step["memory"]!.AsObject().Count != 0 || step["privateMemory"]!.AsArray().Count != 0)
             throw new InvalidDataException("Unexpected memory or shadow data for actor-only run");
         JsonArray State(string name) => ir["actors"]!.AsArray().Single(a => a!["name"]!.ToString() == name)!["stateFields"]!.AsArray();
+        void ToolArgs(JsonObject row, string tool, string operation)
+        {
+            var decl = ir["tools"]!.AsArray().Single(t => t!["name"]!.ToString() == tool)!;
+            var op = decl["opDecls"]!.AsArray().Single(o => o!["name"]!.ToString() == operation)!;
+            Fields(row["args"]!.AsObject(), op["params"]!.AsArray());
+        }
         void Payload(JsonObject row, string message)
             => Fields(row["payload"]!.AsObject(), ir["messages"]!.AsArray().Single(m => m!["name"]!.ToString() == message)!["fields"]!.AsArray());
         void Envelope(JsonObject env)
@@ -156,6 +162,7 @@ internal static class ScenarioEvidence
                         break;
                     case "invoke_tool":
                         Require(effect, "tool_name op_name idempotency_key args:object");
+                        ToolArgs(effect, effect["tool_name"]!.ToString(), effect["op_name"]!.ToString());
                         break;
                     default: throw new InvalidDataException("Unexpected effect kind");
                 }
@@ -179,9 +186,12 @@ internal static class ScenarioEvidence
                     break;
                 case "tool":
                     Require(row, "index:int answer:object tool op args:object correlationId callerPrincipal callerKey:string? idempotencyKey:string?");
+                    ToolArgs(row, row["tool"]!.ToString(), row["op"]!.ToString());
                     break;
                 case "extern":
                     Require(row, "index:int answer:object name args:object");
+                    var external = ir["externFns"]!.AsArray().Single(e => e!["name"]!.ToString() == row["name"]!.ToString())!;
+                    Fields(row["args"]!.AsObject(), external["params"]!.AsArray());
                     break;
                 case "error":
                     Require(row, "type message");
@@ -211,29 +221,59 @@ internal static class ScenarioEvidence
             if (flight["eventKind"]!.ToString() == "CONTRACT_VIOLATION")
                 flight["detail"] = flight["detail"]!.ToString().Split(':')[0];
         }
-        if (input["op"]!.ToString() == "submit" && !events.Any(e => e["eventKind"]!.ToString() == "EXTERNAL_IN"
-                && e["correlationId"]!.ToString() == input["envelope"]!["correlationId"]!.ToString()))
-            throw new InvalidDataException("Missing ingress event");
+        CheckActorTrace(step, ir, input, events, previouslyPaused);
+        CheckSnapshots(step, correlations, committed, State, Envelope, Batch);
+    }
+
+    private static void CheckActorTrace(JsonObject step, JsonNode ir, JsonNode input, List<JsonObject> events, int previouslyPaused)
+    {
         var observations = Rows(step, "observations").ToList();
         int Count(string kind) => observations.Count(o => o["kind"]!.ToString() == kind);
         int Flights(string kind) => events.Count(e => e["eventKind"]!.ToString() == kind);
+        bool submit = input["op"]!.ToString() == "submit";
+        if (Flights("EXTERNAL_IN") != (submit ? 1 : 0) || submit && !events.Any(e => e["eventKind"]!.ToString() == "EXTERNAL_IN"
+                && e["correlationId"]!.ToString() == input["envelope"]!["correlationId"]!.ToString()))
+            throw new InvalidDataException("Missing or unexpected ingress event");
+        int directStateless = 0;
         foreach (var actor in ir["actors"]!.AsArray().Where(a => a!["isStateless"]!.GetValue<bool>()))
         {
             var name = actor!["name"]!.ToString();
             var turns = events.Count(e => e["principal"]!.ToString() == $"{name}[stateless]" && e["eventKind"]!.ToString() == "ACTOR_TURN");
             var outputs = observations.Count(o => o["kind"]!.ToString() == "output" && o["sender"]!.ToString() == name);
             // Each generated stateless handler emits one output.
-            if (turns != outputs || input["envelope"]?["target"]?.ToString() == name && turns == 0)
+            bool direct = input["envelope"]?["target"]?.ToString() == name;
+            if (direct) directStateless++;
+            if (turns != outputs || direct && turns == 0)
                 throw new InvalidDataException($"Incomplete stateless turn evidence for {name}");
         }
+        // Generated actor cases drain synchronously: each emit yields one output (direct
+        // or relayed), and each replay starts another turn before the step boundary.
+        var batches = observations.Where(o => o["kind"]!.ToString() == "commit" && o["batch"] != null)
+            .Select(o => o["batch"]!.AsObject()).ToList();
+        var effects = batches.SelectMany(b => Rows(b, "effects")).ToList();
+        if (effects.Count(e => e["kind"]!.ToString() == "invoke_tool") != Flights("OUTBOX_IRREVERSIBLE_CALL")
+            || effects.Count(e => e["kind"]!.ToString() == "emit") + directStateless != Count("output"))
+            throw new InvalidDataException("Incomplete outbox effect evidence");
+        int pending = step["paused"]!.AsArray().Count;
+        int started = (submit ? 1 : 0) - directStateless + previouslyPaused + batches.Sum(b => b["replay_envelopes"]!.AsArray().Count);
+        int finished = Count("commit") + Count("error") + Flights("ACTOR_GUARD_BLOCK") + Flights("ACTOR_DEDUP");
+        if (started != finished + pending)
+            throw new InvalidDataException("Missing or unexpected stateful turn outcome");
+        var codes = observations.Where(o => o["kind"]!.ToString() == "error" && o["type"]!.ToString() == "contract")
+            .Select(o => o["message"]!.ToString());
+        if (!codes.SequenceEqual(events.Where(e => e["eventKind"]!.ToString() == "CONTRACT_VIOLATION").Select(e => e["detail"]!.ToString())))
+            throw new InvalidDataException("Incomplete contract violation evidence");
         // Calls are observed on entry; their flight is recorded on return, possibly in a later step.
-        if (Count("tool") + previouslyPaused != Flights("ACTOR_TOOL_CALL") + Flights("OUTBOX_IRREVERSIBLE_CALL") + step["paused"]!.AsArray().Count
+        if (Count("tool") + previouslyPaused != Flights("ACTOR_TOOL_CALL") + Flights("OUTBOX_IRREVERSIBLE_CALL") + pending
             || Count("output") != Flights("EXTERNAL_OUT") || Count("extern") != Flights("EXTERN_FN_CALL")
-            || Count("error") < Flights("CONTRACT_VIOLATION")
             || Count("commit") != Flights("ACTOR_STASHED") + events.Count(e => e["eventKind"]!.ToString() == "ACTOR_TURN"
-                && !e["principal"]!.ToString().EndsWith("[stateless]", StringComparison.Ordinal))
-            || events.Count <= (input["op"]!.ToString() == "submit" ? 1 : 0) && observations.Count == 0)
+                && !e["principal"]!.ToString().EndsWith("[stateless]", StringComparison.Ordinal)))
             throw new InvalidDataException("Incomplete actor observations or flight records");
+    }
+
+    private static void CheckSnapshots(JsonObject step, HashSet<string> correlations, HashSet<(string, string)> committed,
+        Func<string, JsonArray> stateFields, Action<JsonObject> envelope, Action<JsonObject, JsonArray> batchFields)
+    {
         var stored = new HashSet<(string, string)>();
         foreach (var row in Rows(step, "actors"))
         {
@@ -243,7 +283,7 @@ internal static class ScenarioEvidence
             stored.Add((actor, row["key"]!.ToString()));
             var state = row["state"]!.AsObject();
             Require(state, "fields:object set_fields:array processed_ids:array stashed_envelopes:array");
-            Fields(state["fields"]!.AsObject(), State(actor));
+            Fields(state["fields"]!.AsObject(), stateFields(actor));
             Strings(state["set_fields"]!.AsArray(), true);
             Strings(state["processed_ids"]!.AsArray(), true);
             if (state.ContainsKey("actor_version")) Require(state, "actor_version");
@@ -252,8 +292,8 @@ internal static class ScenarioEvidence
                 Require(state, "effect_ledger:array");
                 Strings(state["effect_ledger"]!.AsArray(), true);
             }
-            foreach (var env in Rows(state, "stashed_envelopes")) Envelope(env);
-            foreach (var batch in Rows(row, "pending_batches")) Batch(batch, State(actor));
+            foreach (var env in Rows(state, "stashed_envelopes")) envelope(env);
+            foreach (var batch in Rows(row, "pending_batches")) batchFields(batch, stateFields(actor));
         }
         if (!committed.IsSubsetOf(stored)) throw new InvalidDataException("Missing committed actor snapshot");
         Sort(step["actors"]!.AsArray(), n => new JsonArray(n["actor_name"]!.ToString(), n["key"]!.ToString()).ToJsonString());

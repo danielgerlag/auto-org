@@ -556,7 +556,7 @@ Return `{steps:[...]}` with exactly one entry per input step, including advances
 | `read` | `entries` (strings). |
 | `error` | `type, message` (host exception class and diagnostic). |
 
-`events` contains that step's full flight records (§7), in host log order. There is **no** common sequence number between flights and observations. Do not infer cross-stream order from timestamps. A stateless actor's `ACTOR_TURN` flight may precede or follow its `EXTERNAL_OUT` flight; the output observation always records the actual delivery. Preserve the observed order of independent keys during recovery, but no cross-host order is guaranteed between independent batches. Within each batch, effects and replay envelopes are ordered. Generated event IDs, timestamps, wall-clock latencies, host diagnostics, model prompt formatting and transcript representation are raw evidence, not portable identities.
+`events` contains that step's full flight records (§7), in host log order. There is **no** common sequence number between flights and observations. Do not infer cross-stream order from timestamps. A stateless actor's `ACTOR_TURN` flight precedes its `EXTERNAL_OUT` flight; the output observation always records the actual delivery. Preserve the observed order of independent keys during recovery, but no cross-host order is guaranteed between independent batches. Within each batch, effects and replay envelopes are ordered. Generated event IDs, timestamps, wall-clock latencies, host diagnostics, model prompt formatting and transcript representation are raw evidence, not portable identities.
 
 Full snapshots:
 
