@@ -29,14 +29,21 @@ class _RecordMember:
     fields: tuple[tuple[str, Any], ...]
 
 
+class ObjectSet(set):
+    """Retain the CLR set representation even when there are no members."""
+
+
 class MixedSet(tuple):
     """A literal or collect result containing values Python's native set would conflate."""
 
 
 def literal_set(values: Iterable[Any]) -> set[Any] | MixedSet:
     # Validate each distinct runtime type before narrowing to the target element type.
-    members = {(type(x), member_text(x)): x for x in map(set_member, values)}
-    native = set(members.values())
+    members = {}
+    for x in map(set_member, values):
+        key = member_text(x) if isinstance(x, (tuple, frozenset, _RecordMember, OrgFile)) else x
+        members.setdefault((type(x), key), x)
+    native = (set if all(x is None or isinstance(x, str) for x in members.values()) else ObjectSet)(members.values())
     return native if len(native) == len(members) else MixedSet(members.values())
 
 
@@ -124,9 +131,9 @@ def coerce(value: Any, type_name: str | None, *, state: bool = False) -> Any:
         members = (coerce(x, element, state=state) for x in value)
         if not set_type:
             return list(members)
-        if unwrap_optional_type(element) in ("Str", "Id", "Hash"):
+        if unwrap_optional_type(element) in ("Str", "Id", "Hash", "Role"):
             return {net_str(x) if x is not None else None for x in members}
-        return {set_member(x) for x in members}
+        return ObjectSet(set_member(x) for x in members)
     if t in ("Int", "Int64"):
         number = _coerce_int(value)
         bits = 32 if t == "Int" else 64

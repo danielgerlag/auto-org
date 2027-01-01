@@ -179,6 +179,13 @@ public static partial class TlaEmitter
         return RenderAs(e, target, ctx, what);
     }
 
+    private static void CheckSetConversion(string typeName, string what)
+    {
+        var declared = OrgFile.UnwrapOptionalType(typeName);
+        if (declared.StartsWith("Set<", StringComparison.Ordinal) && declared is not ("Set<Str>" or "Set<Id>" or "Set<Role>" or "Set<Hash>"))
+            throw new TlaEmitException($"{what} requires typed set conversion ({declared}); use the BFS checker.");
+    }
+
     private static string RenderStateString(Expr e, VType type, ExprRenderContext ctx, string what)
     {
         if (type.Kind is VKind.Set or VKind.Seq or VKind.Record)

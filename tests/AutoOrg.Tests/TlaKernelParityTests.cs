@@ -14,6 +14,27 @@ public sealed class TlaKernelParityTests
         => TlaVerificationTests.AssertTlcAgreesWithBfs(src, expectedPass, property);
 
     [Fact]
+    public void TypedSetTaskArgument_RequiresElementValidation()
+    {
+        var spec = AorgParser.Parse("""
+            org Tasks
+              msg Go(id: Id, tags: Set<Str>)
+              role Boss sla 1h timeout expire
+              task Review(tags: Set<Int>) { prompt "rate" response { approved: Bool } }
+              actor A[id: Id] {
+                state { sent: Bool = false }
+                on m: Go from Client { sent = true assign Review(m.tags) -> Boss }
+              }
+              verify V {
+                input Client: Go -> A
+                invariant NotSent: forall a in A: !a.sent
+              }
+            """);
+        var ex = Assert.Throws<TlaEmitException>(() => TlaEmitter.EmitTlaModule(spec, spec.Verifications.Single()));
+        Assert.Contains("task argument Review.tags requires typed set conversion", ex.Message);
+    }
+
+    [Fact]
     public void StructuredSetElements_RequireJsonConversion()
     {
         var spec = AorgParser.Parse("""

@@ -900,11 +900,7 @@ public static partial class TlaEmitter
                 : OrgModelChecker.ResolveBoundedActorKeys(a, verify, msgByName);
             sb.AppendLine($"InitKeys_{a.Name} == {{{string.Join(", ", initKeys.Select(Quote))}}}");
             foreach (var sf in a.StateFields)
-            {
-                var declared = OrgFile.UnwrapOptionalType(sf.TypeName);
-                if (declared.StartsWith("Set<", StringComparison.Ordinal) && declared is not ("Set<Str>" or "Set<Id>" or "Set<Role>" or "Set<Hash>"))
-                    throw new TlaEmitException($"State field {a.Name}.{sf.Name} requires typed set conversion ({declared}); use the BFS checker.");
-            }
+                CheckSetConversion(sf.TypeName, $"State field {a.Name}.{sf.Name}");
             ActorInstanceState initial;
             try { initial = ActorInstanceState.CreateInitial(a); }
             catch (Exception ex) when (ex is OrgValueTypeException or InvalidOperationException or OverflowException)
@@ -1988,6 +1984,7 @@ public static partial class TlaEmitter
                 foreach (var (param, arg) in task.Params.Zip(rt.Args))
                 {
                     var what = $"task argument {rt.TaskName}.{param.Name}";
+                    CheckSetConversion(param.TypeName, what);
                     if (arg is not (LiteralExpr or IdentExpr or MemberExpr))
                         throw new TlaEmitException($"Cannot check evaluation of {what}; use the BFS checker.");
                     _ = RenderStateWrite(arg, param.TypeName, TypeOfDecl(param.TypeName), TypeOf(arg, ctx), ctx, what);

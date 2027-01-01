@@ -157,6 +157,9 @@ def net_str(v: Any) -> str:
         return _net_double_str(v)
     if isinstance(v, str):
         return v
+    from .value_types import MixedSet, ObjectSet
+    if isinstance(v, (ObjectSet, MixedSet)):
+        return "System.Collections.Generic.HashSet`1[System.Object]"
     if isinstance(v, (set, frozenset)):
         return _NET_HASHSET_TYPE_NAME
     if isinstance(v, (dict, list, tuple)):
@@ -169,7 +172,7 @@ def net_str(v: Any) -> str:
 def _snapshot(v: Any) -> Any:
     """Values escaping into locals, effects, or the outbox must not alias a live set in actor state,
     or a later `field += x` would mutate them (mirrors .NET `SnapshotValue`)."""
-    return set(v) if isinstance(v, set) else v
+    return copy.copy(v) if isinstance(v, set) else v
 
 
 def _is_str_collection(v: Any) -> bool:

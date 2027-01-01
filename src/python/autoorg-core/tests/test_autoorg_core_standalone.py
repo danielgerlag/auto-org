@@ -363,6 +363,16 @@ def test_structured_members_are_coerced_only_at_the_destination() -> None:
     assert to_json_value(coerce([[2], [1], [2]], "Set<List<Int>>", state=True)) == [[1], [2]]
 
 
+def test_set_hash_representation_and_signed_zero() -> None:
+    from autoorg_core.kernel import net_str, _snapshot
+    from autoorg_core.value_types import coerce, literal_set, member_text
+
+    for values in (literal_set([1]), literal_set([1, True]), coerce([], "Set<Float>", state=True)):
+        assert net_str(_snapshot(values)) == "System.Collections.Generic.HashSet`1[System.Object]"
+    assert net_str(literal_set([])) == "System.Collections.Generic.HashSet`1[System.String]"
+    assert [member_text(x) for x in literal_set([-0.0, 0.0])] == ["-0"]
+
+
 def test_nested_members_preserve_boolean_and_use_dotnet_number_text() -> None:
     from autoorg_core.value_types import coerce, literal_set, member_text, to_json_value
 
