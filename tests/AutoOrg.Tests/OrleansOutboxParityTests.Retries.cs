@@ -350,6 +350,24 @@ public sealed partial class OrleansOutboxParityTests
         Assert.InRange(Warnings().Length, 3, 5);
     }
 
+    /// <summary>The grain still counts that attempt, so the next warning would come an hour later.</summary>
+    [Fact]
+    public async Task TheEarlyWarningComesAlsoWhenItsAttemptCannotBeStored()
+    {
+        await using var rig = await RetryRig.StartAsync();
+        rig.Silo.Ledger.During = _ =>
+        {
+            if (rig.Silo.Ledger.Calls.Count == 5) rig.Storage.WriteError = new IOException("storage is down");
+            throw new TimeoutException("no answer");
+        };
+        await rig.TellAsync("Work");
+        await rig.FlushAsync();
+        await rig.RunUntilAsync(TimeSpan.FromSeconds(16), () => rig.Silo.Ledger.Calls.Count);
+        Assert.Equal(5, rig.Silo.Ledger.Calls.Count);
+        Assert.Contains("attempts=5", Assert.Single(rig.Silo.Engine.FlightLog, f => f.EventKind == "OUTBOX_BATCH_RETRYING").Detail);
+        rig.Storage.WriteError = null;
+    }
+
     /// <summary>The grain's own timer makes these attempts. A failure of its storage still warns.</summary>
     [Fact]
     public async Task ABackgroundFlushDoesNotWarnAboutEveryFailedAttempt()

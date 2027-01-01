@@ -1104,8 +1104,8 @@ public abstract class OrgActorGrainBase(
                 await ParkAsync(index, failed, error.GetType().Name, kind == DeliveryFailureKind.Permanent);
                 return true;
             }
-            await storage.WriteStateAsync();
-            ReportWaiting(actorName, entityKey, failed, error.GetType().Name);
+            try { await storage.WriteStateAsync(); }
+            finally { ReportWaiting(actorName, entityKey, failed, error.GetType().Name); }
             return false;
         }
         finally { _stateLock.Release(); }
