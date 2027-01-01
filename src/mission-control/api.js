@@ -104,7 +104,20 @@ export async function connect(signal, base = '', transport = (url, options) => f
         return text ? JSON.parse(text) : null;
     }
 
-    const get = (path, signal) => request('GET', path, undefined, signal);
+    async function get(path, signal) {
+        const first = await request('GET', path, undefined, signal);
+        // Search and deadline sorting operate across the full inbox, including on older hosts.
+        if (!path.endsWith('/role-tasks/pending') || !Array.isArray(first?.pending) ||
+            !Number.isInteger(first.total) || first.pending.length >= first.total) return first;
+        const pending = [...first.pending];
+        while (pending.length < first.total) {
+            const page = await request('GET', path + '?limit=500&offset=' + pending.length, undefined, signal);
+            if (!Array.isArray(page?.pending)) throw new Error('Invalid role tasks response');
+            if (!page.pending.length) break;
+            pending.push(...page.pending);
+        }
+        return { ...first, pending };
+    }
     let initialBootstrap;
     function post(path, body, signal) {
         initialBootstrap = undefined;

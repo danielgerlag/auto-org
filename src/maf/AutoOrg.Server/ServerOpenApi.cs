@@ -339,6 +339,7 @@ public static class ServerOpenApi
                     description: "Lists parked role tasks waiting on a role principal response.",
                     tag: "Role Tasks",
                     security: ReadAuthSecurity(),
+                    parameters: new JsonArray(InboxParameter("limit", 100), InboxParameter("offset", 0)),
                     responses: new JsonObject
                     {
                         ["200"] = JsonResp("Pending role tasks", new JsonObject { ["type"] = "object", ["additionalProperties"] = true }),
@@ -634,13 +635,14 @@ public static class ServerOpenApi
             {
                 ["get"] = Op("Aggregated cross-org role task inbox", "Lists pending role tasks across all mounted organizations.", "Role Tasks",
                     security: ReadAuthSecurity(),
+                    parameters: new JsonArray(InboxParameter("limit", 100), InboxParameter("offset", 0)),
                     responses: new JsonObject { ["200"] = JsonResp("Aggregated pending role tasks", new JsonObject { ["type"] = "object" }), ["401"] = JsonResp("Unauthorized", Ref("ErrorResponse")), ["429"] = BackpressureResp() })
             },
             ["/v1/orgs/{orgId}/role-tasks/pending"] = new JsonObject
             {
                 ["get"] = Op("List pending role tasks for one org", "Lists parked role tasks for `{orgId}`.", "Role Tasks",
                     security: ReadAuthSecurity(),
-                    parameters: new JsonArray(PathParam("orgId", "Tenant organization ID")),
+                    parameters: new JsonArray(PathParam("orgId", "Tenant organization ID"), InboxParameter("limit", 100), InboxParameter("offset", 0)),
                     responses: new JsonObject { ["200"] = JsonResp("Pending role tasks", new JsonObject { ["type"] = "object" }), ["401"] = JsonResp("Unauthorized", Ref("ErrorResponse")), ["404"] = JsonResp("Not found", Ref("ErrorResponse")) })
             },
             ["/v1/orgs/{orgId}/role-tasks/{taskId}/respond"] = new JsonObject
@@ -756,10 +758,19 @@ public static class ServerOpenApi
                     const items = [];
                     for (const [path, ops] of Object.entries(doc.paths || {})) {
                       for (const [method, op] of Object.entries(ops)) {
-                        items.push(`<div class="ep"><span class="m m-${method}">${method}</span><span class="p">${path}</span><div class="s">${op.summary || ''}</div></div>`);
+                        const row = document.createElement('div');
+                        row.className = 'ep';
+                        for (const [tag, cls, text] of [['span', 'm m-' + method, method], ['span', 'p', path], ['div', 's', op.summary || '']]) {
+                          const field = document.createElement(tag);
+                          field.className = cls;
+                          field.textContent = text;
+                          row.append(field);
+                        }
+                        items.push(row);
                       }
                     }
-                    body.innerHTML = items.join('') || '<p>No paths found.</p>';
+                    body.replaceChildren(...items);
+                    if (!items.length) body.textContent = 'No paths found.';
                   } catch (e) {
                     body.textContent = 'Failed to load OpenAPI spec: ' + e;
                   }
@@ -1146,6 +1157,13 @@ public static class ServerOpenApi
         }
         return arr;
     }
+
+    private static JsonObject InboxParameter(string name, int fallback) => new()
+    {
+        ["name"] = name, ["in"] = "query",
+        ["schema"] = new JsonObject { ["type"] = "integer", ["default"] = fallback, ["minimum"] = name == "limit" ? 1 : 0,
+            ["maximum"] = name == "limit" ? 500 : int.MaxValue }
+    };
 
     private static JsonObject PathParam(string name, string desc) => new()
     {

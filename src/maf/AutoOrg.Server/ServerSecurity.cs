@@ -111,6 +111,11 @@ public sealed class ServerSecurityPolicy
             && string.IsNullOrWhiteSpace(explicitDefault))
         {
             builder.Logging.AddFilter("Microsoft.AspNetCore", LogLevel.Warning);
+            // The CLI reports bind failures on stderr. Avoid printing the host's
+            // duplicate stack trace on stdout while starting with default logging.
+            if (options.ReportingStartupErrors is { } starting)
+                builder.Logging.AddFilter<Microsoft.Extensions.Logging.Console.ConsoleLoggerProvider>(
+                    "Microsoft.Extensions.Hosting.Internal.Host", level => level != LogLevel.Error || !starting());
         }
     }
 

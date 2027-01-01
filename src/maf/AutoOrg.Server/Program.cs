@@ -39,7 +39,8 @@ if (args.Length > 0 && args[0] is "upgrade" or "update" or "--upgrade")
 if (await DesktopCommands.TryRunAsync(args) is { } desktopExit)
     return desktopExit;
 
-var options = AutoOrgServerOptions.ParseArgs(args);
+var starting = true;
+var options = AutoOrgServerOptions.ParseArgs(args) with { ReportingStartupErrors = () => Volatile.Read(ref starting) };
 if (options.Healthcheck)
     return await ServerHealthcheck.RunAsync(options);
 
@@ -78,13 +79,14 @@ try
 {
     server = await StartupRetry.RunAsync(ct => ApplianceHostBuilder.BuildAsync(options, ct), startupBudget, Console.Error);
 }
-catch (Exception ex) when (ex is InvalidDataException or AutoOrg.Core.OrgBindingsValidationException)
+catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or InvalidDataException or AutoOrg.Core.OrgBindingsValidationException)
 {
     Console.Error.WriteLine($"error: {ex.Message}");
     return 1;
 }
 await using (server)
 {
+    server.App.Lifetime.ApplicationStarted.Register(() => Volatile.Write(ref starting, false));
     var displayHost = options.BindHost == "0.0.0.0" ? "127.0.0.1" : options.BindHost;
     var adminOrPort = options.AdminPort ?? options.Port;
     Console.WriteLine(
@@ -94,5 +96,13 @@ await using (server)
         (options.AdminPort is { } ap && ap != options.Port ? $"  {C("33", $"admin: http://{displayHost}:{ap}")}" : "") +
         $"  {C("36", $"Docs: http://{displayHost}:{adminOrPort}/docs")}" +
         (options.EnableUi ? $"  {C("36", $"UI: http://{displayHost}:{adminOrPort}/ui  Mission: http://{displayHost}:{adminOrPort}/mission")}" : ""));
-    return await server.RunUntilShutdownAsync();
+    try
+    {
+        return await server.RunUntilShutdownAsync();
+    }
+    catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+    {
+        Console.Error.WriteLine($"error: {ex.Message}");
+        return 1;
+    }
 }

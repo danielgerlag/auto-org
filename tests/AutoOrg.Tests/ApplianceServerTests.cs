@@ -332,6 +332,16 @@ public sealed class ApplianceServerTests
                     await Task.Delay(50);
             }
             Assert.NotNull(reqId);
+            using var page = JsonDocument.Parse(await http.GetStringAsync("/v1/role-tasks/pending?limit=1&offset=1"));
+            Assert.Equal(0, page.RootElement.GetProperty("pending").GetArrayLength());
+            Assert.Equal(1, page.RootElement.GetProperty("total").GetInt32());
+            foreach (var field in new[] { "reason", "principal", "principalId", "signatureHex", "responseSha256" })
+            {
+                using var invalid = await http.PostAsync($"/v1/role-tasks/{reqId}/respond", new StringContent(
+                    JsonSerializer.Serialize(new Dictionary<string, object> { ["decision"] = "approve", [field] = 123 }), Encoding.UTF8, "application/json"));
+                Assert.Equal(HttpStatusCode.BadRequest, invalid.StatusCode);
+                Assert.Contains(field, await invalid.Content.ReadAsStringAsync());
+            }
 
             // Unauthorized principal must fail with 403
             var verifier = new SignedRoleTaskVerifier("ApplianceShop", approvalSecret);
@@ -1305,6 +1315,8 @@ public sealed class ApplianceServerTests
 
             using (var http = new HttpClient { BaseAddress = new Uri($"http://127.0.0.1:{cpPort}") })
             {
+                using var health = JsonDocument.Parse(await http.GetStringAsync("/healthz"));
+                Assert.Equal("json_dir", health.RootElement.GetProperty("registry").GetString());
                 var cpDoc = JsonDocument.Parse(await http.GetStringAsync("/openapi.json")).RootElement;
                 Assert.Equal("3.1.0", cpDoc.GetProperty("openapi").GetString());
                 Assert.True(cpDoc.GetProperty("paths").TryGetProperty("/v1/orgs/{orgId}/deploy", out _));

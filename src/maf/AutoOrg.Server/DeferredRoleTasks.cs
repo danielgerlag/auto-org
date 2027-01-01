@@ -724,7 +724,7 @@ public sealed class InMemoryDeferredRoleTaskStore : IDeferredRoleTaskStore
         IReadOnlyList<DeferredRoleTaskRecord> rows = _rows
             .Where(kv => kv.Key.StartsWith(prefix, StringComparison.Ordinal))
             .Select(kv => kv.Value)
-            .OrderBy(r => r.RequestedAt)
+            .OrderBy(r => r.RequestedAt).ThenBy(r => r.TaskId, StringComparer.Ordinal)
             .ToArray();
         return Task.FromResult(rows);
     }
@@ -872,7 +872,7 @@ public sealed class JsonFileDeferredRoleTaskStore : IDeferredRoleTaskStore
     public Task<IReadOnlyList<DeferredRoleTaskRecord>> ListAsync(string scope, CancellationToken ct)
     {
         lock (_gate)
-            return Task.FromResult<IReadOnlyList<DeferredRoleTaskRecord>>(Read().Where(r => r.Scope == scope).OrderBy(r => r.RequestedAt).ToArray());
+            return Task.FromResult<IReadOnlyList<DeferredRoleTaskRecord>>(Read().Where(r => r.Scope == scope).OrderBy(r => r.RequestedAt).ThenBy(r => r.TaskId, StringComparer.Ordinal).ToArray());
     }
 
     public Task<IReadOnlyList<DeferredRoleTaskRecord>> ListExpiredAsync(string scope, DateTimeOffset now, CancellationToken ct)
@@ -1085,7 +1085,7 @@ public sealed class PostgresDeferredRoleTaskStore : IDeferredRoleTaskStore
     {
         await using var conn = await _db.OpenConnectionAsync(ct).ConfigureAwait(false);
         await using var cmd = new NpgsqlCommand(
-            "SELECT payload_json::text FROM autoorg_pending_role_tasks WHERE scope = @scope ORDER BY requested_at", conn);
+            "SELECT payload_json::text FROM autoorg_pending_role_tasks WHERE scope = @scope ORDER BY requested_at, task_id", conn);
         cmd.Parameters.AddWithValue("scope", scope);
         var rows = new List<DeferredRoleTaskRecord>();
         await using var reader = await cmd.ExecuteReaderAsync(ct).ConfigureAwait(false);
