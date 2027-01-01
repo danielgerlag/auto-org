@@ -560,7 +560,7 @@ public partial class DotNetRuntimeTckAdapter : IRuntimeTckAdapter
         var bundle = OrgBundle.FromManifestJson(p["bundle"]!.ToJsonString(), ProofPolicy.DevBfs);
         var cfg = OrgRuntimeConfig.FromBindingsFile(p["bindingsPath"]!.GetValue<string>(), bundle.Spec);
         var calls = new ConcurrentQueue<JsonNode>();
-        var tools = bundle.Spec.Tools.Select(t => new ProbeTool(t.Name, calls, includeCorrelation: true));
+        var tools = bundle.Spec.Tools.Select(t => new ProbeTool(t.Name, calls, new RecordingMockToolAdapter(t, recordCalls: false)));
         await using var engine = CreateEventsEngine(bundle, cfg, tools);
         if (p["outboxMaxAttempts"] is { } maxAttempts) engine.OutboxRetry = new() { MaxAttempts = maxAttempts.GetValue<int>(), BackoffMin = TimeSpan.Zero, BackoffMax = TimeSpan.Zero };
 
@@ -694,7 +694,7 @@ public partial class DotNetRuntimeTckAdapter : IRuntimeTckAdapter
     protected virtual IActorStateStore CreateRecoveryStore(OrgRuntimeConfig config)
         => ActorStateStoreFactory.Create(config.ActorBinding, config.BaseDirectory);
 
-    private sealed class ProbeTool(string name, ConcurrentQueue<JsonNode> calls, bool includeCorrelation = false) : IOrgToolAdapter
+    private sealed class ProbeTool(string name, ConcurrentQueue<JsonNode> calls, IOrgToolAdapter? mock = null) : IOrgToolAdapter
     {
         public string ToolName => name;
 
@@ -705,9 +705,9 @@ public partial class DotNetRuntimeTckAdapter : IRuntimeTckAdapter
                 ["tool"] = name, ["op"] = opName, ["idempotencyKey"] = ctx.IdempotencyKey,
                 ["args"] = JsonSerializer.SerializeToNode(args)
             };
-            if (includeCorrelation) call["correlationId"] = ctx.CorrelationId;
+            if (mock is not null) call["correlationId"] = ctx.CorrelationId;
             calls.Enqueue(call);
-            return Task.FromResult<object?>("ok");
+            return mock?.InvokeAsync(opName, ctx, args, ct) ?? Task.FromResult<object?>("ok");
         }
     }
 

@@ -263,13 +263,15 @@ def run_scenario(p: dict[str, Any], engine_factory: Callable[..., Any]) -> dict[
     cfg = load_bindings(bindings)
     providers = {t.provider for t in (*cfg.model_tiers.values(), *cfg.decision_tiers.values())}
     bundles = [p["bundle"], *(s["bundle"] for s in p["steps"] if "bundle" in s)]
+    # Each suspended turn holds a worker until its resume step. Threads start lazily.
+    workers = 1 + sum(s["op"] in ("submit", "retry") for s in p["steps"])
     with engine_factory(
         p["bundle"], bindings, clock=lambda: run.elapsed / 1000,
         tools={t["name"]: run.tool(t["name"]) for b in bundles for t in b["ir"]["tools"]},
         externs={t["name"]: run.extern(t["name"]) for b in bundles for t in b["ir"].get("externFns") or []},
         model_drivers=[_Driver(name, run) for name in providers], role_task_handler=run.role,
         on_external_output=run.output,
-    ) as engine, ThreadPoolExecutor() as pool:
+    ) as engine, ThreadPoolExecutor(max_workers=workers) as pool:
         run.engine = engine
         engine.on_actor_committed = run.committed
         engine.outbox_retry = replace(engine.outbox_retry, jitter=False)
