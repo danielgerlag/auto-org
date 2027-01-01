@@ -60,8 +60,11 @@ internal sealed record BundleVersion(
 /// </summary>
 internal sealed class ActorInstances
 {
+    // Keep the key index for queries and draining upgrades. Only committed json_dir
+    // payloads can be evicted and reloaded without losing in-memory-only changes.
+    private readonly Queue<(string Actor, string Key)> _resident = new();
     private readonly IActorStateStore _store;
-    private readonly ConcurrentDictionary<string, ConcurrentDictionary<string, ActorInstanceState>> _states = new(StringComparer.Ordinal);
+    private readonly ConcurrentDictionary<string, ConcurrentDictionary<string, ActorInstanceState?>> _states = new(StringComparer.Ordinal);
     private readonly ConcurrentDictionary<string, BundleVersion> _pinned = new(StringComparer.Ordinal);
     private readonly SemaphoreSlim _upgradeGate = new(1, 1);
     private readonly object _activeTurnsLock = new();
@@ -79,7 +82,7 @@ internal sealed class ActorInstances
     public BundleVersion Current => _current;
 
     /// <summary>Actor name to key to committed state.</summary>
-    public IReadOnlyDictionary<string, ConcurrentDictionary<string, ActorInstanceState>> States => _states;
+    public IReadOnlyDictionary<string, ConcurrentDictionary<string, ActorInstanceState?>> States => _states;
 
     /// <summary>The version an instance runs under: the one it was pinned to by a draining upgrade, or the current one.</summary>
     public BundleVersion VersionOf(string actorName, string key) => PinnedVersionOf(actorName, key) ?? _current;
@@ -105,7 +108,11 @@ internal sealed class ActorInstances
     public async Task<ActorInstanceState> LoadCommittedAsync(ActorDecl actor, string key, string version, CancellationToken ct)
     {
         if (!_store.IsDistributed)
-            return _states[actor.Name].GetOrAdd(key, _ => ActorInstanceState.CreateInitial(actor));
+        {
+            if (_store is JsonDirActorStateStore)
+                return Read(actor.Name, key) ?? ActorInstanceState.CreateInitial(actor);
+            return _states[actor.Name].GetOrAdd(key, _ => ActorInstanceState.CreateInitial(actor))!;
+        }
 
         var entry = await _store.LoadOneAsync(actor.Name, key, actor, ct).ConfigureAwait(false);
         var state = entry?.State ?? ActorInstanceState.CreateInitial(actor);
@@ -117,7 +124,39 @@ internal sealed class ActorInstances
     }
 
     /// <summary>Makes a committed state visible to later turns and to readers.</summary>
-    public void Publish(string actorName, string key, ActorInstanceState state) => _states[actorName][key] = state;
+    public void Publish(string actorName, string key, ActorInstanceState state)
+    {
+        var states = _states[actorName];
+        if (_store is not JsonDirActorStateStore files)
+        {
+            states[key] = state;
+            return;
+        }
+        lock (_resident)
+        {
+            if (states.GetValueOrDefault(key) is null)
+            {
+                if (_resident.Count == Math.Max(1, files.CachedActorLimit))
+                {
+                    var oldest = _resident.Dequeue();
+                    _states[oldest.Actor][oldest.Key] = null;
+                }
+                _resident.Enqueue((actorName, key));
+            }
+            states[key] = state;
+        }
+    }
+
+    public ActorInstanceState? Read(string actorName, string key)
+    {
+        if (!_states.TryGetValue(actorName, out var states) || !states.TryGetValue(key, out var state)) return null;
+        if (state is not null) return state;
+        // JsonDir reads synchronously. Never publish from an unlocked query, which
+        // could race a turn and replace its newer state with a stale disk snapshot.
+        var actor = VersionOf(actorName, key).Actors[actorName];
+        return _store.LoadOneAsync(actorName, key, actor).GetAwaiter().GetResult()?.State
+            ?? throw new InvalidDataException($"Persisted actor state missing for {actorName}/{key}.");
+    }
 
     /// <summary>Enters a turn: waits for a running upgrade and keeps the next one out until disposed.</summary>
     public async Task<IDisposable> EnterTurnAsync(CancellationToken ct)
@@ -169,7 +208,7 @@ internal sealed class ActorInstances
     private void AddActors(BundleVersion version)
     {
         foreach (var name in version.Actors.Keys)
-            _states.TryAdd(name, new ConcurrentDictionary<string, ActorInstanceState>(StringComparer.Ordinal));
+            _states.TryAdd(name, new ConcurrentDictionary<string, ActorInstanceState?>(StringComparer.Ordinal));
     }
 
     private static string InstanceId(string actorName, string key) => $"{actorName}::{key}";

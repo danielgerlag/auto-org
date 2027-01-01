@@ -688,11 +688,27 @@ public sealed class InMemoryActorStateStore : IActorStateStore
 public sealed class JsonDirActorStateStore : IActorStateStore
 {
     private readonly string _rootDir;
-    private static readonly ConcurrentDictionary<string, object> Gates = new(StringComparer.Ordinal);
+    // Share mutation locks across store instances without retaining every path ever written.
+    private static readonly object[] Gates = Enumerable.Range(0, 4096).Select(_ => new object()).ToArray();
+    private static object Gate(string path) => Gates[(uint)StringComparer.Ordinal.GetHashCode(path) % Gates.Length];
+
+    private static ActorPersistedEntry? ReadEntry(string path, Func<string, ActorPersistedEntry?> decode)
+    {
+        var json = AtomicFileIO.ReadAllText(path);
+        try { return decode(json); }
+        catch (Exception ex) when (ex is JsonException or FormatException or InvalidOperationException
+            or KeyNotFoundException or ArgumentException or OverflowException)
+        {
+            throw new InvalidDataException($"Invalid actor state in '{path}': {ex.Message}", ex);
+        }
+    }
     private static readonly ConcurrentDictionary<string, BatchLeaseTable> Leases = new(StringComparer.Ordinal);
     private BatchLeaseTable LeaseTable => Leases.GetOrAdd(_rootDir, _ => new());
     public bool IsDistributed => false;
     public string Capabilities => "durable atomic file replacement; same-process mutation gates; single-writer turns; at-least-once delivery";
+    /// <summary>Maximum committed actor payloads cached per engine. The key index remains available for queries and upgrades.</summary>
+    public int CachedActorLimit { get; init; } = 2048;
+
     public JsonDirActorStateStore(string rootDir)
     {
         _rootDir = Path.GetFullPath(rootDir);
@@ -706,9 +722,9 @@ public sealed class JsonDirActorStateStore : IActorStateStore
         foreach (var file in Directory.EnumerateFiles(_rootDir, "*.actor.json", SearchOption.AllDirectories))
         {
             ct.ThrowIfCancellationRequested();
-            lock (Gates.GetOrAdd(file, _ => new()))
+            lock (Gate(file))
             {
-                if (ActorStateCodec.DeserializeEntry(AtomicFileIO.ReadAllText(file), actors) is { } entry) entries.Add(entry);
+                if (ReadEntry(file, json => ActorStateCodec.DeserializeEntry(json, actors)) is { } entry) entries.Add(entry);
             }
         }
         return Task.FromResult<IReadOnlyList<ActorPersistedEntry>>(entries);
@@ -716,13 +732,13 @@ public sealed class JsonDirActorStateStore : IActorStateStore
     public Task<ActorPersistedEntry?> LoadOneAsync(string actorName, string key, ActorDecl actor, CancellationToken ct = default)
     {
         var path = FilePath(actorName, key);
-        lock (Gates.GetOrAdd(path, _ => new()))
-            return Task.FromResult(File.Exists(path) ? ActorStateCodec.DeserializeEntry(AtomicFileIO.ReadAllText(path), actor) : null);
+        lock (Gate(path))
+            return Task.FromResult(File.Exists(path) ? ReadEntry(path, json => ActorStateCodec.DeserializeEntry(json, actor)) : null);
     }
     public Task CommitAsync(string actorName, string key, ActorInstanceState state, ActorDeliveryBatch? batch = null, CancellationToken ct = default)
     {
         var path = FilePath(actorName, key);
-        lock (Gates.GetOrAdd(path, _ => new()))
+        lock (Gate(path))
         {
             var raw = File.Exists(path) ? AtomicFileIO.ReadAllText(path) : null;
             AtomicFileIO.WriteAllText(path, ActorStateCodec.Merge(raw, actorName, key, state, batch));
@@ -745,7 +761,7 @@ public sealed class JsonDirActorStateStore : IActorStateStore
     private void Acknowledge(string actorName, string key, string batchId)
     {
         var path = FilePath(actorName, key);
-        lock (Gates.GetOrAdd(path, _ => new()))
+        lock (Gate(path))
             if (File.Exists(path)) AtomicFileIO.WriteAllText(path, ActorStateCodec.RemoveBatch(AtomicFileIO.ReadAllText(path), batchId));
         LeaseTable.Release(actorName, key, batchId);
     }
@@ -769,7 +785,7 @@ public sealed class JsonDirActorStateStore : IActorStateStore
     {
         ActorDeliveryBatch? updated = null;
         var path = FilePath(actorName, key);
-        lock (Gates.GetOrAdd(path, _ => new()))
+        lock (Gate(path))
         {
             if (File.Exists(path))
             {
@@ -785,7 +801,7 @@ public sealed class JsonDirActorStateStore : IActorStateStore
         {
             bool requeued = false;
             var path = FilePath(actorName, key);
-            lock (Gates.GetOrAdd(path, _ => new()))
+            lock (Gate(path))
             {
                 if (File.Exists(path))
                 {
@@ -808,7 +824,7 @@ public sealed class JsonDirActorStateStore : IActorStateStore
         var path = FilePath(actorName, key);
         return Task.FromResult(LeaseTable.RunIfHeldBy(actorName, key, batchId, owner, DateTimeOffset.UtcNow, () =>
         {
-            lock (Gates.GetOrAdd(path, _ => new()))
+            lock (Gate(path))
             {
                 if (!File.Exists(path)) return false;
                 var updated = ActorStateCodec.AdvanceBatchCursor(AtomicFileIO.ReadAllText(path), batchId, deliveredThrough);
@@ -826,7 +842,7 @@ public sealed class JsonDirActorStateStore : IActorStateStore
         {
             ct.ThrowIfCancellationRequested();
             string raw;
-            lock (Gates.GetOrAdd(file, _ => new())) raw = AtomicFileIO.ReadAllText(file);
+            lock (Gate(file)) raw = AtomicFileIO.ReadAllText(file);
             ActorStateCodec.AccumulatePendingBatchStats(raw, actorPrefix, ref count, ref oldest);
         }
         double age = oldest is { } o ? Math.Max(0, (DateTimeOffset.UtcNow - o).TotalSeconds) : 0;

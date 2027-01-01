@@ -250,3 +250,9 @@ engine.RegisterExternalAgent("ResearchAgent", shell =>
 - **[Hosting, Orleans & Mission Control](/sdk/dotnet-hosting):** Configure `bindings/aorg.<env>.toml`, GitHub Copilot SDK, multi-node clustering / Microsoft Orleans, and Mission Control UI.
 - **[Sandboxes & Custom Plugins](/sdk/dotnet-extensibility):** Run custom C# tools inside portable sandboxes, attach custom thread compactors, and register custom memory/storage/model plugins.
 - **[.NET SDK API Reference](/api/):** Auto-generated reference for every public class, interface, and method.
+
+### Local actor state and event retention
+
+The Fabric engine keeps the last 10,000 flight events and 10,000 external outputs in memory. With the local `json_dir` store, it keeps up to 2,048 committed actor states per engine in insertion order. Set `JsonDirActorStateStore.CachedActorLimit` when constructing a store to change that limit (minimum 1). Eviction leaves the actor key indexed for queries and upgrades. A later turn or state query reads the committed state from disk. Full state queries can therefore involve disk reads for many keys.
+
+These limits cover recent events and actor payloads. Durable inbox retention, pending approvals, active timers, and the index of known keys still depend on the workload.

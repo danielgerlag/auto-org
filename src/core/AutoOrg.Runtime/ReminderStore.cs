@@ -329,6 +329,25 @@ public sealed class JsonDirReminderStore : IReminderStore
         return Task.CompletedTask;
     }
 
+    // All scans hold _lock. Avoid repeating the same warning on every scheduler wakeup.
+    private readonly HashSet<string> _warned = new(StringComparer.Ordinal);
+    private ReminderFileDto? ReadReminderFile(string path)
+    {
+        var json = AtomicFileIO.ReadAllText(path);
+        try
+        {
+            var dto = ParseReminderFile(json) ?? throw new JsonException("Missing required reminder fields.");
+            _warned.Remove(path);
+            return dto;
+        }
+        catch (Exception ex) when (ex is JsonException or InvalidOperationException or FormatException or ArgumentException or OverflowException)
+        {
+            if (_warned.Count >= 1024) _warned.Clear();
+            if (_warned.Add(path)) Console.Error.WriteLine($"warning: Skipping invalid reminder '{path}': {ex.Message}");
+            return null;
+        }
+    }
+
     private static ReminderFileDto? ParseReminderFile(string json)
     {
         using var doc = JsonDocument.Parse(json);
@@ -372,7 +391,7 @@ public sealed class JsonDirReminderStore : IReminderStore
             if (!Directory.Exists(_rootDir)) return Task.FromResult<DateTimeOffset?>(null);
             foreach (var file in Directory.EnumerateFiles(_rootDir, "*.reminder.json"))
             {
-                var dto = ParseReminderFile(AtomicFileIO.ReadAllText(file));
+                var dto = ReadReminderFile(file);
                 if (dto is null) continue;
                 if (actorPrefix is not null && !dto.ActorName.StartsWith(actorPrefix, StringComparison.Ordinal)) continue;
                 if (earliest is null || dto.NextDueAt < earliest.Value)
@@ -391,7 +410,7 @@ public sealed class JsonDirReminderStore : IReminderStore
             if (!Directory.Exists(_rootDir)) return Task.FromResult<IReadOnlyList<DueReminderTick>>(due);
             foreach (var file in Directory.GetFiles(_rootDir, "*.reminder.json"))
             {
-                var dto = ParseReminderFile(AtomicFileIO.ReadAllText(file));
+                var dto = ReadReminderFile(file);
                 if (dto is null) continue;
                 if (actorPrefix is not null && !dto.ActorName.StartsWith(actorPrefix, StringComparison.Ordinal)) continue;
                 if (dto.NextDueAt > now) continue;
@@ -418,7 +437,7 @@ public sealed class JsonDirReminderStore : IReminderStore
         var canonical = PathFor(tick.ActorName, tick.Key, tick.ReminderName);
         if (File.Exists(canonical))
         {
-            var dto = ParseReminderFile(AtomicFileIO.ReadAllText(canonical));
+            var dto = ReadReminderFile(canonical);
             if (Matches(dto, tick)) return (canonical, dto!);
         }
 
@@ -426,7 +445,7 @@ public sealed class JsonDirReminderStore : IReminderStore
         foreach (var file in Directory.EnumerateFiles(_rootDir, "*.reminder.json"))
         {
             if (string.Equals(file, canonical, StringComparison.OrdinalIgnoreCase)) continue;
-            var dto = ParseReminderFile(AtomicFileIO.ReadAllText(file));
+            var dto = ReadReminderFile(file);
             if (Matches(dto, tick)) return (file, dto!);
         }
         return null;
@@ -460,7 +479,7 @@ public sealed class JsonDirReminderStore : IReminderStore
             if (!Directory.Exists(_rootDir)) return Task.FromResult<IReadOnlyList<ScheduledReminderInfo>>(list);
             foreach (var file in Directory.EnumerateFiles(_rootDir, "*.reminder.json"))
             {
-                var dto = ParseReminderFile(AtomicFileIO.ReadAllText(file));
+                var dto = ReadReminderFile(file);
                 if (dto is null) continue;
                 if (actorPrefix is not null && !dto.ActorName.StartsWith(actorPrefix, StringComparison.Ordinal)) continue;
                 list.Add(new ScheduledReminderInfo(
@@ -496,6 +515,7 @@ public sealed class ReminderScheduler : IAsyncDisposable
     private readonly CancellationTokenSource _cts = new();
     private readonly Task _loopTask;
     private long _cycleCount;
+    private long _armedDeadline = long.MaxValue;
     private int _disposed;
 
     public long CycleCount => Interlocked.Read(ref _cycleCount);
@@ -558,7 +578,13 @@ public sealed class ReminderScheduler : IAsyncDisposable
         var token = _cts.Token;
         try
         {
-            await _store.StartWakeupListenerAsync(_ => SignalWakeup(), token).ConfigureAwait(false);
+            await _store.StartWakeupListenerAsync(due =>
+            {
+                // A later local insertion cannot advance the current alarm. Avoid
+                // two full directory scans for every new long-lived reminder.
+                if (_store is JsonDirReminderStore && due is { } at && at.UtcTicks >= Interlocked.Read(ref _armedDeadline)) return;
+                SignalWakeup();
+            }, token).ConfigureAwait(false);
         }
         catch (OperationCanceledException) { return; }
         catch { /* safety reconcile still runs if listener fails transiently */ }
@@ -567,6 +593,8 @@ public sealed class ReminderScheduler : IAsyncDisposable
         {
             try
             {
+                // During a scan always accept notifications, including writes racing PeekNextDueAsync.
+                Interlocked.Exchange(ref _armedDeadline, long.MaxValue);
                 Interlocked.Increment(ref _cycleCount);
                 var due = await _store.ClaimDueAsync(ct: token).ConfigureAwait(false);
                 // Always finish dispatching every already-claimed tick before honoring shutdown so claimed reminders are never dropped!
@@ -602,6 +630,7 @@ public sealed class ReminderScheduler : IAsyncDisposable
 
                 if (Volatile.Read(ref _disposed) != 0) break;
                 _wakeTimer.Change(sleep, Timeout.InfiniteTimeSpan);
+                Interlocked.Exchange(ref _armedDeadline, nextDue?.UtcTicks ?? long.MaxValue);
                 await _signal.WaitAsync(token).ConfigureAwait(false);
                 _wakeTimer.Change(Timeout.InfiniteTimeSpan, Timeout.InfiniteTimeSpan);
             }

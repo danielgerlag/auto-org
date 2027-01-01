@@ -11,7 +11,7 @@ internal sealed class OrgEventLog
 {
     public const int MaxInMemoryEntries = 10_000;
 
-    private readonly List<FlightEvent> _flights = [];
+    private readonly Queue<FlightEvent> _flights = new();
     private readonly OrgTelemetryTracker _telemetry = new();
     private readonly OrderedDictionary<string, bool> _escalations = new(StringComparer.Ordinal);
 
@@ -59,8 +59,8 @@ internal sealed class OrgEventLog
         lock (_flights)
         {
             if (_flights.Count >= MaxInMemoryEntries)
-                _flights.RemoveRange(0, _flights.Count - MaxInMemoryEntries + 1);
-            _flights.Add(ev);
+                _flights.Dequeue();
+            _flights.Enqueue(ev);
         }
         _telemetry.Record(ev);
         EmitSignal("flight", corrId, ev);
@@ -104,7 +104,12 @@ internal sealed class OrgEventLog
     {
         ArgumentNullException.ThrowIfNull(events);
         lock (_flights)
-            _flights.InsertRange(0, events.TakeLast(Math.Max(0, MaxInMemoryEntries - _flights.Count)));
+        {
+            var existing = _flights.ToArray();
+            _flights.Clear();
+            foreach (var ev in events.TakeLast(MaxInMemoryEntries - existing.Length)) _flights.Enqueue(ev);
+            foreach (var ev in existing) _flights.Enqueue(ev);
+        }
         foreach (var ev in events) _telemetry.Record(ev);
     }
 
@@ -113,14 +118,13 @@ internal sealed class OrgEventLog
         ArgumentNullException.ThrowIfNull(events);
         lock (_flights)
         {
-            foreach (var ev in events)
+            // Preserve arrival order for equal timestamps. Local appends stay O(1).
+            if (events.Count > 0)
             {
-                // Clocks differ a little and news travels late: keep the log in time order.
-                var at = _flights.Count;
-                while (at > 0 && _flights[at - 1].Timestamp > ev.Timestamp) at--;
-                _flights.Insert(at, ev);
+                var merged = _flights.Concat(events).OrderBy(e => e.Timestamp).TakeLast(MaxInMemoryEntries).ToArray();
+                _flights.Clear();
+                foreach (var ev in merged) _flights.Enqueue(ev);
             }
-            if (_flights.Count > MaxInMemoryEntries) _flights.RemoveRange(0, _flights.Count - MaxInMemoryEntries);
         }
         foreach (var ev in events) _telemetry.Record(ev);
     }
