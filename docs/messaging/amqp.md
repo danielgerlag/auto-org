@@ -67,6 +67,8 @@ rejected messages go to a dead-letter queue.
 On .NET, set `credit = 16` under an input to prefetch up to 16 deliveries.
 The default is 1. Admission remains sequential. The consumer logs transient
 disconnects and reconnects with exponential backoff from 1 to 30 seconds.
+Connection setup times out after 30 seconds. The client requests AMQP
+heartbeats and uses a 60-second idle timeout to detect silent peers.
 TLS authentication failures, authorization failures and incompatible
 settlement modes stop the consumer. Before the first successful connection,
 three unexplained handshake cancellations stop the consumer. Check that the

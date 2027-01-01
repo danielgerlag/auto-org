@@ -6,6 +6,7 @@ using System.Security.Authentication;
 using System.Text;
 using Amqp;
 using Amqp.Framing;
+using Amqp.Handler;
 using AutoOrg.Core;
 
 namespace AutoOrg.Messaging.Amqp;
@@ -19,7 +20,34 @@ public sealed class AmqpProviderFactory : IMessagingProviderFactory
     public IMessagingProvider Create(MessagingConnection connection, Action<string> warn)
     {
         var broker = Broker(connection);
-        return new AmqpProvider(token => new ConnectionFactory().CreateAsync(broker, token), warn);
+        return new AmqpProvider(token => ConnectAsync(broker, TimeSpan.FromSeconds(30), token), warn);
+    }
+
+    // AMQPNetLite's cancellation token alone does not interrupt a pending SASL read.
+    private sealed class Handshake(CancellationToken token) : IHandler, IDisposable
+    {
+        private CancellationTokenRegistration _abort;
+        public bool CanHandle(EventId id) => id == EventId.SocketConnect;
+        public void Handle(Event e) => _abort = token.Register(static s => ((Socket)s!).Dispose(), e.Context);
+        public void Dispose() => _abort.Dispose();
+    }
+
+    internal static async Task<Connection> ConnectAsync(Address broker, TimeSpan timeout, CancellationToken token)
+    {
+        var factory = new ConnectionFactory();
+        factory.AMQP.IdleTimeout = 60_000;
+        using var deadline = CancellationTokenSource.CreateLinkedTokenSource(token);
+        deadline.CancelAfter(timeout);
+        using var handshake = new Handshake(deadline.Token);
+        try
+        {
+            return await factory.CreateAsync(broker, deadline.Token, handshake);
+        }
+        catch (Exception ex) when (deadline.IsCancellationRequested)
+        {
+            token.ThrowIfCancellationRequested();
+            throw new TimeoutException("AMQP connection handshake timed out.", ex);
+        }
     }
 
     public void Validate(MessagingConnection connection, IEnumerable<MessagingInput> inputs, IEnumerable<MessagingOutput> outputs)

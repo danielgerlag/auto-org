@@ -11,6 +11,23 @@ public class AmqpTests
     private static IMessagingProviderFactory Factory =>
         MessagingProviders.Discover([typeof(AmqpProviderFactory).Assembly])["amqp"];
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task SilentPeerCannotBlockHandshakeOrShutdown(bool cancel)
+    {
+        using var listener = new System.Net.Sockets.TcpListener(System.Net.IPAddress.Loopback, 0);
+        listener.Start();
+        using var stop = new CancellationTokenSource();
+        var address = new Address($"amqp://guest:guest@{listener.LocalEndpoint}");
+        var pending = AmqpProviderFactory.ConnectAsync(address, TimeSpan.FromSeconds(cancel ? 30 : 2), stop.Token);
+        using var peer = await listener.AcceptTcpClientAsync().WaitAsync(TimeSpan.FromSeconds(5));
+        if (cancel) stop.Cancel();
+        var error = await Record.ExceptionAsync(() => pending.WaitAsync(TimeSpan.FromSeconds(8)));
+        if (cancel) Assert.IsAssignableFrom<OperationCanceledException>(error);
+        else Assert.Contains("handshake timed out", Assert.IsType<TimeoutException>(error).Message);
+    }
+
     [Fact]
     public void InvalidBrokerFailsBeforeOpeningConnection() =>
         Assert.Throws<OrgBindingsValidationException>(() => Factory.Create(new("bus", "amqp",
