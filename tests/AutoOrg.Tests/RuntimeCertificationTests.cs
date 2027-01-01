@@ -114,8 +114,8 @@ public sealed class RuntimeCertificationTests
         Assert.True(report.GetProperty("passed").GetBoolean());
         Assert.False(report.GetProperty("partial").GetBoolean());
         Assert.False(report.GetProperty("certified").GetBoolean());
-        Assert.Equal(19, report.GetProperty("passedChecks").GetInt32());
-        Assert.Equal(19, report.GetProperty("totalChecks").GetInt32());
+        Assert.Equal(21, report.GetProperty("passedChecks").GetInt32());
+        Assert.Equal(21, report.GetProperty("totalChecks").GetInt32());
         var exclusions = report.GetProperty("notApplicable").EnumerateArray().ToArray();
         Assert.Equal(3, exclusions.Length);
         Assert.All(exclusions, e => Assert.Contains("doesn't apply", e.GetString()));

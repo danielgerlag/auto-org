@@ -30,7 +30,7 @@ public sealed class OrleansCertificationFaultTests
     [InlineData("agents", "share-tool", "O7.1", "\"first\":[\"k: Two\"]")]
     [InlineData("agents", "swallow-error", "O7.2", "\"errors\":0")]
     [InlineData("budget", "free-tools", "O8.1", "\"A\",\"B\",\"C\"")]
-    [InlineData("retry", "long-window", "O9.1", "\"late\",\"late\"")]
+    [InlineData("retry", "long-window", "O9.1 O9.2", "\"late\",\"late\"")]
     public async Task Detects_a_broken_silo(string suite, string fault, string ids, string symptom)
     {
         await using var adapter = new BrokenSilo(fault);

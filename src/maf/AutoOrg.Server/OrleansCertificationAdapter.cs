@@ -50,10 +50,11 @@ internal partial class OrleansCertificationAdapter : IRuntimeTckAdapter
                 "policy" => await PolicyAsync(ct),
                 "decisions" => await DecisionsAsync(ct),
                 "limits" => await LimitsAsync(ct),
-                "hops" => await HopsAsync(ct),
+                "actor-hops" or "agent-hops" => await HopsAsync(op, ct),
                 "agents" => await AgentsAsync(ct),
                 "budget" => await BudgetAsync(ct),
                 "retry" => await RetryAsync(ct),
+                "reentrant" => await ReentrantAsync(ct),
                 _ => throw new ArgumentException($"Unknown Orleans probe: {op}")
             };
             return new(true, JsonSerializer.SerializeToNode(result)!.AsObject());

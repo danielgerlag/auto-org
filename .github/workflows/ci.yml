@@ -216,6 +216,7 @@ jobs:
           dotnet run --no-build -c Release --project src/core/AutoOrg.Cli -- certify --builtin dotnet
           PATH="$PWD/src/maf/AutoOrg.Server/bin/Release/net10.0:$PATH" dotnet run --no-build -c Release --project src/core/AutoOrg.Cli -- certify --builtin orleans
           dotnet test tests/AutoOrg.Tests -c Release --no-build --filter "Category=OrleansCertification" -- RunConfiguration.TreatNoTestsAsError=true
+          python scripts/test_orleans_certification_faults.py -v
 
       - name: Dry-run NuGet pack
         run: |

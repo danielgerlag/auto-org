@@ -7,7 +7,7 @@ namespace AutoOrg.Verify;
 /// <summary>The appliance returns observations, not verdicts. This is a grain profile, not the portable TCK.</summary>
 public static class OrleansCertificationHarness
 {
-    private sealed record Check(string Id, string Field, string Rule, object Expected);
+    private sealed record Check(string Id, string Field, string Rule, object Expected, string? Operation = null);
     private sealed record Probe(string Name, params Check[] Checks);
 
     private static readonly Probe[] Probes =
@@ -46,9 +46,9 @@ public static class OrleansCertificationHarness
                     calls = new[] { "A", "B", "C" }, hits = "1" })),
         new("hops",
             new("O6.1", "actors", "Grain-to-grain delivery stops at the configured hop",
-                new { turns = 3, dropped = new[] { "Left[K] dropped emit Ping -> Right at hop 3 (max_hops=2)" } }),
+                new { turns = 3, dropped = new[] { "Left[K] dropped emit Ping -> Right at hop 3 (max_hops=2)" } }, "actor-hops"),
             new("O6.2", "agents", "Agent-only delivery stops at the configured hop",
-                new { turns = 3, dropped = new[] { "Agent:Relay dropped emit Pass -> Mirror at hop 3 (max_hops=2)" } })),
+                new { turns = 3, dropped = new[] { "Agent:Relay dropped emit Pass -> Mirror at hop 3 (max_hops=2)" } }, "agent-hops")),
         new("agents",
             new("O7.1", "privateMemory", "Agents cannot read or overwrite a sibling's private memory",
                 new { first = new[] { "k: One" }, second = new[] { "k: Two" }, read = "MemoryAccessDeniedException", write = "MemoryAccessDeniedException" }),
@@ -62,7 +62,13 @@ public static class OrleansCertificationHarness
             new Check("O9.1", "window", "An irreversible call retries before 23 hours but not at the boundary",
                 new { calls = new[] { "early", "early", "late" },
                     keys = new[] { "Retry:Desk:early:early:1", "Retry:Desk:early:early:1", "Retry:Desk:late:late:1" },
-                    pending = 0, dead = new[] { "late" } }))
+                    pending = 0, dead = new[] { "late" } }),
+            new("O9.2", "external", "A tool-free emit cannot schedule another retry beyond 23 hours",
+                new { attempts = 2, scheduled = new[] { true }, pending = 0, dead = new[] { "emit:2" } })),
+        new("reentrant",
+            new Check("O10.1", "concurrent", "Concurrent copies of a suspended reentrant turn commit one set of effects",
+                new { winner = "Committed", resumed = "DuplicateIgnored", hits = "1", queued = new[] { "same" },
+                    outputs = new[] { "Done" }, pending = 0, dead = 0 }))
     ];
 
     public static async Task<CertificationReport> RunAsync(IRuntimeTckAdapter adapter, CancellationToken ct, string? filter = null)
@@ -70,38 +76,37 @@ public static class OrleansCertificationHarness
         var selected = Select(filter);
         var clock = Stopwatch.StartNew();
         var suites = new List<CertificationSuiteResult>();
-        string? unavailable = null;
+        bool restart = false;
         foreach (var (probe, index) in selected)
         {
             var checks = new List<CertificationCheckResult>();
-            ct.ThrowIfCancellationRequested();
-            TckResponse? response = null;
-            if (unavailable is null)
+            foreach (var operation in probe.Checks.GroupBy(c => c.Operation ?? probe.Name))
             {
+                ct.ThrowIfCancellationRequested();
+                TckResponse response;
                 try
                 {
-                    response = await adapter.InvokeAsync(probe.Name, new() { ["protocol"] = RuntimeCertificationHarness.ProtocolVersion }, ct);
+                    if (restart && adapter is StdioRuntimeTckAdapter process) process.Restart();
+                    restart = false;
+                    response = await adapter.InvokeAsync(operation.Key, new() { ["protocol"] = RuntimeCertificationHarness.ProtocolVersion }, ct);
                 }
                 catch (Exception ex) when (!ct.IsCancellationRequested)
                 {
                     var detail = await RuntimeCertificationHarness.FailureAsync(adapter, ex);
-                    checks.Add(new(probe.Checks[0].Id, probe.Checks[0].Rule, false, detail));
-                    unavailable = detail;
-                }
-            }
-            foreach (var check in probe.Checks.Skip(checks.Count))
-            {
-                if (response is null)
-                {
-                    checks.Add(new(check.Id, check.Rule, false, unavailable!, NotRun: true));
+                    restart = true;
+                    foreach (var check in operation)
+                        checks.Add(new(check.Id, check.Rule, false, detail, NotRun: check != operation.First()));
                     continue;
                 }
-                var actual = response.Result?[check.Field];
-                var expected = JsonSerializer.SerializeToNode(check.Expected);
-                bool passed = response.Ok && JsonNode.DeepEquals(expected, actual);
-                var observed = response.Ok ? actual?.ToJsonString() ?? $"missing {check.Field}" : response.Describe();
-                var detail = passed ? observed : $"Expected {expected!.ToJsonString()}, got {observed}";
-                checks.Add(new(check.Id, check.Rule, passed, detail));
+                foreach (var check in operation)
+                {
+                    var actual = response.Result?[check.Field];
+                    var expected = JsonSerializer.SerializeToNode(check.Expected);
+                    bool passed = response.Ok && JsonNode.DeepEquals(expected, actual);
+                    var observed = response.Ok ? actual?.ToJsonString() ?? $"missing {check.Field}" : response.Describe();
+                    var detail = passed ? observed : $"Expected {expected!.ToJsonString()}, got {observed}";
+                    checks.Add(new(check.Id, check.Rule, passed, detail));
+                }
             }
             suites.Add(new(index, probe.Name, probe.Name, checks.All(c => c.Passed), checks));
         }

@@ -2,6 +2,7 @@ using System.Net;
 using AutoOrg.Core;
 using AutoOrg.Runtime;
 using AutoOrg.Runtime.Maf;
+using AutoOrg.Runtime.Orleans;
 using Microsoft.Agents.AI;
 using Microsoft.Extensions.AI;
 
@@ -9,6 +10,49 @@ namespace AutoOrg.Server;
 
 internal partial class OrleansCertificationAdapter
 {
+    private async Task<object> ReentrantAsync(CancellationToken ct)
+    {
+        const string source = """
+            org Concurrent version "1.0.0"
+              msg Work(id: Id)
+              msg Done(id: Id)
+              readonly tool Lookup { peek(id: Id) -> Str }
+              reentrant actor Desk[id: Id] {
+                state { hits: Int = 0 }
+                on w: Work from Client {
+                  let hit = call Lookup.peek(w.id)
+                  hits = hits + 1
+                  emit Done(w.id) -> External
+                }
+              }
+            """;
+        var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var lookup = new Tool("Lookup", _ => entered.TrySetResult() ? release.Task : Task.CompletedTask);
+        await using var silo = await StartAsync(Build(source), ct, tools: [lookup]);
+        var grain = silo.Grains.GetGrain<IOrgReentrantActorGrain>("Desk::K");
+        var input = Input("Work", "same");
+        var suspended = grain.CommitEnvelopeAsync(input);
+        OrleansCommitResult interleaved;
+        try
+        {
+            await entered.Task.WaitAsync(TimeSpan.FromSeconds(8), ct);
+            interleaved = await grain.CommitEnvelopeAsync(input).WaitAsync(TimeSpan.FromSeconds(8), ct);
+        }
+        finally { release.TrySetResult(); }
+        var resumed = await suspended;
+        var state = await grain.InspectStateAsync();
+        await grain.FlushPendingOutboxAsync();
+        var drained = await grain.InspectStateAsync();
+        return new { concurrent = new
+        {
+            winner = interleaved.Outcome, resumed = resumed.Outcome, hits = state.FieldsJson["hits"],
+            queued = state.PendingOutbox.Select(i => i.TurnEnvelopeId).ToArray(),
+            outputs = silo.Engine.GetExternalOutputs().Select(o => o.MsgType).ToArray(),
+            pending = drained.PendingOutbox.Count, dead = drained.DeadOutbox.Count
+        } };
+    }
+
     private async Task<object> LimitsAsync(CancellationToken ct)
     {
         const string source = """
@@ -93,10 +137,13 @@ internal partial class OrleansCertificationAdapter
         const string source = """
             org Retry version "1.0.0"
               msg Work(id: Id)
+              msg Publish(id: Id)
+              msg Done(id: Id)
               irreversible tool Ledger { post(id: Id) -> Str }
               actor Desk[id: Id] {
                 state { started: Bool = false }
                 on w: Work from Client { started = true call Ledger.post(w.id) }
+                on p: Publish from Client { emit Done(p.id) -> External }
               }
             """;
         var time = new Clock();
@@ -113,8 +160,32 @@ internal partial class OrleansCertificationAdapter
             await grain.FlushPendingOutboxAsync();
         }
         var states = await Task.WhenAll(silo.Grain("early").InspectStateAsync(), silo.Grain("late").InspectStateAsync());
-        return new { window = new { calls = ledger.Calls.Select(c => c.Value), keys = ledger.Calls.Select(c => c.Key), pending = states.Sum(s => s.PendingOutbox.Count),
-            dead = states.SelectMany(s => s.DeadOutbox).Select(i => i.TurnEnvelopeId) } };
+        // No tool in this turn: only NextAttempt can prevent another retry past the window.
+        int attempts = 0;
+        silo.Engine.DeliverExternalOutput += (_, _) =>
+        {
+            Interlocked.Increment(ref attempts);
+            throw new IOException("output unavailable");
+        };
+        var publisher = silo.Grain("publish");
+        await publisher.CommitEnvelopeAsync(Input("Publish", "publish", "publish"));
+        async Task TryPublishAsync()
+        {
+            try { await publisher.FlushPendingOutboxAsync(); }
+            catch (IOException) { }
+        }
+        await TryPublishAsync();
+        var first = await publisher.InspectStateAsync();
+        time.Advance(TimeSpan.FromHours(23) - TimeSpan.FromTicks(1));
+        await TryPublishAsync();
+        var last = await publisher.InspectStateAsync();
+        return new
+        {
+            window = new { calls = ledger.Calls.Select(c => c.Value), keys = ledger.Calls.Select(c => c.Key), pending = states.Sum(s => s.PendingOutbox.Count),
+                dead = states.SelectMany(s => s.DeadOutbox).Select(i => i.TurnEnvelopeId) },
+            external = new { attempts, scheduled = first.PendingOutbox.Select(i => i.NextAttemptAtUtc.HasValue),
+                pending = last.PendingOutbox.Count, dead = last.DeadOutbox.Select(i => $"{i.Kind}:{i.Attempts}") }
+        };
     }
 
     private sealed class Client(Func<CancellationToken, Task> run) : IChatClient
@@ -157,12 +228,18 @@ internal partial class OrleansCertificationAdapter
     {
         "One" or "Two" => Call(tools, "private_write_scratch", new() { ["key"] = "k", ["value"] = agent }, token),
         "Worker" => throw new HttpRequestException("Rejected", null, HttpStatusCode.BadRequest),
-        "Relay" or "Mirror" => Call(tools, agent == "Relay" ? "emit_Pass_to_Mirror" : "emit_Pass_to_Relay",
-            new() { ["id"] = "K" }, token),
+        "Relay" or "Mirror" => PassAsync(agent, tools, token),
         _ => throw new NotSupportedException(agent)
     });
 
-    private async Task<object> HopsAsync(CancellationToken ct)
+    private static async Task PassAsync(string agent, IList<AITool> tools, CancellationToken ct)
+    {
+        // Keep an unbounded model cycle from exhausting the stack or memory before the process deadline.
+        await Task.Delay(10, ct);
+        await Call(tools, agent == "Relay" ? "emit_Pass_to_Mirror" : "emit_Pass_to_Relay", new() { ["id"] = "K" }, ct);
+    }
+
+    private async Task<object> HopsAsync(string op, CancellationToken ct)
     {
         const string source = """
             org Hops version "1.0.0"
@@ -184,14 +261,14 @@ internal partial class OrleansCertificationAdapter
         var engine = silo.Engine;
         string[] Dropped(string correlation) => engine.FlightLog.Where(e => e.CorrelationId == correlation && e.EventKind == "DELIVERY_MAX_HOPS_EXCEEDED")
             .Select(e => $"{e.Principal} {e.Detail}").ToArray();
-        await silo.Grain("K", "Left").ReceiveEnvelopeAsync(Input("Ping", "actors", actor: "Left"));
-        await UntilAsync(() => Task.FromResult(Dropped("actors").Length > 0), "actor hop limit");
-        await engine.SubmitExternalAsync("agents", "Client", "Relay", "Pass", new() { ["id"] = "K" }, "pass", ct);
-        return new
+        if (op == "actor-hops")
         {
-            actors = new { turns = engine.FlightLog.Count(e => e.EventKind == "ACTOR_TURN"), dropped = Dropped("actors") },
-            agents = new { turns = engine.FlightLog.Count(e => e.EventKind == "AGENT_RUN"), dropped = Dropped("agents") }
-        };
+            await silo.Grain("K", "Left").ReceiveEnvelopeAsync(Input("Ping", "actors", actor: "Left"));
+            await UntilAsync(() => Task.FromResult(Dropped("actors").Length > 0), "actor hop limit");
+            return new { actors = new { turns = engine.FlightLog.Count(e => e.EventKind == "ACTOR_TURN"), dropped = Dropped("actors") } };
+        }
+        await engine.SubmitExternalAsync("agents", "Client", "Relay", "Pass", new() { ["id"] = "K" }, "pass", ct);
+        return new { agents = new { turns = engine.FlightLog.Count(e => e.EventKind == "AGENT_RUN"), dropped = Dropped("agents") } };
     }
 
     private async Task<object> AgentsAsync(CancellationToken ct)
