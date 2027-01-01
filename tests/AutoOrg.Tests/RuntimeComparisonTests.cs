@@ -210,6 +210,14 @@ public sealed class RuntimeComparisonTests
             }
             static string[] Events(JsonNode? step) => step!["events"]!.AsArray().Select(e => e!["eventKind"]!.ToString()).ToArray();
             var hops = await Run(41);
+            var overlap = await Run(48, 77001);
+            var outputs = overlap[2]!["observations"]!.AsArray().Where(o => o!["kind"]!.ToString() == "output").ToList();
+            Assert.Equal(2, outputs.Count);
+            Assert.All(outputs, o => Assert.Equal("2", o!["payload"]!["n"]!.ToString()));
+            Assert.Contains("INVARIANT_VIOLATION", overlap[3]!["observations"]!.ToJsonString());
+            Assert.Contains("OUTBOX_IRREVERSIBLE_CALL", Events(overlap[4]));
+            Assert.Contains("EFFECT_VIOLATION", overlap[5]!["observations"]!.ToJsonString());
+            Assert.DoesNotContain("OUTBOX_IRREVERSIBLE_CALL", Events(overlap[5]));
             Assert.Equal(["AGENT_EMIT", "DELIVERY_MAX_HOPS_EXCEEDED", "AGENT_RUN"], Events(hops[0])[^3..]);
             var capped = ComparisonCase.Generate(42, 72);
             capped.Inputs["models"]!["local"] = new JsonArray(new JsonObject { ["inputTokens"] = 250001 });

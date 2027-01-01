@@ -36,6 +36,7 @@ internal sealed class AdvancedScenarios(Func<int, int> next)
         var run = new AdvancedScenarios(next);
         return slot switch
         {
+            0 => run.Overlap(),
             1 => run.Delivery(),
             3 => run.Roles(),
             5 => run.Memory(),
@@ -47,6 +48,48 @@ internal sealed class AdvancedScenarios(Func<int, int> next)
             15 => run.Budget(),
             _ => null
         };
+    }
+
+    private ComparisonCase Overlap()
+    {
+        var key = Pick("A", "B");
+        Script("tools", "Lookup.find", new { pause = "first", result = "slow" }, new { result = "fast" });
+        void Send(string type, object payload) => Step(new { op = "submit", envelope = new
+            { envelopeId = "e" + steps.Count.ToString(CultureInfo.InvariantCulture), correlationId = "C", sender = "Client", target = "Desk", msgType = type, payload } });
+        Send("Add", new { id = key, tag = Pick("left", "first") });
+        Send("Add", new { id = key, tag = Pick("right", "second") });
+        Step(new { op = "resume", name = "first" });
+        atomic[steps.Count - 1] = 0;
+        Send("SetValue", new { id = key, value = -1 - next(10) });
+        Submit(key: key);
+        Submit(key: key);
+        return Program($$"""
+            msg Add(id: Id, tag: Str)
+            msg SetValue(id: Id, value: Int)
+            msg Seen(id: Id, n: Int, result: Str)
+            readonly tool Lookup { find(id: Id) -> Str }
+            irreversible tool Audit { save(id: Id) -> Str }
+            actor Desk[id: Id] {
+              state { tags: Set<Str> = {} n: Int = 0 }
+              reentrant on a: Add from Client {
+                tags += a.tag
+                let found = call Lookup.find(id)
+                emit Seen(id, size(tags), found) -> {{Pick("Relay, External", "External, Relay")}}
+              }
+              on s: SetValue from Client { n = s.value }
+              on s: Start from Client { call Audit.save(id) }
+            }
+            stateless actor Relay {
+              on r: Seen from Desk { emit Seen(r.id, r.n, r.result) -> External }
+            }
+            verify V {
+              bounds { Id: {"{{key}}"} value: {0, 1} auto_domains: false max_world_inputs_per_key: 1 }
+              input Client: SetValue -> Desk
+              input Client: Start -> Desk
+              invariant Nonnegative: forall d in Desk: d.n >= 0
+              effect Audit.save from Desk { at_most_once Once by id }
+            }
+            """);
     }
 
     private ComparisonCase Delivery()

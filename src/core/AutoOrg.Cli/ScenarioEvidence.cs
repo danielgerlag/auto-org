@@ -634,7 +634,7 @@ internal static class ScenarioEvidence
                     if (mafVsLangGraph) NormalizeError(row);
                     if (row["type"]!.ToString() is "OrgSecurityViolationException" or "OrgContractViolationError")
                     {
-                        foreach (var code in new[] { "ENSURES_VIOLATION", "EVAL_ERROR" })
+                        foreach (var code in new[] { "ENSURES_VIOLATION", "EVAL_ERROR", "INVARIANT_VIOLATION", "EFFECT_VIOLATION" })
                             if (row["message"]!.ToString().Contains(code + ":", StringComparison.Ordinal))
                             {
                                 row["type"] = "contract";
@@ -735,16 +735,18 @@ internal static class ScenarioEvidence
             return actor["handlers"]!.AsArray().Single(h => h!["msgType"]!.ToString() == message.ToString())!["body"]!.AsArray();
         }
         bool submit = input["op"]!.ToString() == "submit";
-        // Generated pre-commit calls are the first statement. They are observed on
+        // Generated pre-commit calls follow at most unconditional assignments. They are observed on
         // entry even when the handler pauses or its postcondition rejects the result.
         if (submit && Flights("ACTOR_DEDUP") == 0)
         {
             var envelope = input["envelope"]!;
-            var first = Body(envelope["target"]!, envelope["msgType"]!).FirstOrDefault();
+            var first = Body(envelope["target"]!, envelope["msgType"]!).FirstOrDefault(s => s!["$type"]!.ToString() != "assign");
             if (first?["$type"]?.ToString() == "let_extern" && !observations.Any(o => o["kind"]!.ToString() == "extern"
                     && o["name"]!.ToString() == first["externName"]!.ToString()))
                 throw new InvalidDataException("Missing required extern invocation");
-            if (first?["$type"]?.ToString() == "let_call" && !observations.Any(o => o["kind"]!.ToString() == "tool"
+            if (first?["$type"]?.ToString() == "let_call"
+                && ir["tools"]!.AsArray().Single(t => t!["name"]!.ToString() == first["toolName"]!.ToString())!["effect"]!.ToString() != "ExternalIrreversible"
+                && !observations.Any(o => o["kind"]!.ToString() == "tool"
                     && o["tool"]!.ToString() == first["toolName"]!.ToString() && o["op"]!.ToString() == first["opName"]!.ToString()))
                 throw new InvalidDataException("Missing required tool invocation");
         }
@@ -769,6 +771,10 @@ internal static class ScenarioEvidence
         foreach (var write in writes)
         {
             var body = Body(write["actorName"]!, write["msgType"]!);
+            var targets = body.Where(s => s!["$type"]!.ToString() == "emit").SelectMany(s => s!["targets"]!.AsArray()).Select(t => t!.ToString());
+            var delivered = Rows(write["batch"]!.AsObject(), "effects").Where(e => e["kind"]!.ToString() == "emit");
+            if (!targets.SequenceEqual(delivered.Select(e => e["envelope"]!["target"]!.ToString())))
+                throw new InvalidDataException("Incomplete actor emit targets");
             foreach (var statement in body.Where(s => s!["$type"]!.ToString() == "let_decide"))
                 decisions.Add(($"Decision:{statement!["decisionName"]}", write["correlationId"]!.ToString()));
         }
