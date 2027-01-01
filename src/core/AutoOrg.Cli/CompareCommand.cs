@@ -84,8 +84,7 @@ internal static class CompareCommand
                     var folder = Directory.CreateTempSubdirectory($"aorg-{seed}-{index}-");
                     sample.Write(folder.FullName);
                     stdout.WriteLine($"Saved: {folder.FullName}");
-                    var reduced = await Shrink(sample, difference, Compare);
-                    reduced.Write(Path.Combine(folder.FullName, "reduced"));
+                    var reduced = await Shrink(sample, difference, Compare, Path.Combine(folder.FullName, "reduced"), stderr, ct);
                     stdout.WriteLine($"Reduced from {sample.Steps.Count} to {reduced.Steps.Count} steps.");
                     return 1;
                 }
@@ -102,19 +101,28 @@ internal static class CompareCommand
         }
     }
 
-    private static async Task<ComparisonCase> Shrink(ComparisonCase sample, ScenarioDifference failure,
-        Func<ComparisonCase, Task<ScenarioDifference?>> compare)
+    internal static async Task<ComparisonCase> Shrink(ComparisonCase sample, ScenarioDifference failure,
+        Func<ComparisonCase, Task<ScenarioDifference?>> compare, string folder, TextWriter stderr, CancellationToken ct)
     {
-        // Remove a whole pause/resume transaction or none of it; never strand a suspended turn.
-        for (int i = sample.Steps.Count - 1; i >= 0 && sample.Steps.Count > 1; i--)
+        try
         {
-            var candidate = sample with { Inputs = sample.Inputs.DeepClone().AsObject() };
-            int start = sample.AtomicRanges?.GetValueOrDefault(i, i) ?? i;
-            for (int j = i; j >= start; j--) candidate.Steps.RemoveAt(j);
-            i = start;
-            if (candidate.Steps.Count > 0 && await compare(candidate) is { } d && d with { Step = failure.Step } == failure)
-                sample = candidate;
+            // Remove a whole pause/resume transaction or none of it; never strand a suspended turn.
+            for (int i = sample.Steps.Count - 1; i >= 0 && sample.Steps.Count > 1; i--)
+            {
+                ct.ThrowIfCancellationRequested();
+                var candidate = sample with { Inputs = sample.Inputs.DeepClone().AsObject() };
+                int start = sample.AtomicRanges?.GetValueOrDefault(i, i) ?? i;
+                for (int j = i; j >= start; j--) candidate.Steps.RemoveAt(j);
+                i = start;
+                if (candidate.Steps.Count > 0 && await compare(candidate) is { } d && d with { Step = failure.Step } == failure)
+                    sample = candidate;
+            }
         }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            stderr.WriteLine($"Reduction stopped; keeping the last validated case: {ex.Message}");
+        }
+        finally { sample.Write(folder); }
         return sample;
     }
 }
