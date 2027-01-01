@@ -28,19 +28,23 @@ public static class MessagingMapper
         if (!Matches(input.Filter, source)) return null;
         var fields = input.Map?.ToDictionary(p => p.Key, p => Read(p.Value, source))
             ?? body as Dictionary<string, object?> ?? throw new FormatException("Unmapped input must be a JSON object.");
+        var correlation = input.CorrelationId == null ? message.Id : ReadText(input.CorrelationId, source);
+        if (string.IsNullOrWhiteSpace(correlation)) throw new FormatException("Empty correlation ID.");
+        return new(message.Id, correlation, input.Sender, input.Target, input.Message,
+            ValidatePayload(spec, declaration, fields));
+    }
+
+    /// <summary>Validate JSON field shapes before coercion and return the typed kernel payload.</summary>
+    public static Dictionary<string, object?> ValidatePayload(OrgSpec spec, MsgDecl declaration,
+        IReadOnlyDictionary<string, object?> fields)
+    {
         foreach (var key in fields.Keys)
             if (!declaration.Fields.Any(f => f.Name == key)) throw new FormatException($"Unknown field '{key}'.");
         foreach (var field in declaration.Fields)
             if (!Valid(spec, field.TypeName, fields.GetValueOrDefault(field.Name)))
-                throw new FormatException($"Invalid or missing {input.Message}.{field.Name} ({field.TypeName}).");
-        var correlation = input.CorrelationId == null ? message.Id : ReadText(input.CorrelationId, source);
-        if (string.IsNullOrWhiteSpace(correlation)) throw new FormatException("Empty correlation ID.");
-        try
-        {
-            return new(message.Id, correlation, input.Sender, input.Target, input.Message,
-                OrgValueTypes.CoercePayload(fields, declaration));
-        }
-        catch (OrgValueTypeException ex) { throw new FormatException($"Invalid payload for '{input.Message}'.", ex); }
+                throw new FormatException($"Invalid or missing {declaration.Name}.{field.Name} ({field.TypeName}).");
+        try { return OrgValueTypes.CoercePayload(fields, declaration); }
+        catch (OrgValueTypeException ex) { throw new FormatException($"Invalid payload for '{declaration.Name}'.", ex); }
     }
 
     public static BrokerMessage? MapOutput(MessagingOutput output, OrgEnvelope envelope)
@@ -78,6 +82,7 @@ public static class MessagingMapper
 
     private static bool Valid(OrgSpec spec, string typeName, object? value)
     {
+        if (value is JsonElement json) value = OrgValueTypes.FromJson(json);
         var type = OrgFile.UnwrapOptionalType(typeName);
         if (value == null) return type != typeName;
         if ((type.StartsWith("List<", StringComparison.Ordinal) || type.StartsWith("Set<", StringComparison.Ordinal)) && type.EndsWith('>'))

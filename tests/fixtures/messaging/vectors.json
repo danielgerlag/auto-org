@@ -1,0 +1,29 @@
+{
+  "aorg": "org Sensors version \"1.0.0\"\nmsg Reading(id: Id, count: Int, live: Bool, rate: Float, origin: Str)\nstateless actor Meter {\n  on r: Reading from Client { emit Reading(r.id, r.count, r.live, r.rate, r.origin) -> External }\n}\n",
+  "ir": {
+    "messages": [{"name":"Reading","fields":[{"name":"id","typeName":"Id"},{"name":"count","typeName":"Int"},{"name":"live","typeName":"Bool"},{"name":"rate","typeName":"Float"},{"name":"origin","typeName":"Str"}]}],
+    "actors": [{"name":"Meter","handlers":[{"msgType":"Reading","allowedSources":["Client"]}]}]
+  },
+  "body": {"values":[{"count":"42"}],"ignored":99},
+  "headers": {"kind":"reading","trace.id":"request-1","private":"not-forwarded"},
+  "payload": {"id":"stable-1","count":42,"rate":1.5,"live":false,"origin":"sensor"},
+  "output": {"data":{"total":42,"rate":1.5,"source":"sensor"},"type":"summary"},
+  "outputHeaders": {"trace.id":"request-1","version":"1","total":"42"},
+  "invalidBodies": ["{", "{}", "{\"values\":[{\"count\":2147483648}]}", "{\"values\":[{\"count\":true}]}", "{\"values\":[{\"count\":1.2}]}", "{\"values\":[{\"count\":null}]}", "{\"values\":[{\"count\":1,\"count\":2}]}"],
+  "invalidEdits": [
+    ["provider = \"test\"", "provider = false"],
+    ["connection = \"bus\"", "connection = \"missing\""],
+    ["sender = \"Client\"", "sender = \"Meter\""],
+    ["sender = \"Client\"", "sender = \"Unauthorized\""],
+    ["target = \"Meter\"", "target = \"External\""],
+    ["message = \"Reading\"", "message = \"Wrong\""],
+    ["id = \"metadata.id\"", "unknown = \"metadata.id\""],
+    ["convert = \"int\"", "convert = \"invalid\""],
+    ["headers.kind", "payload.kind"],
+    ["payload.count", "payload.missing"],
+    ["\"data.total\"", "data"],
+    ["\"data.total\"", "data.total"],
+    ["[outputs.write.headers]", "[outputs.write.unknown]"],
+    ["[inputs.read.map]", "[inputs.orphan.map]"]
+  ]
+}
