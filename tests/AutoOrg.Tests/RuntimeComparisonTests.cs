@@ -39,6 +39,29 @@ public sealed class RuntimeComparisonTests
                 Assert.Null(ScenarioEvidence.Compare(request, result, result, sample.Sidecars != null));
                 var copy = new TckResponse(true, result.Result!.DeepClone().AsObject());
                 var steps = copy.Result!["steps"]!.AsArray();
+                if (index is 72 or 97)
+                {
+                    var missing = new TckResponse(true, result.Result.DeepClone().AsObject());
+                    foreach (var step in missing.Result!["steps"]!.AsArray())
+                    {
+                        var events = step!["events"]!.AsArray();
+                        step["escalations"]!.AsArray().Clear();
+                        if (index == 72)
+                        {
+                            foreach (var flight in events.Where(e => e!["eventKind"]!.ToString() == "MAX_TURNS_ESCALATE").ToList())
+                                events.Remove(flight);
+                            continue;
+                        }
+                        var observations = step["observations"]!.AsArray();
+                        foreach (var row in observations.ToList())
+                            if (row!["kind"]!.ToString() == "commit") row["batch"] = null;
+                            else observations.Remove(row);
+                        foreach (var actor in step["actors"]!.AsArray()) actor!["pending_batches"]!.AsArray().Clear();
+                        foreach (var flight in events.Where(e => e!["eventKind"]!.ToString() is not ("ACTOR_TURN" or "EXTERNAL_IN")).ToList())
+                            events.Remove(flight);
+                    }
+                    Assert.Throws<InvalidDataException>(() => ScenarioEvidence.Compare(request, missing, missing));
+                }
                 if (index is 43 or 46 or 51)
                 {
                     var missing = new TckResponse(true, result.Result.DeepClone().AsObject());

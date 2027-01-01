@@ -66,7 +66,7 @@ internal static class ScenarioEvidence
                         throw new InvalidDataException("Wrong virtual clock");
                     CheckHistory(request, step, positions, history);
                     CheckPrivateWrites(step, privateWrites);
-                    CheckEscalations(step, escalations);
+                    CheckEscalations(step, ir, escalations);
                     CheckFailures(step, attempts);
                     if (!ir["actors"]!.AsArray().Any(a => a!["isStateless"]!.GetValue<bool>()))
                         CheckDeliveries(step, ir, input, external, tools, roles, i == 0 ? null : copy[i - 1]!.AsObject());
@@ -104,14 +104,26 @@ internal static class ScenarioEvidence
         }
     }
 
-    private static void CheckEscalations(JsonObject step, List<string> expected)
+    private static void CheckEscalations(JsonObject step, JsonNode ir, List<string> expected)
     {
+        var required = new List<string>();
         foreach (var flight in Rows(step, "events"))
         {
             var correlation = flight["correlationId"]!.ToString();
             string escalation;
             switch (flight["eventKind"]!.ToString())
             {
+                case "AGENT_RUN":
+                    var agent = ir["agents"]!.AsArray().Single(a => flight["principal"]!.ToString()
+                        .StartsWith($"Agent:{a!["name"]}(", StringComparison.Ordinal))!;
+                    var run = flight["detail"]!.ToString();
+                    var cap = run.IndexOf(", cap=", StringComparison.Ordinal);
+                    if (cap >= 0 || agent["emits"]!.AsArray().Count > 0 && run.Contains("emitted=False", StringComparison.Ordinal))
+                    {
+                        var reason = cap >= 0 ? run[(cap + 6)..^1] : "AgentDidNotEmit";
+                        required.Add($"{agent["escalatesToRole"]}:{correlation}:{reason}");
+                    }
+                    continue;
                 case "MAX_TURNS_ESCALATE": case "AGENT_ERROR_ESCALATE":
                     const string prefix = "Deterministic harness escalation (";
                     var detail = flight["detail"]!.ToString();
@@ -119,6 +131,8 @@ internal static class ScenarioEvidence
                     if (!detail.StartsWith(prefix, StringComparison.Ordinal) || end <= prefix.Length)
                         throw new InvalidDataException("Missing harness escalation reason");
                     escalation = $"{detail[(end + 5)..]}:{correlation}:{detail[prefix.Length..end]}";
+                    if (flight["eventKind"]!.ToString() == "MAX_TURNS_ESCALATE" && !required.Remove(escalation))
+                        throw new InvalidDataException("Unexpected turn escalation");
                     break;
                 case "BUDGET_EXCEEDED":
                     var budget = Rows(step, "budgets").Single(b => b["correlationId"]!.ToString() == correlation);
@@ -130,7 +144,7 @@ internal static class ScenarioEvidence
             }
             if (!expected.Contains(escalation)) expected.Add(escalation);
         }
-        if (!expected.SequenceEqual(step["escalations"]!.AsArray().Select(e => e!.ToString())))
+        if (required.Count != 0 || !expected.SequenceEqual(step["escalations"]!.AsArray().Select(e => e!.ToString())))
             throw new InvalidDataException("Escalations disagree with governance flights");
     }
 
@@ -157,6 +171,7 @@ internal static class ScenarioEvidence
         var observations = Rows(step, "observations").ToList();
         var events = Rows(step, "events").ToList();
         var commits = observations.Where(o => o["kind"]!.ToString() == "commit").ToList();
+        foreach (var commit in commits) CheckEffects(commit, ir);
         var outputs = observations.Where(o => o["kind"]!.ToString() == "output").ToList();
         var effects = commits.Where(c => c["batch"] != null).SelectMany(c => Rows(c["batch"]!.AsObject(), "effects")).ToList();
         var outstanding = Rows(step, "actors").SelectMany(a => Rows(a, "pending_batches"))
@@ -237,6 +252,29 @@ internal static class ScenarioEvidence
                     && !events.Any(e => e["eventKind"]!.ToString() == "ACTOR_GUARD_BLOCK" && e["principal"]!.ToString() == $"{actor}[{key}]"))
                 throw new InvalidDataException($"Missing role reply outcome for {actor}[{key}]");
         }
+    }
+
+    private static void CheckEffects(JsonObject commit, JsonNode ir)
+    {
+        // Advanced handlers have straight-line effects after any guard, one target per emit and only irreversible tools.
+        var actor = ir["actors"]!.AsArray().Single(a => a!["name"]!.ToString() == commit["actorName"]!.ToString())!;
+        var handler = actor["handlers"]!.AsArray().Single(h => h!["msgType"]!.ToString() == commit["msgType"]!.ToString())!;
+        var expected = handler["body"]!.AsArray().Select(s => s!["$type"]!.ToString() switch
+        {
+            "let_call" => $"tool:{s["toolName"]}.{s["opName"]}",
+            "emit" => $"emit:{s["msgType"]}:{s["targets"]![0]}",
+            "assign_role_task" => $"role:{s["taskName"]}",
+            "append_memory" or "curate_memory" => $"{s["$type"]}:{s["memoryName"]}",
+            _ => null
+        }).Where(e => e != null);
+        var actual = commit["batch"]?["effects"]?.AsArray().Select(e => e!["kind"]!.ToString() switch
+        {
+            "invoke_tool" => $"tool:{e["tool_name"]}.{e["op_name"]}",
+            "emit" => $"emit:{e["envelope"]!["msg_type"]}:{e["envelope"]!["target"]}",
+            "assign_role_task" => $"role:{e["task_name"]}",
+            _ => $"{e["kind"]}:{e["memory_name"]}"
+        }) ?? [];
+        if (!expected.SequenceEqual(actual)) throw new InvalidDataException("Incomplete committed effects");
     }
 
     private static void CheckSharedMemory(JsonObject step, JsonNode input, JsonObject? previous,
