@@ -1,8 +1,13 @@
 # autoorg-messaging-kafka
 
 Install `autoorg-messaging-kafka` to expose the `kafka` factory through the
-`autoorg.messaging` entry point. Example bindings for a plaintext broker
-(adapt message and actor names to your spec):
+`autoorg.messaging` entry point. The TOML below requires a messaging-aware
+`autoorg-core` bindings loader and a host that runs those bindings. Installation
+alone does not start consumers. For direct use, call
+`discover_provider("kafka").create(connection)` from `autoorg_core.messaging`
+with the parsed connection.
+
+Example bindings for a plaintext broker (adapt message and actor names to your spec):
 
 ```toml
 [messaging.bus]

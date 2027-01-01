@@ -5,6 +5,11 @@ Reference `AutoOrg.Messaging.Kafka` and register `new KafkaProviderFactory()` fr
 with `dotnet publish src/messaging/AutoOrg.Messaging.Kafka -c Release -f net10.0`
 and deploy the complete portable publish directory, including `runtimes/`, not just the DLL.
 
+The TOML below requires a messaging-aware AutoOrg.Core bindings loader and a host
+that runs those bindings. Installing the package alone does not start consumers.
+For direct use, create the provider with `new KafkaProviderFactory().Create(connection)`
+and call `RunAsync` and `SendAsync` with the parsed input and output.
+
 Example bindings for a plaintext broker (adapt message and actor names to your spec):
 
 ```toml
