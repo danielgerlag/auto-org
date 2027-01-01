@@ -1,0 +1,8 @@
+{
+  "mcpServers": {
+    "aorg": {
+      "command": "./launcher/aorg-mcp",
+      "cwd": "${PLUGIN_ROOT}"
+    }
+  }
+}

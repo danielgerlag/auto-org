@@ -1,0 +1,20 @@
+{
+  "name": "auto-org",
+  "displayName": "auto-org",
+  "version": "0.1.0-preview.13",
+  "description": "Create, watch and steer organizations of AI agents and people whose rules are verified before anything runs.",
+  "author": {
+    "name": "Daniel Gerlag",
+    "url": "https://github.com/danielgerlag"
+  },
+  "homepage": "https://auto-org.io/",
+  "repository": "https://github.com/danielgerlag/auto-org",
+  "license": "MIT",
+  "keywords": [
+    "ai-agents",
+    "workflow",
+    "approvals",
+    "automation",
+    "formal-verification"
+  ]
+}

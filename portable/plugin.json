@@ -1,0 +1,43 @@
+{
+  "$schema": "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json",
+  "name": "auto-org",
+  "version": "0.1.0-preview.13",
+  "description": "Create, watch and steer organizations of AI agents and people whose rules are verified before anything runs.",
+  "author": {
+    "name": "Daniel Gerlag",
+    "url": "https://github.com/danielgerlag"
+  },
+  "homepage": "https://auto-org.io/",
+  "repository": "https://github.com/danielgerlag/auto-org",
+  "license": "MIT",
+  "keywords": [
+    "ai-agents",
+    "workflow",
+    "approvals",
+    "automation",
+    "formal-verification"
+  ],
+  "extensions": {
+    "com.openai": {
+      "interface": {
+        "displayName": "auto-org",
+        "shortDescription": "Create, watch and steer organizations of AI agents and people whose rules are verified before anything runs.",
+        "longDescription": "auto-org turns a plain-language request into an organization of AI agents, deterministic steps and human approvals. The design is checked by a formal verifier before it runs, new organizations start as drafts with mock tools, and approvals always stay with you. Organizations run in a local background host, so they keep working after the chat closes.",
+        "developerName": "Daniel Gerlag",
+        "category": "Productivity",
+        "capabilities": [
+          "Read",
+          "Write"
+        ],
+        "websiteURL": "https://auto-org.io/",
+        "defaultPrompt": [
+          "Set up an organization for a process I describe, and show me its map",
+          "How are my organizations doing?",
+          "What is waiting for my approval?"
+        ],
+        "composerIcon": "./assets/icon.png",
+        "logo": "./assets/icon.png"
+      }
+    }
+  }
+}
