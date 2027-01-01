@@ -3,6 +3,18 @@ import { defineConfig } from 'vitepress'
 // Imported (not read from disk) so the dev server restarts when the grammar changes.
 import rawAorgGrammar from '../../editors/vscode-aorg/syntaxes/aorg.tmLanguage.json'
 
+const messagingPages = [
+  { text: 'Overview', link: '/messaging/overview' },
+  { text: 'Process orders with Kafka', link: '/messaging/getting-started' },
+  { text: 'Message mappings', link: '/messaging' },
+  { text: 'Kafka', link: '/messaging/kafka' },
+  { text: 'AMQP 1.0', link: '/messaging/amqp' },
+  { text: 'AWS SQS and SNS', link: '/messaging/aws' },
+  { text: 'Azure Storage Queues', link: '/messaging/azure-storage' },
+  { text: 'Scaling and reliability', link: '/messaging/scaling' },
+  { text: 'Build a provider', link: '/messaging/providers' }
+]
+
 const aorgLanguage = {
   ...rawAorgGrammar,
   name: 'aorg',
@@ -188,7 +200,7 @@ export default defineConfig({
               { text: 'Enterprise-Scale Composition', link: '/enterprise-scale' },
               { text: 'Testing & Simulation', link: '/testing' },
               { text: 'Runtimes Overview', link: '/runtimes' },
-              { text: 'Broker Message Mappings', link: '/messaging' },
+              { text: 'Messaging', link: '/messaging/overview' },
               { text: 'Runtime Target Spec', link: '/runtime-target-spec' },
               { text: 'CLI & Authoring Skills', link: '/cli' }
             ]
@@ -396,7 +408,7 @@ export default defineConfig({
             ]
           },
           { text: 'Runtimes Overview', link: '/runtimes' },
-          { text: 'Broker Message Mappings', link: '/messaging' },
+          { text: 'Messaging', collapsed: true, items: messagingPages },
           { text: 'Runtime Target Spec', link: '/runtime-target-spec' },
           { text: 'CLI & Authoring Skills', link: '/cli' }
         ]

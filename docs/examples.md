@@ -7,6 +7,8 @@ description: Full dual-runtime .NET and Python applications, dedicated walkthrou
 
 ## Walkthroughs
 
+- **[Event-driven orders](/messaging/getting-started):** Map JSON and headers, run a stateful actor, and inspect its reply on a local broker. Try the same bundle with `aorg-server`, .NET, or Python.
+
 - **[Verification playground](/#try-it):** In-browser refund desk (`examples/RefundPlayground/`): send a fallible agent a $10,000 request, break the approval gate, and read the verifier's counterexample. No install.
 - **[6-Level Learning Curve](/learning-curve):** Progressive specs (`examples/learning-curve/`) from a 45-line zero-LLM actor to DACI protocols and taint walls.
 - **[Live Treasury Bank](/live-treasury-bank):** Standalone Python bank UI + `/mcp` server wired to vanilla `aorg-server` with capability-jailed MCP tools and a `FinanceController` approval gate.

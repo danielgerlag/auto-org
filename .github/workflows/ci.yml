@@ -19,6 +19,7 @@ jobs:
       persistence_tla: ${{ steps.scope.outputs.persistence_tla }}
       dotnet: ${{ steps.scope.outputs.dotnet }}
       dotnet_examples: ${{ steps.scope.outputs.dotnet_examples }}
+      messaging: ${{ steps.scope.outputs.messaging }}
       microsaas_macos: ${{ steps.scope.outputs.microsaas_macos }}
       python: ${{ steps.scope.outputs.python }}
       snippets: ${{ steps.scope.outputs.snippets }}
@@ -248,9 +249,36 @@ jobs:
           ls -la dist-nuget
 
       - name: Check portable server plugins
-        run: |
-          python -m unittest discover -s scripts -p 'test_package_server_plugin.py' -v
-          bash scripts/package_server_plugins.sh 0.0.0-ci
+        run: python -m unittest discover -s scripts -p 'test_package_server_plugin.py' -v
+
+      - name: Package plugins when standalone builds are out of scope
+        if: needs.changes.outputs.binaries != 'true'
+        run: bash scripts/package_server_plugins.sh 0.0.0-ci
+
+  messaging-orders:
+    needs: changes
+    if: needs.changes.outputs.messaging == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        broker: [kafka, amqp, aws, azure-storage]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: "10.0.x"
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install the local Python host and broker client
+        run: python -m pip install -e src/python/autoorg-core -e src/langgraph -e "src/python/autoorg-messaging-${{ matrix.broker }}"
+      - name: Test offline mappings and all three hosts
+        run: python examples/EventDrivenOrders/run.py "${{ matrix.broker }}" all
+      - name: Check failover and replay with a shared PostgreSQL inbox
+        if: matrix.broker == 'kafka'
+        run: python examples/EventDrivenOrders/run.py kafka scale
 
   dotnet-examples:
     needs: changes
@@ -466,6 +494,26 @@ jobs:
           if [ "${{ matrix.smoke }}" = "true" ]; then SMOKE_ARG="--smoke-test"; fi
           bash scripts/publish_binaries.sh "${{ matrix.rid }}" "$BASE_VER" dist-binaries $SMOKE_ARG
 
+      - name: Verify plugins with the standalone server
+        if: matrix.rid == 'linux-x64'
+        run: |
+          tar -xzf dist-binaries/aorg-server-linux-x64.tar.gz -C "$RUNNER_TEMP"
+          VERSION=$("$RUNNER_TEMP/aorg-server" --version | awk '{print $2}')
+          bash scripts/package_server_plugins.sh "$VERSION"
+          (cd dist-release && sha256sum aorg-plugin-*.zip > SHA256SUMS.txt)
+          python scripts/check_installed_plugins.py --server "$RUNNER_TEMP/aorg-server" --artifacts dist-release
+
+      - name: Upload portable plugins for installer tests
+        if: matrix.rid == 'linux-x64'
+        uses: actions/upload-artifact@v4
+        with:
+          name: server-plugins
+          path: |
+            dist-release/aorg-plugin-*.zip
+            dist-release/SHA256SUMS.txt
+          retention-days: 14
+          if-no-files-found: error
+
       - name: Upload CI binary artifacts (${{ matrix.rid }})
         uses: actions/upload-artifact@v4
         with:
@@ -651,6 +699,7 @@ jobs:
       - persistence-tla
       - dotnet-and-tla
       - dotnet-examples
+      - messaging-orders
       - microsaas-macos
       - python-langgraph
       - documentation-snippets

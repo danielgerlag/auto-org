@@ -1,0 +1,47 @@
+[actors]
+backend = "json_dir"
+path = "./state"
+
+[ingress]
+inbox = "on"
+
+[messaging.bus]
+provider = "kafka"
+bootstrap_servers = "localhost:9092"
+
+[inputs.orders]
+connection = "bus"
+topic = "orders"
+group_id = "order-managers"
+message = "OrderReceived"
+target = "OrderManager"
+sender = "Client"
+
+[inputs.orders.map]
+order_id = "body.order.id"
+amount = { path = "body.order.amount", convert = "int" }
+trace = "headers.trace-id"
+
+[outputs.confirmed]
+connection = "bus"
+topic = "confirmed"
+message = "OrderConfirmed"
+
+[outputs.confirmed.body]
+"order.id" = "payload.order_id"
+status = { literal = "confirmed" }
+
+[outputs.confirmed.headers]
+trace-id = "payload.trace"
+
+[outputs.rejected]
+connection = "bus"
+topic = "rejected"
+message = "OrderRejected"
+
+[outputs.rejected.body]
+"order.id" = "payload.order_id"
+status = { literal = "rejected" }
+
+[outputs.rejected.headers]
+trace-id = "payload.trace"

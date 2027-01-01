@@ -1,0 +1,17 @@
+name: Test installed messaging plugins
+description: Exercise the installed server with plugins from its release or the validated PR run.
+inputs:
+  pr-run-id:
+    description: Source CI run ID, empty for package manager releases
+    required: true
+runs:
+  using: composite
+  steps:
+    - if: inputs.pr-run-id != ''
+      shell: bash
+      run: python scripts/check_installed_plugins.py --artifacts dist-pr-plugins
+    - if: inputs.pr-run-id == ''
+      shell: bash
+      env:
+        GH_TOKEN: ${{ github.token }}
+      run: python scripts/check_installed_plugins.py

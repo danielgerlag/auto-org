@@ -1,0 +1,46 @@
+[actors]
+backend = "json_dir"
+path = "./state"
+
+[ingress]
+inbox = "on"
+
+[messaging.bus]
+provider = "amqp"
+url = "amqp://artemis:artemis@127.0.0.1:15672"
+
+[inputs.orders]
+connection = "bus"
+address = "orders"
+message = "OrderReceived"
+target = "OrderManager"
+sender = "Client"
+
+[inputs.orders.map]
+order_id = "body.order.id"
+amount = { path = "body.order.amount", convert = "int" }
+trace = "headers.trace-id"
+
+[outputs.confirmed]
+connection = "bus"
+address = "confirmed"
+message = "OrderConfirmed"
+
+[outputs.confirmed.body]
+"order.id" = "payload.order_id"
+status = { literal = "confirmed" }
+
+[outputs.confirmed.headers]
+trace-id = "payload.trace"
+
+[outputs.rejected]
+connection = "bus"
+address = "rejected"
+message = "OrderRejected"
+
+[outputs.rejected.body]
+"order.id" = "payload.order_id"
+status = { literal = "rejected" }
+
+[outputs.rejected.headers]
+trace-id = "payload.trace"
