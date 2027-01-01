@@ -104,6 +104,8 @@ def test_settlement_only_after_durable_admission_and_shared_http_inbox(tmp_path,
         assert provider.admit(msg) == Decision.ACCEPT
         entry = inbox.store.get(inbox.scope, identity)
         assert entry.envelope.correlation_id == msg.id
+        assert entry.admission.body_sha256 == "ab3e3151a0a72a9939165fb8fbf4cced53ee7f315cfff1aecf8008e54b544af8"
+        assert provider.admit(replace(msg, body=b'{"amount_usd":3,"order_id":"A"}')) == Decision.ACCEPT
         assert provider.admit(msg) == Decision.ACCEPT
         assert provider.admit(replace(msg, body=b'{"order_id":"B","amount_usd":3}')) == Decision.REJECT
         assert inbox.wait_for_terminal(identity, 5).outputs_complete

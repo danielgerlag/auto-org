@@ -1,4 +1,3 @@
-using System.Text.Json;
 using AutoOrg.Core;
 
 namespace AutoOrg.Runtime;
@@ -80,7 +79,7 @@ public sealed class MessagingHost : IAsyncDisposable
             if (envelope is null) return AdmissionDisposition.Accept;
             var id = "mb_" + InboxEntryCodec.Sha256Hex(IngressLane.EncodeLengthPrefixed(spec.Name, input.Connection, input.Name, message.Id));
             envelope = envelope with { EnvelopeId = id, RootEnvelopeId = id };
-            var hash = InboxEntryCodec.Sha256Hex(JsonSerializer.SerializeToUtf8Bytes(envelope));
+            var hash = InboxEntryCodec.EnvelopeSha256(envelope);
             await inbox.AdmitAsync(new IngressSubmission(envelope, hash, inbox.PodId, $"messaging:{input.Name}", "async"), ct)
                 .ConfigureAwait(false);
             return AdmissionDisposition.Accept;

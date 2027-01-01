@@ -92,6 +92,61 @@ public sealed class MessagingHostTests : IDisposable
         MessagingHost.OpenAsync(_bundle.Spec, config.Messaging!, new Dictionary<string, IMessagingProviderFactory> { ["fixture"] = factory });
 
     [Fact]
+    public async Task TwoConsumersShareOneAdmissionWithPythonCompatibleIdentity()
+    {
+        const string source = """
+            org PersistPyTest version "1.0"
+            msg PayOrder(order_id: Id, amount_usd: Int)
+            actor OrderActor[order_id: Id] {
+              state { amount = 0 }
+              on p: PayOrder from Client { amount = p.amount_usd }
+            }
+            """;
+        var bundle = OrgBundle.Build(AorgParser.Parse(source), source, new ProofAttestation("dev_bfs", true, 1, 1, [], "test"));
+        var config = OrgRuntimeConfig.FromParsed(OrgBindingsLoader.Parse("""
+            [messaging.main]
+            provider = "fixture"
+            [inputs.orders]
+            connection = "main"
+            message = "PayOrder"
+            target = "OrderActor"
+            sender = "Client"
+            """), bundle.Spec, null);
+        var documents = new InMemoryInboxDocumentStore();
+        var a = new Factory();
+        var b = new Factory();
+        Task<MessagingHost> Consumer(Factory factory) => MessagingHost.OpenAsync(bundle.Spec, config.Messaging!,
+            new Dictionary<string, IMessagingProviderFactory> { ["fixture"] = factory });
+        await using var first = await Consumer(a);
+        await using var second = await Consumer(b);
+        await using var one = new OrgFabricEngine(first, bundle, ProofPolicy.DevBfs, config, [], new AutoRespondRoleTaskHandler());
+        await using var two = new OrgFabricEngine(second, bundle, ProofPolicy.DevBfs, config, [], new AutoRespondRoleTaskHandler());
+        await using var left = new IngressInbox(one, new DocumentInboxStore(documents), null, podId: "a");
+        await using var right = new IngressInbox(two, new DocumentInboxStore(documents), null, podId: "b");
+        left.Dispatcher.Paused = right.Dispatcher.Paused = true;
+        using var stop = new CancellationTokenSource();
+        var consumers = Task.WhenAll(first.RunAsync(left, stop.Token), second.RunAsync(right, stop.Token));
+        Task<AdmissionDisposition> Send(Factory consumer, string body) => consumer.Instance.Admit(
+            new BrokerMessage("é;3", Encoding.UTF8.GetBytes(body), new Dictionary<string, string>(), new Dictionary<string, string>()), stop.Token);
+        try
+        {
+            var results = await Task.WhenAll(
+                Send(a, """{"order_id":"A","amount_usd":3}"""),
+                Send(b, """{"amount_usd":3,"order_id":"A"}"""));
+            Assert.All(results, result => Assert.Equal(AdmissionDisposition.Accept, result));
+            Assert.Equal(AdmissionDisposition.Reject, await Send(b, """{"amount_usd":4,"order_id":"A"}"""));
+            var entry = Assert.Single((await right.Store.ListAsync(right.Scope, null, null, 10)).Entries);
+            Assert.Equal("mb_ed907a126e3acc9087459828b2e261583f795455db598fbeb0a208d845048a60", entry.EnvelopeId);
+            Assert.Equal("ab3e3151a0a72a9939165fb8fbf4cced53ee7f315cfff1aecf8008e54b544af8", entry.Admission.BodySha256);
+        }
+        finally
+        {
+            stop.Cancel();
+            await consumers;
+        }
+    }
+
+    [Fact]
     public async Task AdmissionSettlesOnlyAfterDurableWriteAndDeduplicatesAcrossRestart()
     {
         var config = Config;

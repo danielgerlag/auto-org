@@ -2,9 +2,8 @@
 from __future__ import annotations
 
 from contextlib import ExitStack
-from dataclasses import asdict, replace
+from dataclasses import replace
 from functools import partial
-import json
 import logging
 from threading import Condition, Event, Thread
 from typing import Any
@@ -14,11 +13,12 @@ from .bindings import OrgBindingsValidationError
 from .effects import _statements
 from .ingress_inbox import (
     IngressInbox, IngressRejectedError, IngressSubmission, acquire_shared_inbox, encode_length_prefixed,
-    recover_outboxes_until_stopped, release_shared_inbox, sha256_hex,
+    envelope_to_dict, recover_outboxes_until_stopped, release_shared_inbox, sha256_hex,
 )
 from .kernel import OrgEnvelope
 from .messaging import AdmissionDisposition, BrokerMessage, MessagingInput, MessagingProvider
 from .outbox_retry import TemporaryFailure
+from .proof import canonical_sha256
 from .value_types import to_json_value
 
 _log = logging.getLogger(__name__)
@@ -105,13 +105,13 @@ class MessagingHost:
             identity = encode_length_prefixed(self.engine.org_name, source.connection, source.name, message.id)
             envelope_id = "mb_" + sha256_hex(identity)
             envelope = replace(envelope, envelope_id=envelope_id, root_envelope_id=envelope_id)
-            body = json.dumps(to_json_value(asdict(envelope)), sort_keys=True, separators=(",", ":"), allow_nan=False)
+            digest = canonical_sha256(to_json_value(envelope_to_dict(envelope)))
         except (ValueError, TypeError, OverflowError, RecursionError):
             return AdmissionDisposition.REJECT
         except Exception:
             return AdmissionDisposition.RETRY
         try:
-            inbox.admit(IngressSubmission(envelope, sha256_hex(body), inbox.pod_id, f"messaging:{source.name}", "async"))
+            inbox.admit(IngressSubmission(envelope, digest, inbox.pod_id, f"messaging:{source.name}", "async"))
         except IngressRejectedError as exc:
             if exc.code in (IngressRejectedError.IDEMPOTENCY_CONFLICT, IngressRejectedError.INVALID_PAYLOAD):
                 return AdmissionDisposition.REJECT
