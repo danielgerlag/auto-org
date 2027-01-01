@@ -96,7 +96,7 @@ class ModelLoop:
         if state["turns_used"] >= max_turns:
             return _stop(f"exceeded hard max_turns={max_turns}")
         if used >= max_tokens:
-            return _stop(f"exceeded hard token budget={max_tokens} (used={used})")
+            return _stop(f"exceeded hard token budget={max_tokens}")
 
         messages = list(state["messages"])
         if state["turns_used"] > 0:

@@ -28,6 +28,7 @@ internal static class ScenarioEvidence
             var roles = new Dictionary<string, JsonObject>();
             var privateWrites = new Dictionary<(string Agent, string Store, string Key), string>();
             var ir = request["bundle"]!["ir"]!;
+            var law = request["bundle"]!["lawSha256"];
             // A removed actor's dead batches and state remain visible after a compatible swap.
             var actorSchemas = new Dictionary<string, JsonArray>();
             var pinned = new Dictionary<(string, string), JsonArray>();
@@ -57,10 +58,13 @@ internal static class ScenarioEvidence
                         else if (input["op"]!.ToString() == "upgrade")
                             pinned.Clear();
                         ir = bundle["ir"]!;
+                        law = bundle["lawSha256"];
                         RememberActors(ir);
                     }
                     if (shadow && input["op"]!.ToString() == "submit") shadows++;
                     Normalize(step, ir, input, correlations, actors, shadows, mafVsLangGraph, paused, State);
+                    if (!JsonNode.DeepEquals(step["lawSha256"], law))
+                        throw new InvalidDataException("Wrong active law hash");
                     if (input["op"]!.ToString() == "advance") elapsed += input["ms"]!.GetValue<int>();
                     if (!JsonNode.DeepEquals(step["elapsedMs"], elapsed))
                         throw new InvalidDataException("Wrong virtual clock");
@@ -579,7 +583,11 @@ internal static class ScenarioEvidence
                         Require(message, "role");
                         if (!message.ContainsKey("text")) throw new InvalidDataException("Missing message text");
                         if (message["role"]!.ToString() == "user")
-                            inbound.Add(message["text"]?.GetValue<string>().ReplaceLineEndings("\n"));
+                        {
+                            var text = message["text"]?.GetValue<string>();
+                            if (string.IsNullOrWhiteSpace(text)) throw new InvalidDataException("Missing inbound model text");
+                            inbound.Add(text.ReplaceLineEndings("\n"));
+                        }
                         if (message["role"]!.ToString() == "system")
                             instructions += "\n\n" + message["text"]?.GetValue<string>();
                     }
@@ -772,7 +780,9 @@ internal static class ScenarioEvidence
                 && !e["principal"]!.ToString().EndsWith("[stateless]", StringComparison.Ordinal))
             || Count("role") != Flights("ROLE_TASK_REQUESTED") || Count("modelRetry") != Flights("MODEL_RATE_LIMIT_RETRY")
             || Count("model") != Count("modelRetry") + Flights("AGENT_RUN") + Flights("AGENT_ERROR")
-                - events.Count(e => e["eventKind"]!.ToString() == "AGENT_RUN" && e["detail"]!.ToString().Contains(", cap=exceeded hard max_turns=", StringComparison.Ordinal))
+                - events.Count(e => e["eventKind"]!.ToString() == "AGENT_RUN"
+                    && e["detail"]!.ToString().Contains(", cap=exceeded hard ", StringComparison.Ordinal)
+                    && !e["detail"]!.ToString().Contains(" (used=", StringComparison.Ordinal))
                 + Flights("AGENT_EMIT") + Flights("MEMORY_PROPOSE") + Flights("PRIVATE_MEMORY_WRITE")
             || input["op"]!.ToString() == "read" && Count("read") + Count("error") != 1
             || input["op"]!.ToString() is "hotSwap" or "upgrade" && Flights("BUNDLE_HOT_SWAPPED") + Count("error") != 1

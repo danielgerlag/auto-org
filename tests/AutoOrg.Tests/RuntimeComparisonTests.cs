@@ -130,6 +130,10 @@ public sealed class RuntimeComparisonTests
                 }
                 else if (index == 43)
                 {
+                    var swapped = steps[1]!["lawSha256"]!;
+                    steps[1]!["lawSha256"] = steps[0]!["lawSha256"]!.DeepClone();
+                    Assert.Throws<InvalidDataException>(() => ScenarioEvidence.Compare(request, copy, copy));
+                    steps[1]!["lawSha256"] = swapped;
                     foreach (var step in steps)
                     {
                         var observations = step!["observations"]!.AsArray();
@@ -160,6 +164,11 @@ public sealed class RuntimeComparisonTests
                 {
                     var calls = steps[0]!["observations"]!.AsArray();
                     var model = calls.First(r => r!["kind"]!.ToString() == "model")!;
+                    var user = model["messages"]!.AsArray().First(m => m!["role"]!.ToString() == "user")!;
+                    var text = user["text"]!;
+                    user["text"] = null;
+                    Assert.Throws<InvalidDataException>(() => ScenarioEvidence.Compare(request, copy, copy));
+                    user["text"] = text;
                     model["instructions"] = "Wrong directive";
                     Assert.EndsWith(".instructions", ScenarioEvidence.Compare(request, result, copy, mafVsLangGraph: true)!.Field);
                     model["answer"] = new JsonObject();
@@ -216,6 +225,13 @@ public sealed class RuntimeComparisonTests
             Assert.Null(ScenarioEvidence.Compare(writerRequest, written, written));
             finalTurn["privateMemory"]![0]!["entries"]!.AsArray().Clear();
             Assert.Throws<InvalidDataException>(() => ScenarioEvidence.Compare(writerRequest, written, written));
+            writer = writer with { Source = writer.Source.Replace("turns 1", "turns 5") };
+            writer.Inputs["models"]!["local"]![0]!["inputTokens"] = 250000;
+            var exactRequest = writer.Request(dir.FullName, writer.Manifest());
+            var exact = await runtime.InvokeAsync("run_scenario", exactRequest);
+            Assert.True(exact.Ok, exact.Describe());
+            Assert.Equal("Lead:C:exceeded hard token budget=250000", Assert.Single(exact.Result!["steps"]![0]!["escalations"]!.AsArray())!.ToString());
+            Assert.Null(ScenarioEvidence.Compare(exactRequest, exact, exact));
             var upgrade = await Run(43);
             Assert.NotEqual(upgrade[0]!["lawSha256"]!.ToString(), upgrade[1]!["lawSha256"]!.ToString());
             var drain = ComparisonCase.Generate(42, 43);
