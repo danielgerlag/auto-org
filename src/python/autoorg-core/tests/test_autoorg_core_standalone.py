@@ -752,7 +752,7 @@ def test_extern_and_tool_int_return_values_validated_in_kernel() -> None:
     }
     kernel = PythonOrgStepKernel(bundle)
     for msg_type in ("RunExtern", "RunTool"):
-        for bad in (3_000_000_000, -3_000_000_000, 1.5, "7", True):
+        for bad in (3_000_000_000, -3_000_000_000, 1.5, "7", True, None):
             st = kernel.create_initial_state("Worker")
             sess = kernel.begin_turn("Worker", "k1", st, OrgEnvelope(f"e_{msg_type}_{bad}", "c1", "Client", "Worker", msg_type, {"id": "k1"}))
             step = sess.advance()

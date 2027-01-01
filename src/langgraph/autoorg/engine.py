@@ -34,7 +34,7 @@ from autoorg_core.kernel import (
     ActorInstanceState, OrgEnvelope, PythonOrgStepKernel, REMINDER_SENDER, TIMER_SENDER, actor_instance_key,
     reminder_msg_type, timer_msg_type,
 )
-from autoorg_core.value_types import coerce_state_fields
+from autoorg_core.value_types import coerce_state_fields, validate_ingress_payload
 from autoorg_core.memory_backends import MemoryAccessDeniedError, MemoryUpgrade, ScopedMemoryBroker
 from autoorg_core.messaging_host import MessagingHost
 from autoorg_core.schedulers import (
@@ -949,6 +949,12 @@ class AutoOrgLangGraphEngine:
             return self._deliveries.resume(correlation_id, thread_id, req, response)
         raise RoleTaskNotFoundError(f"No pending role task for correlation '{correlation_id}'.")
 
+    def _validate_submission(self, correlation_id: str, msg_type: str, payload: dict[str, Any]) -> None:
+        self._ensure_open()
+        if not isinstance(correlation_id, str) or not correlation_id.strip():
+            raise ValueError("correlation_id must be a nonempty string")
+        validate_ingress_payload(self.ir, msg_type, payload)
+
     def submit_external(
         self,
         correlation_id: str,
@@ -962,7 +968,7 @@ class AutoOrgLangGraphEngine:
         hop_count: int = 0,
     ) -> dict[str, Any]:
         """`ingress_root` marks the root of a public ingress request so `[ingress] max_waiters_per_key` applies to it."""
-        self._ensure_open()
+        self._validate_submission(correlation_id, msg_type, payload)
         self._record_flight(correlation_id, f"World:{external_sender}", "EXTERNAL_IN", f"{msg_type} -> {target}")
         env_id = envelope_id or f"ext_{correlation_id}_{uuid.uuid4().hex[:8]}"
         if receiver_commit_only:
@@ -987,7 +993,7 @@ class AutoOrgLangGraphEngine:
         External outputs are attributed to `inbox_root_id` (a forwarded hop's inbox entry), by default this envelope.
         `incomplete` is set when part of the cascade is known to be left to another deliverer: a skipped batch, or a
         redelivered root whose first delivery still has batches pending."""
-        self._ensure_open()
+        self._validate_submission(envelope.correlation_id, envelope.msg_type, envelope.payload)
         env = envelope
         actor = self.kernel.actors.get(env.target)
         commit_only = actor is not None and not actor.get("isStateless")

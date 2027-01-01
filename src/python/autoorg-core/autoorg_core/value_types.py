@@ -10,7 +10,7 @@ import math
 from dataclasses import dataclass
 from typing import Any, Iterable, Mapping
 
-from .file_store import OrgFile, is_file_list_type, is_file_type, unwrap_optional_type
+from .file_store import OrgFile, is_file_list_type, is_file_type, is_optional_type, unwrap_optional_type
 from .kernel import OrgContractViolationError, net_str
 
 
@@ -221,6 +221,45 @@ def _validate_file_value(subject: str, field: str, type_name: str, value: Any) -
                 raise OrgValueTypeError(subject, f"{field}[{idx}]", "File", item, detail=err)
 
 
+def validate_ingress_payload(ir: Mapping[str, Any], msg_type: str, payload: Mapping[str, Any]) -> None:
+    """Check external fields before routing, key selection or state coercion."""
+    if not isinstance(payload, Mapping):
+        raise TypeError("payload must be a mapping")
+    message = next((m for m in ir.get("messages") or [] if m["name"] == msg_type), None)
+    if message is None:
+        return
+
+    def valid(type_name: str, value: Any) -> bool:
+        if value is None:
+            return is_optional_type(type_name)
+        t = unwrap_optional_type(type_name)
+        element = _element_type(t, "List") or _element_type(t, "Set")
+        if element:
+            return _is_sequence(value) and all(valid(element, item) for item in value)
+        if t in ("Int", "Int64"):
+            n = _coerce_int(value)
+            limit = 2**31 if t == "Int" else 2**63
+            return type(n) is int and -limit <= n < limit
+        if t in ("Float", "Double", "Decimal"):
+            try:
+                return type(value) in (int, float) and math.isfinite(value)
+            except OverflowError:
+                return False
+        if t == "Bool":
+            return isinstance(value, bool)
+        if t in ("Str", "Hash"):
+            return isinstance(value, str)
+        if t == "Id":
+            return isinstance(value, str) and bool(value.strip())
+        enum = next((e for e in ir.get("enums") or [] if e["name"] == t), None)
+        return enum is None or (isinstance(value, str) and value in enum["values"])
+
+    for field in message["fields"]:
+        name, type_name = field["name"], decl_type_name(field) or ""
+        if name in payload and not valid(type_name, payload[name]):
+            raise OrgValueTypeError(msg_type, name, type_name, payload[name], detail="Invalid field value.")
+
+
 def coerce_payload(messages: Mapping[str, Mapping[str, Any]], msg_type: str, payload: Mapping[str, Any]) -> dict[str, Any]:
     """Coerces a payload to its declared message type; undeclared message types (timers, reminders) pass through.
 
@@ -243,10 +282,10 @@ def coerce_payload(messages: Mapping[str, Mapping[str, Any]], msg_type: str, pay
 
 def coerce_return_value(subject: str, return_type: str, value: Any) -> Any:
     """Coerces an extern or pre-commit tool return value to its declared return type and validates that a declared
-    `Int` return holds a 32-bit integer (None is allowed for nullable or absent results)."""
+    `Int` return holds a 32-bit integer (None is allowed only for optional results)."""
     coerced = coerce(value, return_type)
     base_type = unwrap_optional_type(return_type)
-    if base_type == "Int" and coerced is not None and (
+    if base_type == "Int" and not (coerced is None and is_optional_type(return_type)) and (
             isinstance(coerced, bool) or not isinstance(coerced, int) or not _INT32_MIN <= coerced <= _INT32_MAX):
         raise OrgValueTypeError(subject, "result", return_type, coerced)
     _validate_file_value(subject, "result", return_type, coerced)

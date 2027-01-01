@@ -478,6 +478,38 @@ def test_new_input_on_parked_correlation_keeps_gate_and_unknown_gate_is_not_resu
         engine.resume_role_task("corr", {"response": {"approved": True}})
 
 
+def test_invalid_arguments_and_scalar_fields_fail_before_delivery(tmp_path):
+    from autoorg_core.value_types import OrgValueTypeError, coerce_return_value
+
+    bundle = _make_minimal_bundle()
+    bundle["ir"]["enums"] = [{"name": "Priority", "values": ["Low", "High"]}]
+    fields = bundle["ir"]["messages"][0]["fields"]
+    fields.extend({"name": k, "type": {"name": t}} for k, t in
+                  [("priority", "Priority"), ("score", "Float"), ("flag", "Bool"),
+                   ("note", "Str"), ("opt", "Priority?")])
+    bundle["ir"]["actors"][0]["handlers"][0]["body"] = bundle["ir"]["actors"][0]["handlers"][0]["body"][:3]
+    payload = dict(order_id="K", amount_usd=1, priority="Low", score=1, flag=True, note="ok", opt=None)
+    store = InMemoryActorStateStore()
+    with AutoOrgLangGraphEngine(_seal(bundle), _config(tmp_path), actor_store=store) as engine:
+        def submit(corr, data):
+            return engine.submit_external(corr, "Client", "OrderActor", "PayOrder", data)
+
+        for corr in [None, "", " "]:
+            with pytest.raises(ValueError, match="correlation_id"):
+                submit(corr, payload)
+        with pytest.raises(TypeError, match="payload must be a mapping"):
+            submit("c", None)
+        for field, value in [("order_id", None), ("order_id", ""), ("priority", "low"), ("priority", None),
+                             ("priority", "Bogus"), ("score", True), ("score", float("inf")), ("flag", 1),
+                             ("flag", "true"), ("note", 1), ("opt", "Wrong")]:
+            with pytest.raises(OrgValueTypeError, match=field):
+                submit("c", {**payload, field: value})
+        assert store.load_one("OrderActor", "K") is None
+        submit("c", payload)
+        assert store.load_one("OrderActor", "K").state.fields["paid"] is True
+        assert coerce_return_value("calc", "Option<Int>", None) is None
+
+
 def test_external_outputs_coerce_declared_field_types(tmp_path):
     bundle = _make_minimal_bundle()
     # Change Paid.amount_usd to Float while the actor emits the Int expression p.amount_usd.

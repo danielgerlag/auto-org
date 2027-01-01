@@ -29,7 +29,7 @@ from .bindings import IngressBindingEntry, validate_lane_concurrency
 from .budget import ToolBudgetExceededError
 from .cluster import ForwardedToolBudgetExceededError
 from .ingress_admission import compute_retry_after_sec
-from .value_types import OrgValueTypeError, coerce_payload, to_json_value
+from .value_types import OrgValueTypeError, coerce_payload, to_json_value, validate_ingress_payload
 from .kernel import OrgAclDeniedError, OrgContractViolationError, OrgEnvelope, actor_instance_key
 from .telemetry import OrgTelemetry, ingress_metrics
 
@@ -851,6 +851,7 @@ class IngressInbox:
             # A payload its declared types can't hold (e.g. an Int beyond int32) is the client's error: refuse it before it is queued.
             messages = {m["name"]: m for m in self.engine.ir.get("messages") or []}
             try:
+                validate_ingress_payload(self.engine.ir, env.msg_type, env.payload)
                 env = replace(env, payload=coerce_payload(messages, env.msg_type, env.payload))
             except OrgValueTypeError as exc:
                 span.set_attribute("org.ingress.decision", "rejected")
