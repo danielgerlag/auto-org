@@ -246,6 +246,8 @@ Every runtime records the same event names and JSON fields, so Mission Control a
 
 `AGENT_RUN`, `AGENT_ERROR` and `JUDGE_EVAL` carry latency, tokens and cost. Tool events carry latency and cost. Other actor turn events carry latency. A runtime may add fields and event names, but must not rename these.
 
+The hosts now agree on a previously unspecified ordering: record `ACTOR_TURN` when the turn commits, **before** delivering its effects, including for a stateless actor. A later delivery failure must not erase the completed turn.
+
 ### Replay and shadow records
 
 Record pre-commit `effectResults` per actor turn, stateless ones included, to `[telemetry].replay_log` as JSONL compatible with `aorg replay` and `aorg learn`:
@@ -320,6 +322,26 @@ aorg certify --adapter "python -m autoorg.tck_adapter" --suite 11 --json
 aorg certify --adapter "python -m autoorg_adk.tck_adapter" --suite 2
 aorg certify --adapter "node dist/tck-adapter.js" --json
 ```
+
+### Comparing generated workflows
+
+```bash
+aorg certify --compare --builtin dotnet --adapter "python -m autoorg.tck_adapter" --seed 42 --count 32
+aorg certify --compare --builtin dotnet --builtin dotnet --seconds 30
+aorg certify --compare --builtin dotnet --adapter "python -m autoorg.tck_adapter" --seed 42 --case 7
+```
+
+Give two targets in left-to-right order. Each is `--builtin dotnet` or `--adapter "<command>"` (a trusted local TCK process advertising `run_scenario`). Orleans is excluded: it needs controlled grain scheduling and persisted grain snapshots. This is differential testing, **not certification**: two engines can agree on the same bug.
+
+The CLI prints the seed (random unless supplied) before starting. Use nonnegative 32-bit seeds and zero-based case numbers. The default is 100 cases. Choose one of `--count N`, `--seconds N` (positive, checked between whole workflows), or `--case N` with `--seed` for direct replay. Replay a timed run at the same revision with its printed seed and completed count. `--timeout-ms N` bounds each adapter operation (default 30000). Exit 0 means agreement, 1 means **Difference** or **Incomplete** (including malformed evidence, timeout or crash), 2 means usage error and 130 cancellation.
+
+Each case draws a program and inputs from its own SplitMix64 stream. It exercises checked Int arithmetic, Float extremes, UTF-16 string lengths, sets and ordered lists, bound decision thresholds, guards, extern contracts, duplicate deliveries, stash replay, stateless forwarding and two overlapping reentrant turns with real outbox delivery. Scripts pause calls rather than sleeping. Every request uses a fresh engine and isolated bindings directory. The first difference reports the one-based step, field, both values and replay command. The printed temporary directory holds `workflow.aorg`, `bindings.toml` and `inputs.json` (including scripts); `reduced` removes steps while preserving the same first field and values, keeping the pause transaction together. Copy it before temporary storage is cleaned.
+
+Comparison uses the raw `run_scenario` results, not TCK verdicts. Keep flight order and cross-kind observation order separately, including duplicates. Compare IDs (including deterministic actor-v1 batch, effect and envelope IDs), root links, caller and idempotency keys, payloads, state, ordered lists and JSON numbers exactly, without a floating-point tolerance. Normalization is limited to:
+
+* Object member order, equivalent JSON number spellings, unordered actor and budget rows, paused names, processed IDs, ledger entries, set-field names and declared sets; omitted batch defaults follow §3.
+* Flight `eventId`, `timestamp`, `latencyMs` and batch `created_at_utc` are host-generated, not virtual time.
+* Host diagnostic text for `EXTERNAL_OUT` (the payload is compared separately) and `ACTOR_GUARD_BLOCK`; compare `CONTRACT_VIOLATION` by code. Map the two hosts' contract exception classes and messages to the same `EVAL_ERROR` or `ENSURES_VIOLATION` code. Other errors remain literal. These rules never match similarly named user fields.
 
 ### Reading a result
 

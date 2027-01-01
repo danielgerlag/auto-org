@@ -1,0 +1,104 @@
+using System.Text.Json.Nodes;
+using AutoOrg.Cli;
+using AutoOrg.Verify;
+
+namespace AutoOrg.Tests;
+
+public sealed class RuntimeComparisonTests
+{
+    [Fact]
+    public void Case_is_random_access_and_has_no_wall_clock_or_platform_newlines()
+    {
+        var sample = ComparisonCase.Generate(42, 19);
+        var other = ComparisonCase.Generate(42, 18);
+        var replay = ComparisonCase.Generate(42, 19);
+        Assert.NotEqual(sample.Source, other.Source);
+        Assert.NotEqual(sample.Inputs.ToJsonString(), other.Inputs.ToJsonString());
+        Assert.DoesNotContain('\r', sample.Source);
+        Assert.Equal(sample.Source, replay.Source);
+        Assert.Equal(sample.Bindings, replay.Bindings);
+        Assert.Equal(sample.Inputs.ToJsonString(), replay.Inputs.ToJsonString());
+        Assert.Equal(sample.Manifest().ToJsonString(), replay.Manifest().ToJsonString());
+    }
+
+    [Fact]
+    public async Task Real_evidence_preserves_order_links_lists_large_numbers_and_nested_user_fields()
+    {
+        var dir = Directory.CreateTempSubdirectory();
+        try
+        {
+            var sample = ComparisonCase.Generate(42, 0);
+            var request = sample.Request(dir.FullName, sample.Manifest());
+            await using var runtime = new DotNetRuntimeTckAdapter();
+            var response = await runtime.InvokeAsync("run_scenario", request);
+            Assert.True(response.Ok, response.Describe());
+            TckResponse Copy() => new(true, response.Result!.DeepClone().AsObject());
+            JsonArray Steps(TckResponse r) => r.Result!["steps"]!.AsArray();
+            IEnumerable<JsonNode> Trace(TckResponse r) => Steps(r).SelectMany(s => s!["observations"]!.AsArray()).OfType<JsonNode>();
+            JsonNode Write(TckResponse r) => Trace(r).First(o => o["kind"]!.ToString() == "tool" && o["idempotencyKey"] != null);
+            ScenarioDifference Diff(TckResponse r) => Assert.IsType<ScenarioDifference>(ScenarioEvidence.Compare(request, response, r));
+            var copy = Copy();
+            Steps(copy)[0]!["events"]![0]!["latencyMs"] = 123;
+            var actors = Steps(copy).Last()!["actors"]!.AsArray();
+            var first = actors[0];
+            actors.RemoveAt(0);
+            actors.Add(first);
+            Assert.Null(ScenarioEvidence.Compare(request, response, copy));
+            foreach (var field in new[] { "callerKey", "idempotencyKey" })
+            {
+                copy = Copy();
+                Write(copy)[field] = "changed";
+                Assert.EndsWith(field, Diff(copy).Field);
+            }
+            copy = Copy();
+            var rows = Write(copy).Parent!.AsArray();
+            var output = rows.Last();
+            rows.RemoveAt(rows.Count - 1);
+            rows.Insert(0, output);
+            Assert.EndsWith(".kind", Diff(copy).Field);
+
+            copy = Copy();
+            Trace(copy).First(r => r["kind"]!.ToString() == "output")["rootEnvelopeId"] = "changed";
+            Assert.EndsWith(".rootEnvelopeId", Diff(copy).Field);
+            copy = Copy();
+            var payload = Steps(copy)[0]!["actors"]![0]!["state"]!["stashed_envelopes"]![0]!["payload"]!;
+            payload["items"] = new JsonArray("z", "z", "a");
+            Assert.Contains("items", Diff(copy).Field);
+            payload["timestamp"] = "user data";
+            payload["items"] = Steps(response)[0]!["actors"]![0]!["state"]!["stashed_envelopes"]![0]!["payload"]!["items"]!.DeepClone();
+            Assert.EndsWith(".timestamp", Diff(copy).Field);
+            Write(response)["args"]!["n"] = JsonNode.Parse("9007199254740992");
+            copy = Copy();
+            Write(copy)["args"]!["n"] = JsonNode.Parse("9007199254740993");
+            Assert.EndsWith("args.n", Diff(copy).Field);
+
+            foreach (var field in new[] { "events", "actors", "observations", "budgets" })
+            {
+                copy = Copy();
+                Steps(copy)[0]![field]!.AsArray().Clear();
+                Assert.Throws<InvalidDataException>(() => ScenarioEvidence.Compare(request, copy, copy));
+            }
+            copy = Copy();
+            Write(copy).AsObject().Remove("callerKey");
+            Assert.Throws<InvalidDataException>(() => ScenarioEvidence.Compare(request, copy, copy));
+            copy = Copy();
+            Steps(copy).RemoveAt(0);
+            Assert.Throws<InvalidDataException>(() => ScenarioEvidence.Compare(request, copy, copy));
+            Assert.Throws<InvalidDataException>(() => ScenarioEvidence.Compare(request, response, new(false)));
+        }
+        finally { dir.Delete(true); }
+    }
+
+    [Theory]
+    [InlineData("--builtin dotnet")]
+    [InlineData("--builtin dotnet --builtin orleans")]
+    [InlineData("--builtin dotnet --builtin dotnet --count 0")]
+    [InlineData("--builtin dotnet --builtin dotnet --count 1 --seconds 1")]
+    [InlineData("--builtin dotnet --builtin dotnet --case 1")]
+    public async Task Rejects_invalid_comparison_arguments(string arguments)
+    {
+        var error = new StringWriter();
+        Assert.Equal(2, await AorgCliRunner.RunAsync(["certify", "--compare", .. arguments.Split(' ')], TextWriter.Null, error));
+        Assert.NotEmpty(error.ToString());
+    }
+}

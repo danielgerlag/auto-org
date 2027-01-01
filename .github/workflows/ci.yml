@@ -401,6 +401,7 @@ jobs:
           # Exercise TCK 14.6 with an explicit proxy and loopback excluded from ambient proxies.
           NO_PROXY=127.0.0.1,localhost no_proxy=127.0.0.1,localhost \
             dotnet run --no-build --project src/core/AutoOrg.Cli -- certify --adapter "python -m autoorg.tck_adapter"
+          dotnet run --no-build --project src/core/AutoOrg.Cli -- certify --compare --builtin dotnet --adapter "python -m autoorg.tck_adapter" --seed 42 --count 32
 
       - name: Verify offline Python examples
         run: |
