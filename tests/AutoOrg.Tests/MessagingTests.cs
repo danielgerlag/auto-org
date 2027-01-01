@@ -87,6 +87,7 @@ public class MessagingTests
     [Fact]
     public void RejectsInvalidPayloadsAndConfigurations()
     {
+        Assert.Throws<OrgBindingsValidationException>(() => OrgBindingsLoader.Parse("[inputs.unclosed"));
         foreach (var body in V["invalidBodies"]!.AsArray())
             Assert.Throws<FormatException>(() => MessagingMapper.MapInput(Spec, Input,
                 Message with { Body = Encoding.UTF8.GetBytes(body!.GetValue<string>()) }));
