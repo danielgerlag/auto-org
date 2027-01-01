@@ -61,7 +61,9 @@ new offset. Use `autoorg-id` to recognize repeats of the same AutoOrg output.
 
 The consumer commits after the inbox accepts the record or the filter skips
 it. On a temporary failure it seeks back to the same offset and waits 250 ms.
-Keep inbox writes within Kafka's poll interval.
+If the broker or group coordinator becomes unavailable during a commit,
+the consumer rejoins the group at the last committed offset. The durable
+inbox deduplicates replayed records. Keep inbox writes within Kafka's poll interval.
 
 A permanent rejection, tombstone, or invalid UTF-8 key or header stops the
 input **without committing**. Restarting reads the same record again. Fix
@@ -75,7 +77,8 @@ At startup the server checks for `bootstrap_servers` on the connection,
 
 If the broker becomes unreachable or a subscribed topic disappears, the
 consumer logs a warning with the topic and Kafka error. It keeps polling
-and checks the topic metadata after 15 seconds without a record. Repeated
+and checks the topic metadata after 15 seconds without a record. Regex
+subscriptions beginning with `^` rely on Kafka's own error reports. Repeated
 warnings are limited to one per input every 10 seconds. Check the broker's
 advertised addresses and confirm the topic exists.
 

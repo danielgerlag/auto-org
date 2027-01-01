@@ -95,6 +95,67 @@ public class KafkaTests
         Assert.Same(error, Assert.Single(warnings));
     }
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task TransientCommitFailureRejoinsAtCommittedOffsetWithoutProbingRegex(bool partitionError)
+    {
+        const string pattern = "^orders-.*";
+        var record = new ConsumeResult<byte[], byte[]>
+        {
+            Topic = "orders-us", Partition = 1, Offset = 7, Message = new() { Value = [1] }
+        };
+        var error = new Error(ErrorCode.GroupCoordinatorNotAvailable);
+        var first = new Mock<IConsumer<byte[], byte[]>>();
+        var second = new Mock<IConsumer<byte[], byte[]>>();
+        first.Setup(c => c.Consume(It.IsAny<TimeSpan>())).Returns(record);
+        first.Setup(c => c.Commit(record)).Throws(partitionError
+            ? new TopicPartitionOffsetException([new(record.TopicPartitionOffset, error)])
+            : new KafkaException(error));
+        using var stop = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+        second.Setup(c => c.Consume(It.IsAny<TimeSpan>())).Returns(record);
+        second.Setup(c => c.Commit(record)).Callback(stop.Cancel);
+        var consumers = new Queue<IConsumer<byte[], byte[]>>([first.Object, second.Object]);
+        var seen = new List<string>();
+        var warnings = new List<Error>();
+        await KafkaProvider.RunSubscriptionAsync(pattern, (message, _) =>
+        {
+            seen.Add(message.Id);
+            return Task.FromResult(AdmissionDisposition.Accept);
+        }, stop.Token, warnings.Add, consumers.Dequeue);
+
+        Assert.Equal(error.Code, Assert.Single(warnings).Code);
+        Assert.Equal(["kafka:orders-us:1:7", "kafka:orders-us:1:7"], seen);
+        foreach (var consumer in new[] { first, second })
+        {
+            consumer.Verify(c => c.Subscribe(pattern), Times.Once);
+            consumer.VerifyGet(c => c.Handle, Times.Never);
+            consumer.Verify(c => c.Consume(It.IsAny<TimeSpan>()), Times.Once);
+            consumer.Verify(c => c.Commit(record), Times.Once);
+            consumer.Verify(c => c.Close(), Times.Once);
+        }
+    }
+
+    [Theory]
+    [InlineData(ErrorCode.Local_Transport, true)]
+    [InlineData(ErrorCode.GroupAuthorizationFailed, false)]
+    public async Task FatalOrPermanentCommitFailureStopsConsumer(ErrorCode code, bool fatal)
+    {
+        var record = new ConsumeResult<byte[], byte[]>
+        {
+            Topic = "orders-us", Partition = 1, Offset = 7, Message = new() { Value = [1] }
+        };
+        var consumer = new Mock<IConsumer<byte[], byte[]>>();
+        consumer.Setup(c => c.Consume(It.IsAny<TimeSpan>())).Returns(record);
+        var failure = new KafkaException(new Error(code, "commit failed", fatal));
+        consumer.Setup(c => c.Commit(record)).Throws(failure);
+        var ex = await Assert.ThrowsAsync<KafkaException>(() => KafkaProvider.RunSubscriptionAsync(
+            "^orders-.*", (_, _) => Task.FromResult(AdmissionDisposition.Accept), CancellationToken.None,
+            _ => Assert.Fail(), () => consumer.Object));
+        Assert.Same(failure, ex);
+        consumer.Verify(c => c.Close(), Times.Once);
+    }
+
     [Fact]
     public async Task UnreachableBrokerRaisesWarningWithTopic()
     {

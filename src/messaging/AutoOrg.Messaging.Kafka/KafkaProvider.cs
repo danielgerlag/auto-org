@@ -58,38 +58,81 @@ internal sealed class KafkaProvider(string servers, Action<string> warn,
                 warn($"Kafka input '{topic}': {error.Code} ({error.Reason}).");
             }
 
-            using var consumer = new ConsumerBuilder<byte[], byte[]>(new ConsumerConfig
-            {
-                BootstrapServers = servers, GroupId = group, AutoOffsetReset = AutoOffsetReset.Earliest,
-                EnableAutoCommit = false, EnableAutoOffsetStore = false
-            }).SetErrorHandler((_, error) => Warn(error)).Build();
-            using var admin = new DependentAdminClientBuilder(consumer.Handle).Build();
+            await RunSubscriptionAsync(topic, admit, linked.Token, Warn, () =>
+                new ConsumerBuilder<byte[], byte[]>(new ConsumerConfig
+                {
+                    BootstrapServers = servers, GroupId = group, AutoOffsetReset = AutoOffsetReset.Earliest,
+                    EnableAutoCommit = false, EnableAutoOffsetStore = false
+                }).SetErrorHandler((_, error) => Warn(error)).Build());
+        }, cancellationToken);
+    }
+
+    internal static async Task RunSubscriptionAsync(string topic,
+        Func<BrokerMessage, CancellationToken, Task<AdmissionDisposition>> admit, CancellationToken token,
+        Action<Error> warn, Func<IConsumer<byte[], byte[]>> create)
+    {
+        while (!token.IsCancellationRequested)
+        {
+            using var consumer = create();
+            // Kafka treats subscriptions beginning with ^ as regexes, not literal topic names.
+            using var admin = topic.StartsWith('^') ? null : new DependentAdminClientBuilder(consumer.Handle).Build();
             try
             {
                 consumer.Subscribe(topic);
-                await ConsumeAsync(consumer, admit, linked.Token, Warn, async () =>
-                {
-                    // Kafka may stop reporting an unavailable topic after the first rebalance.
-                    // Describe never auto-creates a deleted topic.
-                    try
-                    {
-                        await admin.DescribeTopicsAsync(TopicCollection.OfTopicNames([topic]),
-                            new() { RequestTimeout = TimeSpan.FromSeconds(2) });
-                    }
-                    catch (Confluent.Kafka.Admin.DescribeTopicsException ex)
-                    {
-                        Warn(ex.Results.TopicDescriptions.Single().Error);
-                    }
-                    catch (KafkaException ex) { Warn(ex.Error); }
-                });
+                await ConsumeAsync(consumer, admit, token, warn,
+                    admin is null ? null : () => CheckTopicAsync(admin, topic, warn));
+                return;
             }
-            finally { consumer.Close(); }
-        }, cancellationToken);
+            catch (KafkaException ex) when (TransientError(ex) is { } error)
+            {
+                // An uncertain commit must not be followed by a later commit on this assignment.
+                // Rejoin at the broker's committed offset. The durable inbox deduplicates replay.
+                warn(error);
+            }
+            finally
+            {
+                try { consumer.Close(); }
+                catch (KafkaException ex) when (TransientError(ex) is { } error) { warn(error); }
+            }
+            await Task.Delay(1000, token);
+        }
+    }
+
+    private static Error? TransientError(KafkaException exception)
+    {
+        static bool Retry(Error error) => !error.IsFatal && (error.Code is
+            ErrorCode.Local_Transport or ErrorCode.Local_AllBrokersDown or ErrorCode.Local_TimedOut
+            or ErrorCode.Local_WaitCoord or ErrorCode.Local_TimedOutQueue or ErrorCode.Local_Resolve
+            or ErrorCode.RequestTimedOut or ErrorCode.NetworkException or ErrorCode.BrokerNotAvailable
+            or ErrorCode.GroupLoadInProgress or ErrorCode.GroupCoordinatorNotAvailable
+            or ErrorCode.NotCoordinatorForGroup or ErrorCode.RebalanceInProgress or ErrorCode.IllegalGeneration
+            or ErrorCode.UnknownMemberId or ErrorCode.Local_AssignmentLost or ErrorCode.UnknownTopicOrPart);
+        if (exception.Error.IsFatal) return null;
+        if (exception is not TopicPartitionOffsetException offsets)
+            return Retry(exception.Error) ? exception.Error : null;
+        var failures = offsets.Results.Select(r => r.Error).Where(e => e.IsError).ToArray();
+        return failures.All(Retry) ? failures.FirstOrDefault() : null;
+    }
+
+    private static async Task CheckTopicAsync(IAdminClient admin, string topic, Action<Error> warn)
+    {
+        // Kafka may stop reporting an unavailable topic after the first rebalance.
+        // Describe never auto-creates a deleted topic.
+        try
+        {
+            await admin.DescribeTopicsAsync(TopicCollection.OfTopicNames([topic]),
+                new() { RequestTimeout = TimeSpan.FromSeconds(2) });
+        }
+        catch (Confluent.Kafka.Admin.DescribeTopicsException ex)
+        {
+            warn(ex.Results.TopicDescriptions.Single().Error);
+        }
+        catch (KafkaException ex) { warn(ex.Error); }
     }
 
     internal static async Task ConsumeAsync(IConsumer<byte[], byte[]> consumer,
         Func<BrokerMessage, CancellationToken, Task<AdmissionDisposition>> admit, CancellationToken token,
-        Action<Error> warn, Func<Task> checkTopic)
+        Action<Error> warn, Func<Task>? checkTopic)
     {
         var lastActivity = Stopwatch.GetTimestamp();
         while (!token.IsCancellationRequested)
@@ -107,7 +150,7 @@ internal sealed class KafkaProvider(string servers, Action<string> warn,
             token.ThrowIfCancellationRequested();
             if (record is null)
             {
-                if (Stopwatch.GetElapsedTime(lastActivity) < TimeSpan.FromSeconds(15)) continue;
+                if (checkTopic is null || Stopwatch.GetElapsedTime(lastActivity) < TimeSpan.FromSeconds(15)) continue;
                 await checkTopic();
                 lastActivity = Stopwatch.GetTimestamp();
                 continue;
