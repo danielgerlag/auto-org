@@ -189,6 +189,26 @@ public sealed class ServerHostPipelineTests : IDisposable
     }
 
     [Fact]
+    public async Task VerifyHandlesNestingLimitsAndContinuesServingRequests()
+    {
+        await using var server = await ControlPlaneAsync("[server]\nadmin_api_key = \"key\"\n");
+        using var http = server.Http;
+        http.DefaultRequestHeaders.Add("X-AutoOrg-Api-Key", "key");
+        Task<HttpResponseMessage> Verify(string aorgSource) =>
+            http.PostAsync("/v1/verify", Json(JsonSerializer.Serialize(new { aorgSource })));
+
+        foreach (var program in new[] { AorgInputValidationTests.NestedProgram(25, 0), AorgInputValidationTests.NestedProgram(0, 201) })
+        {
+            using var rejected = await Verify(program);
+            Assert.Equal(HttpStatusCode.BadRequest, rejected.StatusCode);
+            Assert.Contains("nesting", (await Body(rejected)).GetProperty("error").GetString());
+        }
+        using var valid = await Verify(EchoSource);
+        valid.EnsureSuccessStatusCode();
+        Assert.True((await Body(valid)).GetProperty("parse").GetProperty("ok").GetBoolean());
+    }
+
+    [Fact]
     public async Task ControlPlane_AnswersMistakesLikeTheAppliance()
     {
         await using var server = await ControlPlaneAsync("[server]\nadmin_api_key = \"key\"\n");

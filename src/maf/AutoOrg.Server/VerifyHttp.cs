@@ -32,6 +32,7 @@ internal static class VerifyHttp
             spec = AorgParser.ParseSelfContained(aorgSource);
             parseSw.Stop();
         }
+        catch (AorgNestingException ex) { return Unreadable(ex.Message); }
         catch (Exception ex)
         {
             parseSw.Stop();

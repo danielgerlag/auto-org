@@ -7,6 +7,7 @@ using AutoOrg.Runtime;
 using AutoOrg.Runtime.Bedrock;
 using AutoOrg.Runtime.Foundry;
 using AutoOrg.Runtime.GitHubCopilot;
+using AutoOrg.Runtime.CopilotSdk;
 using AutoOrg.Runtime.Maf;
 using AutoOrg.Runtime.OpenRouter;
 using AutoOrg.Runtime.Vertex;
@@ -76,6 +77,7 @@ public static class AorgCliRunner
         OpenRouterModelDriver.Register();
         VertexModelDriver.Register();
         GitHubCopilotModelDriver.Register();
+        CopilotSdkModelDriver.Register();
         DaytonaSandboxProviders.Register();
         DockerSandboxProviders.Register();
         E2BSandboxProviders.Register();
@@ -178,6 +180,14 @@ public static class AorgCliRunner
         catch (ArgumentException ex) when (filteredArgs[0].Equals("certify", StringComparison.OrdinalIgnoreCase))
         {
             return CertifyError(stdout, stderr, jsonFlag, "usage_error", ex.Message, 2);
+        }
+        catch (Exception ex) when (jsonFlag && filteredArgs[0].Equals("verify", StringComparison.OrdinalIgnoreCase))
+        {
+            stdout.WriteLine(AssuranceReport.MatrixJson(new
+            {
+                OrgName = (string?)null, Passed = false, AssuranceMatrix = Array.Empty<object>(), Error = ex.Message
+            }));
+            return 1;
         }
         catch (FormatException fex)
         {
@@ -1409,7 +1419,21 @@ public static class AorgCliRunner
             return 1;
         }
         var path = Path.GetFullPath(args[0]);
-        var source = await File.ReadAllTextAsync(path, ct);
+        var bytes = await File.ReadAllBytesAsync(path, ct);
+        var hasBom = bytes.AsSpan().StartsWith(System.Text.Encoding.UTF8.Preamble);
+        string source;
+        try
+        {
+            source = new System.Text.UTF8Encoding(false, true).GetString(bytes.AsSpan(hasBom ? 3 : 0));
+        }
+        catch (System.Text.DecoderFallbackException)
+        {
+            throw new FormatException("Formatting requires a valid UTF-8 source file.");
+        }
+        if (source.Any(c => char.IsControl(c) && c is not ('\t' or '\r' or '\n')))
+            throw new FormatException("Cannot format a file containing binary control characters.");
+
+        AorgParser.ValidateSyntax(source);
         var formatted = AorgFormatter.Format(source);
         if (source == formatted) return 0;
         if (args.Length == 2)
@@ -1417,7 +1441,8 @@ public static class AorgCliRunner
             stderr.WriteLine($"Needs formatting: {args[0]}");
             return 1;
         }
-        WriteFileAtomic(path, formatted);
+        AorgParser.ValidateSyntax(formatted);
+        WriteFileAtomic(path, hasBom ? "\uFEFF" + formatted : formatted);
         stdout.WriteLine($"Formatted {args[0]}");
         return 0;
     }
