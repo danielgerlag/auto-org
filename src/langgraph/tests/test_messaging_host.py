@@ -1,7 +1,7 @@
 """Exercise broker settlement through real SQLite admission, actor commits and outbox recovery."""
 from dataclasses import replace
 from hashlib import sha256
-from threading import Event
+from threading import Event, Thread
 
 import pytest
 
@@ -193,3 +193,79 @@ def test_partial_startup_closes_open_connections(tmp_path, broker):
         AutoOrgLangGraphEngine(_make_minimal_bundle(), path)
     (provider,) = broker
     assert not provider.ready.is_set() and provider.closed
+
+
+def test_close_drains_output_logging_before_releasing_inbox(tmp_path, broker, monkeypatch):
+    engine = AutoOrgLangGraphEngine(_make_minimal_bundle(), _config(tmp_path, _INPUT + _OUTPUT),
+                                    tools={"PayoutApi": lambda *a: None})
+    inbox = engine.messaging.inbox
+    logging_started, resume, logged = Event(), Event(), Event()
+    record = engine._record_flight
+    append = inbox.store.append_output
+
+    def pause(correlation, sender, kind, *args, **kwargs):
+        if kind == "EXTERNAL_OUT":
+            logging_started.set()
+            assert resume.wait(10)
+        return record(correlation, sender, kind, *args, **kwargs)
+
+    def log(*args):
+        append(*args)
+        logged.set()
+
+    monkeypatch.setattr(engine, "_record_flight", pause)
+    monkeypatch.setattr(inbox.store, "append_output", log)
+    delivery = Thread(target=engine.submit_external, args=("c", "Client", "OrderActor", "PayOrder",
+                                                           {"order_id": "A", "amount_usd": 3}))
+    delivery.start()
+    assert logging_started.wait(5)
+    shutdown = Thread(target=engine.close)
+    shutdown.start()
+    try:
+        assert engine.messaging._stop.wait(2)
+        shutdown.join(0.3)
+        assert shutdown.is_alive()
+        assert not inbox._closed
+    finally:
+        resume.set()
+        delivery.join(5)
+        shutdown.join(5)
+    assert logged.is_set() and inbox._closed and not shutdown.is_alive()
+
+
+def test_hung_send_cannot_block_close_or_acknowledge_after_timeout(tmp_path, broker, monkeypatch):
+    path = _config(tmp_path, _OUTPUT)
+    engine = AutoOrgLangGraphEngine(_make_minimal_bundle(), path, tools={"PayoutApi": lambda *a: None})
+    provider, = broker
+    started, release = Event(), Event()
+    monkeypatch.setattr(engine.messaging, "shutdown_grace", 0.1)
+
+    def stuck(output, message):
+        started.set()
+        release.wait(10)
+
+    provider.send = stuck
+    errors = []
+
+    def send():
+        try:
+            engine.submit_external("c", "Client", "OrderActor", "PayOrder", {"order_id": "A", "amount_usd": 3})
+        except TemporaryFailure as exc:
+            errors.append(exc)
+
+    delivery = Thread(target=send)
+    delivery.start()
+    assert started.wait(5)
+    shutdown = Thread(target=engine.close)
+    shutdown.start()
+    try:
+        shutdown.join(2)
+        assert not shutdown.is_alive()
+        _eventually(lambda: provider.closed, "provider cancellation", timeout=2)
+        assert engine.actor_store.load_one("OrderActor", "A").pending_batches
+    finally:
+        release.set()
+        delivery.join(5)
+        shutdown.join(5)
+    assert errors and not engine.external_outputs
+    assert engine.actor_store.load_one("OrderActor", "A").pending_batches

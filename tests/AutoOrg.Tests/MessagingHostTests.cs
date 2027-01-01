@@ -92,6 +92,28 @@ public sealed class MessagingHostTests : IDisposable
         MessagingHost.OpenAsync(_bundle.Spec, config.Messaging!, new Dictionary<string, IMessagingProviderFactory> { ["fixture"] = factory });
 
     [Fact]
+    public async Task EngineChecksTheActualBundleAndWrappedStoreBeforeStarting()
+    {
+        var config = Config;
+        await using var host = await Open(config, new Factory());
+        const string source = """
+            org Bridge version "1.0"
+            msg Inbound(id: Id, n: Int)
+            msg Done(id: Id, n: Int)
+            stateless actor Desk {
+              on m: Inbound from Client { emit Done(m.id, m.n) -> External }
+            }
+            """;
+        var stateless = OrgBundle.Build(AorgParser.Parse(source), source, new ProofAttestation("dev_bfs", true, 1, 1, [], "test"));
+        Assert.Contains("stateful actor", Assert.Throws<OrgBindingsValidationException>(() =>
+            new OrgFabricEngine(host, stateless, ProofPolicy.DevBfs, config, [], new AutoRespondRoleTaskHandler())).Message);
+        var wrapped = new NamespacedActorStateStore("org", new InMemoryActorStateStore());
+        Assert.Contains("persistent actor storage", Assert.Throws<OrgBindingsValidationException>(() =>
+            new OrgFabricEngine(host, _bundle, ProofPolicy.DevBfs, config, [], new AutoRespondRoleTaskHandler(),
+                actorStateStore: wrapped)).Message);
+    }
+
+    [Fact]
     public async Task TwoConsumersShareOneAdmissionWithPythonCompatibleIdentity()
     {
         const string source = """

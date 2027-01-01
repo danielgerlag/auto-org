@@ -874,7 +874,11 @@ class AutoOrgLangGraphEngine:
 
     def _deliver_output(self, envelope: OrgEnvelope) -> None:
         if self.messaging is not None:
-            self.messaging.deliver(envelope)
+            self.messaging.deliver(envelope, self._record_output)
+        else:
+            self._record_output(envelope)
+
+    def _record_output(self, envelope: OrgEnvelope) -> None:
         output = {
             "correlation_id": envelope.correlation_id,
             "sender": envelope.sender,

@@ -40,6 +40,7 @@ public sealed class BuiltApplianceServer : IAsyncDisposable
     /// <summary>The durable ingress inbox when `[ingress] inbox` is enabled (fabric appliance and Orleans; API mode keeps one per mounted org).</summary>
     public IngressInbox? Inbox { get; init; }
     internal ServerBackgroundServices? Background { get; init; }
+    internal IHostApplicationLifetime? SiloLifetime { get; init; }
     internal MessagingHost? Messaging { get; set; }
 
     private readonly List<IDisposable> _disposables = [];
@@ -47,6 +48,9 @@ public sealed class BuiltApplianceServer : IAsyncDisposable
 
     public async ValueTask DisposeAsync()
     {
+        // A grain can flush its outbox until the silo stops. Keep every delivery subscriber attached.
+        if (SiloLifetime is { ApplicationStarted.IsCancellationRequested: true, ApplicationStopped.IsCancellationRequested: false })
+            await App.StopAsync().ConfigureAwait(false);
         // The host may not have been stopped, and background work must not outlive what it works on.
         using (var limit = new CancellationTokenSource(TimeSpan.FromSeconds(5)))
             if (Background is not null) await Background.StopAsync(limit.Token);
@@ -631,7 +635,11 @@ public static class ApplianceHostBuilder
         RoleTaskHttp.MapEndpoints(routes, options.PodIp, withCallback: false);
         DocsHttp.MapOrg(routes, "", options, isOrleans: true);
 
-        var built = new BuiltApplianceServer { App = app, Engine = engine, RoleTaskBroker = roleTaskBroker, Inbox = inbox, Background = background };
+        var built = new BuiltApplianceServer
+        {
+            App = app, Engine = engine, RoleTaskBroker = roleTaskBroker, Inbox = inbox, Background = background,
+            SiloLifetime = app.Lifetime
+        };
         foreach (var d in disposables) built.TrackDisposable(d);
         return built;
     }

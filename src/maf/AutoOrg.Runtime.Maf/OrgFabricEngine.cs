@@ -270,7 +270,8 @@ public sealed class OrgFabricEngine : IOrgIngressEngine, IOutboxStatsSource, IAs
         Memory = new ScopedMemoryBroker(spec, config.MemoryBindings, config.BaseDirectory, embedder);
         Threads = threadStore ?? AgentThreadStoreFactory.Create(config.ThreadBinding, config.BaseDirectory);
         ActorStore = actorStateStore ?? ActorStateStoreFactory.Create(config.ActorBinding, config.BaseDirectory);
-        if (messaging is { Bindings.Outputs.Count: > 0 } && ActorStore is InMemoryActorStateStore)
+        if (messaging is { Bindings.Outputs.Count: > 0 }
+            && !ActorStore.Capabilities.Split([' ', ';'], 2)[0].Equals("durable", StringComparison.OrdinalIgnoreCase))
             throw new OrgBindingsValidationException("Messaging outputs require persistent actor storage.");
         _instances = new ActorInstances(ActorStore, initial);
         _files = new CorrelationFiles(fileStore ?? FileStoreFactory.Create(config.FileBinding, config.BaseDirectory), spec.Name, config.PinAgentCorrelationKeys);

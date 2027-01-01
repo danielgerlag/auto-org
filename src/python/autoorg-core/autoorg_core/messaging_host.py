@@ -1,11 +1,14 @@
 """Bridge broker settlement to the shared ingress inbox and the actor's committed outbox."""
 from __future__ import annotations
 
+from collections.abc import Callable
+from concurrent.futures import Future
 from contextlib import ExitStack
 from dataclasses import replace
 from functools import partial
 import logging
 from threading import Condition, Event, Thread
+from time import monotonic
 from typing import Any
 
 from . import messaging
@@ -25,6 +28,8 @@ _log = logging.getLogger(__name__)
 
 
 class MessagingHost:
+    shutdown_grace = 3.0
+
     def __init__(self, engine: Any):
         self.engine = engine
         self.bindings = engine.bindings.messaging
@@ -35,7 +40,7 @@ class MessagingHost:
         self._stop = Event()
         self._publishing = Condition()
         self._active = 0
-        self._closed = False
+        self._cancel_sends = False
 
     def validate_emitters(self, ir: dict[str, Any]) -> None:
         messages = {out.message for out in self.bindings.outputs.values()}
@@ -120,9 +125,31 @@ class MessagingHost:
             return AdmissionDisposition.RETRY
         return AdmissionDisposition.ACCEPT
 
-    def deliver(self, envelope: OrgEnvelope) -> None:
+    def _send(self, provider: MessagingProvider, output: messaging.MessagingOutput, message: BrokerMessage) -> None:
+        # A synchronous driver may never return. Only the delivery thread can advance the outbox.
+        confirmation: Future[None] = Future()
+
+        def publish() -> None:
+            try:
+                provider.send(output, message)
+            except BaseException as exc:
+                confirmation.set_exception(exc)
+            else:
+                confirmation.set_result(None)
+            with self._publishing:
+                self._publishing.notify_all()
+
         with self._publishing:
-            if self._closed:
+            if not self._cancel_sends:
+                Thread(target=publish, name=f"aorg-output-{output.name}", daemon=True).start()
+                self._publishing.wait_for(lambda: confirmation.done() or self._cancel_sends)
+            if self._cancel_sends:
+                raise TemporaryFailure("Messaging shutdown interrupted confirmation.")
+        confirmation.result()
+
+    def deliver(self, envelope: OrgEnvelope, record: Callable[[OrgEnvelope], None]) -> None:
+        with self._publishing:
+            if self._stop.is_set():
                 raise TemporaryFailure("Messaging host has closed.")
             self._active += 1
         try:
@@ -141,28 +168,48 @@ class MessagingHost:
                 identity = encode_length_prefixed(
                     self.engine.org_name, output.connection, output.name, envelope.envelope_id)
                 try:
-                    self.providers[output.connection].send(output, replace(message, id="mo_" + sha256_hex(identity)))
+                    self._send(self.providers[output.connection], output, replace(message, id="mo_" + sha256_hex(identity)))
                 except Exception:
                     failed.append(output.name)
             if failed:
                 raise TemporaryFailure(f"Messaging outputs not confirmed: {', '.join(failed)}.")
             if invalid:
                 raise ValueError(f"Cannot map messaging outputs: {', '.join(invalid)}.")
+            record(envelope)
         finally:
             with self._publishing:
                 self._active -= 1
                 self._publishing.notify_all()
 
     def close(self) -> None:
-        self._stop.set()
+        deadline = monotonic() + self.shutdown_grace
+        with self._publishing:
+            if self._stop.is_set():
+                return
+            self._stop.set()
+        for worker in self._workers:
+            worker.join(max(0, deadline - monotonic()))
+        with self._publishing:
+            if not self._publishing.wait_for(lambda: not self._active, max(0, deadline - monotonic())):
+                self._cancel_sends = True
+                self._publishing.notify_all()
+
+        # Never detach the inbox hook underneath a delivery already recording its confirmation.
+        cleanup = Thread(target=self._finish_close, name="aorg-messaging-close", daemon=True)
+        cleanup.start()
+        cleanup.join(max(0, deadline - monotonic()))
+        if cleanup.is_alive():
+            _log.warning("Messaging shutdown grace expired; finishing cleanup in the background.")
+
+    def _finish_close(self) -> None:
+        with self._publishing:
+            self._publishing.wait_for(lambda: not self._active)
         try:
-            for worker in self._workers:
-                worker.join()
             if self.inbox is not None:
                 release_shared_inbox(self.engine, self.inbox)
                 self.inbox = None
         finally:
-            with self._publishing:
-                self._closed = True
-                self._publishing.wait_for(lambda: not self._active)
-            self._resources.close()
+            try:
+                self._resources.close()
+            except Exception:
+                _log.error("Closing messaging providers failed.")
