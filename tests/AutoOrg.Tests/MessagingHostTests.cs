@@ -258,7 +258,7 @@ public sealed class MessagingHostTests : IDisposable
         var bindings = failConsumer ? Toml.Replace("[inputs.source]", "[inputs.source]\nfail = true") : Toml;
         File.WriteAllText(PathOf("bindings.toml"), bindings.Replace("[messaging.bus]", $"[messaging.bus]\njournal = '{journal}'"));
         var options = AutoOrgServerOptions.ParseArgs(["--plugin-dir", root, "--bundle", PathOf("bundle.json"),
-            "--bindings", PathOf("bindings.toml")]) with { ProofPolicyOverride = ProofPolicy.DevBfs, Port = 0, BindHost = "127.0.0.1" };
+            "--bindings", PathOf("bindings.toml")]) with { ProofPolicyOverride = ProofPolicy.DevBfs, Port = GetFreePort(), BindHost = "127.0.0.1" };
         await Assert.ThrowsAsync<OrgBindingsValidationException>(() => ApplianceHostBuilder.BuildAsync(options with { PluginDirectory = null }));
         await Assert.ThrowsAsync<OrgBindingsValidationException>(() => ApplianceHostBuilder.BuildAsync(options with { IngressInboxOverride = "off" }));
         await using (var server = await ApplianceHostBuilder.BuildAsync(options))
