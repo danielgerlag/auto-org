@@ -172,7 +172,7 @@ class _Scenario:
 
     def snapshot(self, event_start: int) -> dict[str, Any]:
         e = self.engine
-        budgets = (e.budgets.get_snapshot(c) for c in self.correlations)
+        budgets = (e.budgets.peek_snapshot(c) for c in self.correlations)
         return deepcopy({
             "elapsedMs": self.elapsed, "paused": list(self.paused), "observations": self.observations,
             "events": e.flight_log[event_start:], "lawSha256": e.bundle["lawSha256"], "escalations": e.escalations,
@@ -252,8 +252,12 @@ def run_scenario(p: dict[str, Any], engine_factory: Callable[..., Any]) -> dict[
                 raise ValueError(f"Expected nonempty script for {section}.{key}")
             for a in script:
                 if (not isinstance(a, dict) or a.get("failure") not in (None, "unknown", "temporary", "permanent")
-                        or a.get("pause") in ("", "modelRetry") or ("call" in a and not isinstance(a["call"]["name"], str))):
+                        or ("pause" in a and (not isinstance(a["pause"], str) or a["pause"] in ("", "modelRetry")))
+                        or ("call" in a and (not isinstance(a["call"]["name"], str) or not isinstance(a["call"].get("args", {}), dict)))):
                     raise ValueError(f"Invalid answer for {section}.{key}")
+                for field in ("inputTokens", "outputTokens"):
+                    if field in a and (type(a[field]) is not int or not 0 <= a[field] <= 2_147_483_647):
+                        raise ValueError(f"Invalid {field} for {section}.{key}")
     run = _Scenario(p)
     bindings = Path(p["bindingsPath"])
     cfg = load_bindings(bindings)

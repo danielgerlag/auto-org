@@ -164,7 +164,14 @@ public partial class DotNetRuntimeTckAdapter
                     if (a is not JsonObject || a["failure"]?.GetValue<string>() is not (null or "unknown" or "temporary" or "permanent")
                         || a["pause"]?.GetValue<string>() is "" or "modelRetry")
                         throw new InvalidDataException($"Invalid answer for {section}.{key}");
-                    if (a["call"] is { } call) _ = Text(call, "name");
+                    if (a["call"] is { } call)
+                    {
+                        _ = Text(call, "name");
+                        _ = call["args"]?.AsObject();
+                    }
+                    foreach (var field in new[] { "inputTokens", "outputTokens" })
+                        if (a[field] is { } count && count.GetValue<int>() < 0)
+                            throw new InvalidDataException($"Invalid {field} for {section}.{key}");
                 }
             }
             var bundle = OrgBundle.FromManifestJson(request["bundle"]!.ToJsonString(), ProofPolicy.DevBfs);
@@ -222,7 +229,12 @@ public partial class DotNetRuntimeTckAdapter
                 _closing = true;
                 stop.Cancel();
                 foreach (var gate in _paused.Values) gate.TrySetCanceled();
-                await Task.WhenAll(_workers);
+                var workers = Task.WhenAll(_workers);
+                try { await workers; }
+                catch (OperationCanceledException) when (workers.IsCanceled && stop.IsCancellationRequested)
+                {
+                    // Preserve the schedule error that triggered cancellation of paused turns.
+                }
             }
         }
 
@@ -314,11 +326,7 @@ public partial class DotNetRuntimeTckAdapter
                 }),
                 privateMemory = spec.Agents.SelectMany(a => a.PrivateMemoryDecls.Select(m =>
                     new { agent = a.Name, store = m.Name, entries = engine.Memory.ReadPrivate(a.Name, a.Name, m.Name) })),
-                budgets = _correlations.Select(engine.Budgets.GetSnapshot).Select(b => new
-                {
-                    b.CorrelationId, b.TotalTokens, b.TotalUsd, b.ReservedUsd, b.ElapsedMs, b.Breached, b.BreachedBudgetName,
-                    b.OnExceededAction, b.EscalateRole, b.BreachReason
-                }),
+                budgets = _correlations.Select(engine.Budgets.PeekSnapshot),
                 shadow = JsonSerializer.SerializeToNode(engine.ShadowRunner?.Records ?? [])
             }).AsObject();
         }

@@ -275,6 +275,14 @@ public sealed class CorrelationBudgetTracker
             return ToSnapshotLocked(correlationId, ledger);
     }
 
+    /// <summary>Observe spend without starting the latency clock for an unused correlation.</summary>
+    public BudgetSnapshot PeekSnapshot(string correlationId)
+    {
+        if (!_ledgers.TryGetValue(correlationId, out var ledger))
+            return new(correlationId, 0, 0, 0, false, null, null, null, null);
+        lock (ledger.Gate) return ToSnapshotLocked(correlationId, ledger);
+    }
+
     private void EvaluateLocked(CorrelationLedger ledger, int projectedTokens = 0, double projectedUsd = 0.0)
     {
         if (ledger.Breached || _budgets.Count == 0) return;

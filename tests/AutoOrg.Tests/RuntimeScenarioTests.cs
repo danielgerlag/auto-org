@@ -82,9 +82,12 @@ public sealed class RuntimeScenarioTests
             Order(results[0], "commit", "tool", "output", "tool", "error");
             var calls = Observations(results[0]);
             Assert.Equal("Second", calls[1]!["tool"]!.ToString());
+            Assert.Equal("K", calls[1]!["callerKey"]?.ToString());
             Assert.Equal("K", calls[3]!["args"]!["id"]!.ToString());
             Assert.Equal(2, Actor(results[0])["pending_batches"]![0]!["delivered_through"]!.GetValue<int>());
             Assert.Equal("First", calls[0]!["batch"]!["effects"]![2]!["tool_name"]!.ToString());
+            Assert.Equal(calls[0]!["batch"]!["effects"]![2]!["idempotency_key"]!.ToString(), calls[3]!["idempotencyKey"]!.ToString());
+            Assert.NotEqual(calls[1]!["idempotencyKey"]!.ToString(), calls[3]!["idempotencyKey"]!.ToString());
             Order(results[1]);
             Order(results[3], "tool");
             Assert.Equal(calls[3]!["idempotencyKey"]!.ToString(), Observations(results[3])[0]!["idempotencyKey"]!.ToString());
@@ -98,16 +101,44 @@ public sealed class RuntimeScenarioTests
             Assert.Equal(1, Actor(results[0])["pending_batches"]![0]!["limited_attempts"]!.GetValue<int>());
             Assert.Contains(Actor(results[2])["pending_batches"]!.AsArray(), b => b!["dead"]?.GetValue<bool>() == true);
 
-            var capped = delivery.Replace("msg Start", "budget Cap { max_latency_ms: 50 on_exceeded: halt } msg Start");
-            results = await Run(capped, [Submit("Desk", "Start", "a"), new JsonObject { ["op"] = "advance", ["ms"] = 51 },
+            var capped = delivery.Replace("msg Start", "budget Cap { max_latency_ms: 1000 on_exceeded: halt } msg Start");
+            results = await Run(capped, [Submit("Desk", "Start", "a"), new JsonObject { ["op"] = "advance", ["ms"] = 1001 },
                 Submit("Desk", "Start", "b")], bindings: """
                 [tools.Second]
                 backend = "native"
                 cost_usd_per_call = 0.10
                 """);
             Assert.Equal(0.10, results[0]!["budgets"]![0]!["totalUsd"]!.GetValue<double>());
+            Assert.Equal(1001, results[1]!["budgets"]![0]!["elapsedMs"]!.GetValue<int>());
             Assert.True(results[2]!["budgets"]![0]!["breached"]!.GetValue<bool>());
             Assert.DoesNotContain(Observations(results[2]), o => o!["kind"]!.ToString() == "tool");
+
+            results = await Run("""
+                org Review version "1.0.0"
+                msg Start(id: Id)
+                judge Screen(body: Str) {
+                  model: decision_tier("fast")
+                  questions { risky: noul("Risky") }
+                }
+                extern points(amount: Int) -> Int ensures result >= 0
+                actor Desk[id: Id] {
+                  state { count: Int = 0 }
+                  on s: Start from Client {
+                    let risk = judge Screen("request")
+                    let n = extern points(5)
+                    count = n
+                  }
+                }
+                """, [Submit("Desk", "Start", "a")],
+                """{"judges":{"Screen":[{"result":{"risky":false},"inputTokens":4}]},"externs":{"points":[{"result":8}]}}""",
+                """
+                [judges.decision_tiers.fast]
+                provider = "scripted"
+                deployment = "local"
+                """);
+            Order(results[0], "judge", "extern", "commit");
+            Assert.Equal(8, Count(results[0]));
+            Assert.Equal(4, results[0]!["budgets"]![0]!["totalTokens"]!.GetValue<int>());
 
             File.WriteAllText(Path.Combine(dir.FullName, "candidate.toml"), "[tunables]\n\"Route#0\" = 0.60\n");
             results = await Run("""
@@ -233,12 +264,24 @@ public sealed class RuntimeScenarioTests
                 """);
             Order(results[0], "model", "modelRetry");
             Assert.Equal(2000, Observations(results[0])[1]!["delayMs"]!.GetValue<int>());
-            Assert.Contains(Observations(results[2]), o => o!["kind"]!.ToString() == "output");
+            Assert.Contains(Observations(results[0])[0]!["tools"]!.AsArray(), t => t!.ToString() == "propose_memory_NotesStore");
+            Order(results[2], "model", "model", "model", "output");
             Assert.Equal(12, results[2]!["budgets"]![0]!["totalTokens"]!.GetValue<int>());
             Assert.Single(results[2]!["memory"]!["NotesStore"]!["staged"]!.AsArray());
             Assert.Empty(results[3]!["memory"]!["NotesStore"]!["staged"]!.AsArray());
             Assert.Equal("worked", results[3]!["memory"]!["Audit"]!["canonical"]![0]!.ToString());
             Order(results[4], "error");
+
+            var badSchedule = new JsonObject
+            {
+                ["bundle"] = Bundle(work), ["bindingsPath"] = Path.Combine(dir.FullName, "bindings.toml"),
+                ["steps"] = new JsonArray(Submit("Desk", "Open", "o"), Submit("Desk", "Start", "a")),
+                ["tools"] = JsonNode.Parse("""{"Lookup.find":[{"pause":"forgotten"}]}""")
+            };
+            var refused = await adapter.InvokeAsync("run_scenario", badSchedule);
+            Assert.False(refused.Ok);
+            Assert.Equal("ADAPTER_ERROR", refused.ErrorCode);
+            Assert.Contains("Unreleased", refused.ErrorMessage);
         }
         finally { dir.Delete(recursive: true); }
     }
