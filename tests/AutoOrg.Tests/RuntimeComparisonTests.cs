@@ -114,6 +114,13 @@ public sealed class RuntimeComparisonTests
                     Assert.Throws<InvalidDataException>(() => ScenarioEvidence.Compare(request, missing, missing, sample.Sidecars != null));
                 }
                 if (index == 45) steps[0]!["shadow"]!.AsArray().Clear();
+                else if (index == 232)
+                {
+                    var retry = steps.Last()!;
+                    Assert.Contains("AGENT_RUN", Events(retry));
+                    retry["observations"]!.AsArray().Clear();
+                    retry["events"]!.AsArray().Clear();
+                }
                 else if (index is 72 or 47)
                 {
                     foreach (var step in steps) step!["escalations"]!.AsArray().Clear();

@@ -184,10 +184,13 @@ internal static class ScenarioEvidence
         foreach (var commit in commits) CheckEffects(commit, ir);
         var outputs = observations.Where(o => o["kind"]!.ToString() == "output").ToList();
         var effects = commits.Where(c => c["batch"] != null).SelectMany(c => Rows(c["batch"]!.AsObject(), "effects")).ToList();
-        var outstanding = Rows(step, "actors").SelectMany(a => Rows(a, "pending_batches"))
-            .SelectMany(b => Rows(b, "effects").Skip(BatchCount(b, "delivered_through")))
-            .ToList();
+        static IEnumerable<JsonObject> Pending(JsonObject snapshot) => Rows(snapshot, "actors").SelectMany(a => Rows(a, "pending_batches"))
+            .SelectMany(b => Rows(b, "effects").Skip(BatchCount(b, "delivered_through")));
+        var outstanding = Pending(step).ToList();
         var waiting = outstanding.Where(e => e["kind"]!.ToString() == "emit").Select(e => e["envelope"]!["envelope_id"]!.ToString()).ToHashSet();
+        var released = previous == null ? [] : Pending(previous).Where(e => e["kind"]!.ToString() == "emit"
+            && !waiting.Contains(e["envelope"]!["envelope_id"]!.ToString())).ToList();
+        CheckAgentEmits(step, ir, events, effects.Concat(released));
         foreach (var effect in effects.Where(e => e["kind"]!.ToString() == "invoke_tool"))
             tools.Add(effect["idempotency_key"]!.ToString());
         foreach (var call in observations.Where(o => o["kind"]!.ToString() == "tool" && o["answer"]!["failure"] == null))
@@ -652,18 +655,15 @@ internal static class ScenarioEvidence
             CheckActorTrace(step, ir, input, events, paused.Count);
         else if (submit)
             CheckStatefulIngress(step, ir, input["envelope"]!, events);
-        CheckAgentEmits(step, ir, events);
         CheckCalls(step, input, events, paused);
     }
 
-    private static void CheckAgentEmits(JsonObject step, JsonNode ir, List<JsonObject> events)
+    private static void CheckAgentEmits(JsonObject step, JsonNode ir, List<JsonObject> events, IEnumerable<JsonObject> effects)
     {
         foreach (var agent in ir["agents"]!.AsArray())
         {
             var name = agent!["name"]!.ToString();
-            var deliveries = Rows(step, "observations").Where(o => o["kind"]!.ToString() == "commit" && o["batch"] != null)
-                .SelectMany(o => Rows(o["batch"]!.AsObject(), "effects"))
-                .Count(effect => effect["kind"]!.ToString() == "emit" && effect["envelope"]!["target"]!.ToString() == name);
+            var deliveries = effects.Count(effect => effect["kind"]!.ToString() == "emit" && effect["envelope"]!["target"]!.ToString() == name);
             deliveries += events.Count(e => e["eventKind"]!.ToString() == "AGENT_EMIT"
                 && e["detail"]!.ToString().EndsWith($" -> {name}", StringComparison.Ordinal));
             if (deliveries == 0) continue;
