@@ -182,6 +182,8 @@ public static partial class TlaEmitter
     private static void CheckSetConversion(string typeName, string what)
     {
         var declared = OrgFile.UnwrapOptionalType(typeName);
+        while (declared.StartsWith("List<", StringComparison.Ordinal) && declared.EndsWith('>'))
+            declared = OrgFile.UnwrapOptionalType(declared[5..^1].Trim());
         if (declared.StartsWith("Set<", StringComparison.Ordinal) && declared is not ("Set<Str>" or "Set<Id>" or "Set<Role>" or "Set<Hash>"))
             throw new TlaEmitException($"{what} requires typed set conversion ({declared}); use the BFS checker.");
     }

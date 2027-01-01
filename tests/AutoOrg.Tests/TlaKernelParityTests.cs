@@ -13,17 +13,19 @@ public sealed class TlaKernelParityTests
     private static void Agrees(string src, bool expectedPass, string? property = null)
         => TlaVerificationTests.AssertTlcAgreesWithBfs(src, expectedPass, property);
 
-    [Fact]
-    public void TypedSetTaskArgument_RequiresElementValidation()
+    [Theory]
+    [InlineData("Set<Str>", "Set<Int>")]
+    [InlineData("List<Set<Str>>", "List<Set<Int>>")]
+    public void TypedSetTaskArgument_RequiresElementValidation(string source, string target)
     {
-        var spec = AorgParser.Parse("""
+        var spec = AorgParser.Parse($$"""
             org Tasks
-              msg Go(id: Id, tags: Set<Str>)
+              msg Go(id: Id)
               role Boss sla 1h timeout expire
-              task Review(tags: Set<Int>) { prompt "rate" response { approved: Bool } }
+              task Review(tags: {{target}}) { prompt "rate" response { approved: Bool } }
               actor A[id: Id] {
-                state { sent: Bool = false }
-                on m: Go from Client { sent = true assign Review(m.tags) -> Boss }
+                state { sent: Bool = false tags: {{source}} = {} }
+                on m: Go from Client { sent = true assign Review(tags) -> Boss }
               }
               verify V {
                 input Client: Go -> A

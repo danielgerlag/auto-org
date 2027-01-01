@@ -256,7 +256,7 @@ def coerce_state_value(value: Any, decl: Mapping[str, Any], *, add: bool = False
             element = _element_type(unwrap_optional_type(type_name), "Set")
             if element is None:
                 raise ValueError(f"Cannot add a member to {type_name}.")
-            return set_member(coerce(value, element, state=True))
+            return next(iter(coerce([value], type_name, state=True)))
         return coerce(value, type_name, state=True)
     except (TypeError, ValueError, OverflowError) as exc:
         raise OrgContractViolationError(f"EVAL_ERROR: state field {decl['name']} ({type_name}): {exc}") from exc

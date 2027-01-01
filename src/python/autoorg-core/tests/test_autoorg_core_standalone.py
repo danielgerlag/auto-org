@@ -363,6 +363,12 @@ def test_structured_members_are_coerced_only_at_the_destination() -> None:
     assert to_json_value(coerce([[2], [1], [2]], "Set<List<Int>>", state=True)) == [[1], [2]]
 
 
+def test_role_set_add_matches_replacement_and_reload() -> None:
+    fields = [{"name": "roles", "typeName": "Set<Role>", "defaultValue": _lit([1])}]
+    body = [{"$type": "assign", "targetField": "roles", "setAdd": True, "value": _lit(2)}]
+    assert _run(_synthetic_bundle(body, fields), {})["state"].fields["roles"] == {"1", "2"}
+
+
 def test_set_hash_representation_and_signed_zero() -> None:
     from autoorg_core.kernel import net_str, _snapshot
     from autoorg_core.value_types import coerce, literal_set, member_text
