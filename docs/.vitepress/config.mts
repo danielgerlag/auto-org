@@ -111,7 +111,7 @@ export default defineConfig({
 
     socialLinks: [
       { icon: 'github', link: 'https://github.com/danielgerlag/auto-org' },
-      { icon: 'discord', link: 'https://discord.gg/5Qbu98WUcS', ariaLabel: 'Discord' },
+      { icon: 'discord', link: 'https://discord.gg/39d3tYAwgY', ariaLabel: 'Discord' },
       { icon: 'youtube', link: 'https://www.youtube.com/@auto-org', ariaLabel: 'YouTube' }
     ],
 
@@ -224,7 +224,7 @@ export default defineConfig({
       {
         text: 'Community',
         items: [
-          { text: 'Discord', link: 'https://discord.gg/5Qbu98WUcS' },
+          { text: 'Discord', link: 'https://discord.gg/39d3tYAwgY' },
           { text: 'GitHub Discussions', link: 'https://github.com/danielgerlag/auto-org/discussions' },
           { text: 'YouTube', link: 'https://www.youtube.com/@auto-org' },
           { text: 'Report an Issue', link: 'https://github.com/danielgerlag/auto-org/issues' },

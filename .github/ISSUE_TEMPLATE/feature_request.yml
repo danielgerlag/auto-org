@@ -5,7 +5,7 @@ body:
   - type: markdown
     attributes:
       value: |
-        For open-ended design brainstorming, consider starting a thread in [GitHub Discussions](https://github.com/danielgerlag/auto-org/discussions) or on [Discord](https://discord.gg/5Qbu98WUcS) first.
+        For open-ended design brainstorming, consider starting a thread in [GitHub Discussions](https://github.com/danielgerlag/auto-org/discussions) or on [Discord](https://discord.gg/39d3tYAwgY) first.
 
   - type: textarea
     id: problem
