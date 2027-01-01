@@ -591,7 +591,14 @@ public sealed class OrgStepKernel
                         var boundHash = rt.PayloadHashExpr is null
                             ? ""
                             : ExprEvaluator.Evaluate(rt.PayloadHashExpr, evalEnv, _kernel._tunableOverrides)?.ToString() ?? "";
-                        var reqRoles = rolesObj is IEnumerable<string> rs ? rs.ToList() : rolesObj is not null ? [rolesObj.ToString()!] : [];
+                        // The ordinal determines the durable effect identity. Only sets lack a declared order.
+                        IEnumerable<string> reqRoles = rolesObj switch
+                        {
+                            ISet<string> roles => roles.Order(StringComparer.Ordinal),
+                            IEnumerable<string> ordered => ordered,
+                            null => [],
+                            _ => [rolesObj.ToString()!]
+                        };
                         foreach (var roleName in reqRoles)
                             _outbox.Add(new RoleTaskOutbox(roleName, rt.TaskName, SnapshotPayload(ctxArgs), boundHash));
                         break;

@@ -15,6 +15,23 @@ public sealed class ActorSugarTests
     }
 
     [Fact]
+    public void RoleSetsAssignInOrdinalOrder()
+    {
+        var spec = AorgParser.Parse("""
+            org Review version "1"
+            msg Start(id: Id)
+            role Legal sla 8h timeout expire
+            role Audit sla 8h timeout expire
+            approval Check(id: Id) { prompt "Proceed?" }
+            actor Desk[id: Id] {
+              on m: Start from Lead { assign Check(id) -> {Legal, Audit} on_hash id }
+            }
+            """);
+        var done = Assert.IsType<Committed>(Run(spec));
+        Assert.Equal(new[] { "Audit", "Legal" }, done.Outbox.Cast<RoleTaskOutbox>().Select(t => t.RoleName));
+    }
+
+    [Fact]
     public void PatternsAndForwardActionsLowerToHygienicByValueCode()
     {
         var spec = AorgParser.Parse("""
