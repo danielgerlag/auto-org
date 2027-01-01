@@ -10,6 +10,15 @@ import tempfile
 import zipfile
 
 
+def portable_path(name):
+    return len(name) <= 512 and all(
+        re.fullmatch(r"[A-Za-z0-9_+.-]{1,255}", part)
+        and not part.endswith(".")
+        and not re.match(r"(con|prn|aux|nul|com[0-9]|lpt[0-9])(\.|$)", part, re.I)
+        for part in name.split("/")
+    )
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("project", type=Path)
@@ -17,9 +26,7 @@ def main():
     parser.add_argument("--version", required=True)
     parser.add_argument("--output", type=Path, default=Path("dist-release"))
     args = parser.parse_args()
-    if not re.fullmatch(r"[a-z0-9][a-z0-9-]{0,63}", args.id) or re.fullmatch(
-        r"con|prn|aux|nul|com[0-9]|lpt[0-9]", args.id
-    ):
+    if not re.fullmatch(r"[a-z0-9][a-z0-9-]{0,63}", args.id) or not portable_path(args.id):
         parser.error("expected a lowercase plugin id")
     if not re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?", args.version):
         parser.error("expected a release version without the v prefix")
@@ -35,17 +42,25 @@ def main():
         if len(deps) != 1:
             parser.error("expected one published .deps.json")
         assembly = deps[0].name.removesuffix(".deps.json") + ".dll"
-        if not (publish / assembly).is_file() or (publish / "plugin.json").exists():
-            parser.error("missing entry assembly or conflicting plugin.json")
+        if not (publish / assembly).is_file():
+            parser.error("missing entry assembly")
+        files = {}
+        seen = {"plugin.json"}
+        for path in sorted(publish.rglob("*")):
+            name = path.relative_to(publish).as_posix()
+            if path.is_symlink() or not portable_path(name) or name.lower() in seen:
+                parser.error(f"unsupported or duplicate plugin path: {name}")
+            seen.add(name.lower())
+            if path.is_file():
+                files[name] = path
         manifest = {
             "schemaVersion": 1, "contractVersion": 1, "id": args.id,
             "version": args.version, "entryAssembly": assembly,
         }
         with zipfile.ZipFile(asset, "w", compression=zipfile.ZIP_DEFLATED) as archive:
             archive.writestr("plugin.json", json.dumps(manifest))
-            for path in sorted(publish.rglob("*")):
-                if path.is_file():
-                    archive.write(path, path.relative_to(publish).as_posix())
+            for name, path in files.items():
+                archive.write(path, name)
     print(f"{hashlib.sha256(asset.read_bytes()).hexdigest()}  {asset.name}")
 
 

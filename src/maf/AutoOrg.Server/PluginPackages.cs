@@ -72,7 +72,9 @@ internal static class PluginPackages
         ValidateId(id);
         RejectLink(root);
         var path = Path.Combine(root, id);
-        Read(path, id);
+        RejectLink(path);
+        // Keep the package marker guard, but allow recovery from broken binaries or metadata.
+        RejectLink(Path.Combine(path, "plugin.json"));
         var removed = Path.Combine(root, $".remove-{Guid.NewGuid():N}");
         Directory.Move(path, removed);
         Directory.Delete(removed, recursive: true);
@@ -152,7 +154,12 @@ internal static class PluginPackages
             || targets.ValueKind != JsonValueKind.Object
             || !targets.TryGetProperty(".NETCoreApp,Version=v10.0", out var target)
             || target.ValueKind != JsonValueKind.Object
-            || !target.EnumerateObject().Any(item => item.Name.StartsWith(name + "/", StringComparison.Ordinal)))
+            || !target.EnumerateObject().Any(item => item.Name.StartsWith(name + "/", StringComparison.Ordinal)
+                && item.Value.ValueKind == JsonValueKind.Object
+                && item.Value.TryGetProperty("runtime", out var runtime)
+                && runtime.ValueKind == JsonValueKind.Object
+                && runtime.TryGetProperty(manifest.EntryAssembly, out var dll)
+                && dll.ValueKind == JsonValueKind.Object))
             throw new InvalidDataException("Expected a portable .NET 10 plugin with matching dependencies.");
         return manifest;
     }
