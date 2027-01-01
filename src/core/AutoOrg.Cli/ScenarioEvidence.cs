@@ -248,8 +248,21 @@ internal static class ScenarioEvidence
         }
         // Generated actor cases drain synchronously: each emit yields one output (direct
         // or relayed), and each replay starts another turn before the step boundary.
-        var batches = observations.Where(o => o["kind"]!.ToString() == "commit" && o["batch"] != null)
-            .Select(o => o["batch"]!.AsObject()).ToList();
+        var writes = observations.Where(o => o["kind"]!.ToString() == "commit" && o["batch"] != null).ToList();
+        // Generated decisions are unconditional, lowered statements before the emit.
+        // A stash write has not reached them yet; its replay has its own commit.
+        var decisions = new List<(string Principal, string Correlation)>();
+        foreach (var write in writes)
+        {
+            var actor = ir["actors"]!.AsArray().Single(a => a!["name"]!.ToString() == write["actorName"]!.ToString())!;
+            var handler = actor["handlers"]!.AsArray().Single(h => h!["msgType"]!.ToString() == write["msgType"]!.ToString())!;
+            foreach (var statement in handler["body"]!.AsArray().Where(s => s!["$type"]!.ToString() == "let_decide"))
+                decisions.Add(($"Decision:{statement!["decisionName"]}", write["correlationId"]!.ToString()));
+        }
+        if (!decisions.SequenceEqual(events.Where(e => e["eventKind"]!.ToString() == "DECISION_EVAL")
+            .Select(e => (e["principal"]!.ToString(), e["correlationId"]!.ToString()))))
+            throw new InvalidDataException("Incomplete decision evaluation evidence");
+        var batches = writes.Select(o => o["batch"]!.AsObject()).ToList();
         var effects = batches.SelectMany(b => Rows(b, "effects")).ToList();
         if (effects.Count(e => e["kind"]!.ToString() == "invoke_tool") != Flights("OUTBOX_IRREVERSIBLE_CALL")
             || effects.Count(e => e["kind"]!.ToString() == "emit") + directStateless != Count("output"))
@@ -283,8 +296,13 @@ internal static class ScenarioEvidence
             stored.Add((actor, row["key"]!.ToString()));
             var state = row["state"]!.AsObject();
             Require(state, "fields:object set_fields:array processed_ids:array stashed_envelopes:array");
-            Fields(state["fields"]!.AsObject(), stateFields(actor));
+            var declarations = stateFields(actor);
+            Fields(state["fields"]!.AsObject(), declarations);
             Strings(state["set_fields"]!.AsArray(), true);
+            var sets = declarations.Where(f => f!["typeName"]!.ToString().StartsWith("Set<", StringComparison.Ordinal))
+                .Select(f => f!["name"]!.ToString()).Order(StringComparer.Ordinal);
+            if (!sets.SequenceEqual(state["set_fields"]!.AsArray().Select(n => n!.ToString())))
+                throw new InvalidDataException($"Invalid set_fields for {actor}");
             Strings(state["processed_ids"]!.AsArray(), true);
             if (state.ContainsKey("actor_version")) Require(state, "actor_version");
             if (state.ContainsKey("effect_ledger"))
