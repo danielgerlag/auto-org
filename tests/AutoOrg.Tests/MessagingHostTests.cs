@@ -60,6 +60,7 @@ public sealed class MessagingHostTests : IDisposable
         public Func<BrokerMessage, CancellationToken, Task<AdmissionDisposition>> Admit { get; private set; } = null!;
         public List<(string Name, string Id)> Sends { get; } = [];
         public bool Fail { get; set; }
+        public Action? DuringSend { get; set; }
         public string? Journal { get; set; }
         private void Record(string action)
         {
@@ -78,6 +79,8 @@ public sealed class MessagingHostTests : IDisposable
         {
             Sends.Add((output.Name, message.Id));
             Record(output.Name);
+            DuringSend?.Invoke();
+            cancellationToken.ThrowIfCancellationRequested();
             if (Fail && output.Name == "first") throw new IOException("no confirmation");
             return Task.CompletedTask;
         }
@@ -196,6 +199,32 @@ public sealed class MessagingHostTests : IDisposable
             stop.Cancel();
             await run;
         }
+    }
+
+    [Fact]
+    public async Task ShutdownDefersUnconfirmedSendWithoutChargingAnAttempt()
+    {
+        var config = Config;
+        var factory = new Factory();
+        using var stopping = new CancellationTokenSource();
+        factory.Instance.DuringSend = stopping.Cancel;
+        await using (var host = await Open(config, factory))
+        {
+            host.ApplicationStopping = stopping.Token;
+            await using var engine = new OrgFabricEngine(host, _bundle, ProofPolicy.DevBfs, config, [], new AutoRespondRoleTaskHandler());
+            await engine.SubmitExternalAsync("corr", "Client", "Desk", "Inbound", new() { ["id"] = "K", ["n"] = 5 }, "root");
+            var state = await engine.ActorStore.LoadOneAsync("Desk", "K", _bundle.Spec.Actors[0]);
+            var pending = Assert.Single(state!.PendingBatches);
+            Assert.Equal(0, pending.Attempts);
+            Assert.Null(pending.FirstFailedAtUtc);
+        }
+        var first = Assert.Single(factory.Instance.Sends);
+        var replacement = new Factory();
+        await using var reopened = await Open(config, replacement);
+        await using var restarted = new OrgFabricEngine(reopened, _bundle, ProofPolicy.DevBfs, config, [], new AutoRespondRoleTaskHandler());
+        Assert.Equal(1, await restarted.RecoverPendingOutboxesAsync());
+        Assert.Contains(first, replacement.Instance.Sends);
+        Assert.Single(restarted.GetExternalOutputs());
     }
 
     private sealed class Clock : TimeProvider

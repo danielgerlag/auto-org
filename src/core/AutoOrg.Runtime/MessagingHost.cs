@@ -105,7 +105,6 @@ public sealed class MessagingHost : IAsyncDisposable
     public async Task DeliverAsync(ExternalOutputEvent output, CancellationToken ct)
     {
         using var linked = CancellationTokenSource.CreateLinkedTokenSource(ct, ApplicationStopping);
-        ct = linked.Token;
         var envelope = new OrgEnvelope(output.EnvelopeId, output.CorrelationId, output.Sender, "External",
             output.MsgType, output.Payload, output.RootEnvelopeId);
         async Task PublishAsync(MessagingOutput binding)
@@ -115,7 +114,13 @@ public sealed class MessagingHost : IAsyncDisposable
             var id = "mo_" + InboxEntryCodec.Sha256Hex(IngressLane.EncodeLengthPrefixed(_org, binding.Connection, binding.Name, envelope.EnvelopeId));
             try
             {
-                await _providers[binding.Connection].SendAsync(binding, message with { Id = id }, ct).ConfigureAwait(false);
+                linked.Token.ThrowIfCancellationRequested();
+                await _providers[binding.Connection].SendAsync(binding, message with { Id = id }, linked.Token).ConfigureAwait(false);
+            }
+            catch (OperationCanceledException) when (ApplicationStopping.IsCancellationRequested && !ct.IsCancellationRequested)
+            {
+                // The fabric lease and Orleans grain both preserve deferred work without charging a failure.
+                throw new DeliveryDeferredException("messaging_shutdown");
             }
             catch (Exception ex) when (!ct.IsCancellationRequested)
             {
