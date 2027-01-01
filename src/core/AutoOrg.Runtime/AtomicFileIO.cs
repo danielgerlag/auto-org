@@ -27,11 +27,18 @@ internal static class AtomicFileIO
     /// <summary>Writes the whole file or nothing.</summary>
     /// <param name="flush">Also survive a power cut, which costs a disk flush.</param>
     public static void WriteAllText(string path, string content, bool flush = true)
+        => WriteBytes(path, Encoding.UTF8.GetBytes(content), flush);
+
+    public static void WriteBytes(string path, ReadOnlySpan<byte> content, bool flush = true)
     {
         var (full, tmp) = Prepare(path);
         try
         {
-            WriteNew(tmp, content, flush);
+            using (var stream = new FileStream(tmp, FileMode.CreateNew, FileAccess.Write, FileShare.None))
+            {
+                stream.Write(content);
+                stream.Flush(flushToDisk: flush);
+            }
             Replace(tmp, full);
         }
         catch
@@ -78,6 +85,21 @@ internal static class AtomicFileIO
     /// <inheritdoc cref="Replace"/>
     public static Task ReplaceAsync(string source, string path, CancellationToken ct)
         => WhileInUseAsync(() => { File.Move(source, path, overwrite: true); return Task.FromResult(true); }, path, source, ct);
+
+    public static bool Matches(string path, ReadOnlyMemory<byte> expected) => WhileInUse(() =>
+    {
+        using var stream = OpenRead(path, FileOptions.SequentialScan);
+        if (stream.Length != expected.Length) return false;
+        Span<byte> buffer = stackalloc byte[8192];
+        var remaining = expected.Span;
+        while (!remaining.IsEmpty)
+        {
+            var length = stream.Read(buffer);
+            if (length == 0 || !remaining.StartsWith(buffer[..length])) return false;
+            remaining = remaining[length..];
+        }
+        return true;
+    }, path);
 
     public static string ReadAllText(string path) => WhileInUse(() =>
     {

@@ -115,7 +115,7 @@ public sealed class ServerSecurityPolicy
             // duplicate stack trace on stdout while starting with default logging.
             if (options.ReportingStartupErrors is { } starting)
                 builder.Logging.AddFilter<Microsoft.Extensions.Logging.Console.ConsoleLoggerProvider>(
-                    "Microsoft.Extensions.Hosting.Internal.Host", level => level != LogLevel.Error || !starting());
+                    "Microsoft.Extensions.Hosting.Internal.Host", level => level >= LogLevel.Information && (level != LogLevel.Error || !starting()));
         }
     }
 

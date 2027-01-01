@@ -440,6 +440,35 @@ public sealed class RoleSlaTimeoutTests
     }
 
     [Fact]
+    public async Task DeferredInbox_JsonPagesSeeOtherWritersAndKeepExpiryOrder()
+    {
+        var dir = NewDir();
+        try
+        {
+            var a = new JsonFileDeferredRoleTaskStore(dir);
+            var b = new JsonFileDeferredRoleTaskStore(dir);
+            var now = DateTimeOffset.UtcNow;
+            var task = new DeferredRoleTaskRecord("b", "scope", "corr", "Gate", "key", "id",
+                "Lead", "Approve", "hash", new Dictionary<string, object?>(), null, new Dictionary<string, object?>(), now,
+                ExpiresAt: now);
+            await a.UpsertAsync(task, default);
+            await a.UpsertAsync(task with { TaskId = "a", Resolving = true }, default);
+            await a.UpsertAsync(task with { Scope = "other" }, default);
+            var page = a.Page("scope", 1, 1);
+            Assert.Equal(2, page.Total);
+            Assert.Equal("b", Assert.Single(page.Rows).TaskId);
+            Assert.Equal("b", Assert.Single(await a.ListExpiredAsync("scope", now, default)).TaskId);
+            await b.TryRemoveAsync("scope", "b", default);
+            await b.UpsertAsync(task with { TaskId = "c" }, default);
+            Assert.Equal("c", Assert.Single(a.Page("scope", 1, 1).Rows).TaskId);
+            await a.UpsertAsync(task with { TaskId = "d" }, default);
+            Assert.Equal(3, b.Page("scope", 0, 1).Total);
+            Assert.Empty(b.Page("scope", 3, 1).Rows);
+        }
+        finally { TryDelete(dir); }
+    }
+
+    [Fact]
     public async Task DeferredInbox_JsonReloadCoversStaleAssignmentsAndEscalations()
     {
         var dir = NewDir();
@@ -473,6 +502,12 @@ public sealed class RoleSlaTimeoutTests
         Assert.Single(await writer.SweepExpiredAsync());
         var tasks = await updater.ListAsync();
         Assert.Equal(3, tasks.Count);
+        var middle = await updater.PageAsync(1, 1, default);
+        Assert.Equal(3, middle.Total);
+        Assert.Equal(tasks[1].TaskId, Assert.Single(middle.Rows).TaskId);
+        var empty = await updater.PageAsync(3, 1, default);
+        Assert.Equal(3, empty.Total);
+        Assert.Empty(empty.Rows);
         Assert.All(tasks, task => Assert.Equal(task.RequestedAt.AddMinutes(10), task.ExpiresAt));
         await updater.UpdateRolesAsync([primary, desk]);
         await updater.AssignRoleTaskAsync(req with { CorrelationId = "removed", RoleName = "Desk" });

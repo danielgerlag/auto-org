@@ -65,6 +65,8 @@ internal sealed class ActorInstances
     private readonly Queue<(string Actor, string Key)> _resident = new();
     private readonly IActorStateStore _store;
     private readonly ConcurrentDictionary<string, ConcurrentDictionary<string, ActorInstanceState?>> _states = new(StringComparer.Ordinal);
+    // Upgrades can retire an actor while its committed keys remain queryable.
+    private readonly ConcurrentDictionary<string, ActorDecl> _lastDeclaration = new(StringComparer.Ordinal);
     private readonly ConcurrentDictionary<string, BundleVersion> _pinned = new(StringComparer.Ordinal);
     private readonly SemaphoreSlim _upgradeGate = new(1, 1);
     private readonly object _activeTurnsLock = new();
@@ -153,7 +155,7 @@ internal sealed class ActorInstances
         if (state is not null) return state;
         // JsonDir reads synchronously. Never publish from an unlocked query, which
         // could race a turn and replace its newer state with a stale disk snapshot.
-        var actor = VersionOf(actorName, key).Actors[actorName];
+        var actor = VersionOf(actorName, key).Actors.GetValueOrDefault(actorName) ?? _lastDeclaration[actorName];
         return _store.LoadOneAsync(actorName, key, actor).GetAwaiter().GetResult()?.State
             ?? throw new InvalidDataException($"Persisted actor state missing for {actorName}/{key}.");
     }
@@ -207,8 +209,11 @@ internal sealed class ActorInstances
 
     private void AddActors(BundleVersion version)
     {
-        foreach (var name in version.Actors.Keys)
+        foreach (var (name, actor) in version.Actors)
+        {
+            _lastDeclaration[name] = actor;
             _states.TryAdd(name, new ConcurrentDictionary<string, ActorInstanceState?>(StringComparer.Ordinal));
+        }
     }
 
     private static string InstanceId(string actorName, string key) => $"{actorName}::{key}";

@@ -114,8 +114,11 @@ internal static class RoleTaskHttp
             return Slice(webhook.ListPending().OrderBy(t => t.GateId, StringComparer.Ordinal).ToArray(), t => View(t.GateId, t.CorrelationId, t.ActorName, t.ActorKey, t.RoleName, t.TaskName, t.BoundHash,
                 t.ContextArgs, t.Schema, t.ActorStateSnapshot, ("expiresAt", t.ExpiresAt)));
         if (org.RoleTasks.Deferred is { } deferred)
-            return Slice(await deferred.ListAsync(ct), t => View(t.TaskId, t.CorrelationId, t.ActorName, t.ActorKey, t.RoleName, t.TaskName, t.BoundHash,
-                t.ContextArgs, t.Schema, t.ActorStateSnapshot, ("requestedAt", t.RequestedAt), ("expiresAt", t.ExpiresAt), ("resolving", t.Resolving)));
+        {
+            var page = await deferred.PageAsync(offset, limit, ct);
+            return (page.Rows.Select(t => View(t.TaskId, t.CorrelationId, t.ActorName, t.ActorKey, t.RoleName, t.TaskName, t.BoundHash,
+                t.ContextArgs, t.Schema, t.ActorStateSnapshot, ("requestedAt", t.RequestedAt), ("expiresAt", t.ExpiresAt), ("resolving", t.Resolving))).ToList(), page.Total);
+        }
         return Slice(org.RoleTasks.Interactive.GetPending(), t => View(t.TaskId, t.CorrelationId, t.ActorName, t.ActorKey, t.RoleName, t.TaskName, t.BoundHash,
             t.ContextArgs, t.Schema, t.ActorStateSnapshot, ("requestedAt", t.RequestedAt), ("rootEnvelopeId", t.RootEnvelopeId)));
     }

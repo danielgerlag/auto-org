@@ -52,6 +52,10 @@ public sealed class PersistenceContractTests : IDisposable
         Assert.Equal(2, engine.GetAllActorStates()["Counter"].Count);
         await Increment("a", "3");
         Assert.Equal(2, Convert.ToInt32(engine.GetActorState("Counter", "a")!["count"]));
+
+        var retired = Source[..Source.IndexOf("actor Counter", StringComparison.Ordinal)];
+        engine.HotSwapBundle(OrgBundle.Build(AorgParser.Parse(retired), retired, new ProofAttestation("dev_bfs", true, 1, 0, [], "test")));
+        Assert.Equal(1, Convert.ToInt32(engine.GetAllActorStates()["Counter"]["b"]["count"]));
     }
 
     [Fact]
