@@ -365,6 +365,7 @@ public sealed record OrgBindingsConfig(
         AgentCompactions ?? new Dictionary<string, CompactionBindingEntry>(StringComparer.Ordinal);
     /// <summary>Only the desktop and hosted servers listen. Every other host refuses them (<see cref="OrgBindingsLoader.ValidateAgainstSpec"/>).</summary>
     public IReadOnlyDictionary<string, EventBindingEntry> Events { get; init; } = new Dictionary<string, EventBindingEntry>(StringComparer.Ordinal);
+    public MessagingBindings Messaging { get; init; } = MessagingBindings.Empty;
     /// <summary>Every outside service named here, to act on or to listen to.</summary>
     public IEnumerable<ToolBindingEntry> Services => ToolBindings.Values.Concat(Events.Values.Select(e => e.Source));
     public IReadOnlyDictionary<string, AgentSandboxBindingEntry> AgentSandboxBindings =>
@@ -421,6 +422,7 @@ public static class OrgBindingsLoader
         McpServerBindingEntry? mcpServerBinding = null;
         var mcpServerTools = new Dictionary<string, McpServerToolEntry>(StringComparer.Ordinal);
         var events = new Dictionary<string, EventBindingEntry>(StringComparer.Ordinal);
+        var messaging = new MessagingTables();
         CompactionBindingEntry? threadCompaction = null;
         CopilotBindingEntry? copilotBinding = null;
         SandboxBindingEntry? sandboxBinding = null;
@@ -439,7 +441,11 @@ public static class OrgBindingsLoader
 
         void FlushSection()
         {
-            if (section.StartsWith("models.tiers.", StringComparison.Ordinal))
+            if (MessagingTables.Owns(section))
+            {
+                messaging.Add(section, sectionIsArrayTable, currentRawProps, value => TomlValue(value, Expand));
+            }
+            else if (section.StartsWith("models.tiers.", StringComparison.Ordinal))
             {
                 var tierName = Unquote(section["models.tiers.".Length..]);
                 IReadOnlyList<string>? allowBuiltin = currentRawProps.TryGetValue("allow_builtin_tools", out var rawAllow)
@@ -855,8 +861,12 @@ public static class OrgBindingsLoader
             }
 
             int eq = line.IndexOf('=');
+            if (MessagingTables.Owns(section) && (eq <= 0 || line.StartsWith('[')))
+                throw new OrgBindingsValidationException($"Invalid assignment in [{section}].");
             if (eq <= 0) continue;
             var key = Unquote(line[..eq].Trim());
+            if (MessagingTables.Owns(section) && key.Contains('.') && key == line[..eq].Trim())
+                throw new OrgBindingsValidationException($"Quote dotted destinations in [{section}].");
             var val = line[(eq + 1)..].Trim();
 
             if (!sectionIsArrayTable && IsProviderSection(section))
@@ -872,7 +882,7 @@ public static class OrgBindingsLoader
                 tunables[key] = double.Parse(val, CultureInfo.InvariantCulture);
             else
             {
-                if ((section == "mcp_server" || section.StartsWith("mcp_server.tools.", StringComparison.Ordinal) || section.StartsWith("events.", StringComparison.Ordinal)) && currentRawProps.ContainsKey(key))
+                if ((MessagingTables.Owns(section) || section == "mcp_server" || section.StartsWith("mcp_server.tools.", StringComparison.Ordinal) || section.StartsWith("events.", StringComparison.Ordinal)) && currentRawProps.ContainsKey(key))
                     throw new OrgBindingsValidationException($"Duplicate key '{key}' in [{section}].");
                 currentProps[key] = Expand(Unquote(val));
                 currentRawProps[key] = val;
@@ -938,7 +948,7 @@ public static class OrgBindingsLoader
             fileBinding,
             sandboxBinding,
             agentSandboxes.Count > 0 ? agentSandboxes : null,
-            mcpServerBinding) { Events = events };
+            mcpServerBinding) { Events = events, Messaging = messaging.Build() };
     }
 
     private static readonly string[] EventKeys =
@@ -1363,7 +1373,7 @@ public static class OrgBindingsLoader
     private static bool IsProviderSection(string section) =>
         section.Length > 0
         && !section.Contains('.', StringComparison.Ordinal)
-        && section is not ("tunables" or "threads" or "actors" or "files" or "checkpointer" or "telemetry" or "shadow" or "copilot" or "server" or "ingress" or "delivery" or "sandboxes" or "agents" or "mcp_server" or "events");
+        && section is not ("tunables" or "threads" or "actors" or "files" or "checkpointer" or "telemetry" or "shadow" or "copilot" or "server" or "ingress" or "delivery" or "sandboxes" or "agents" or "mcp_server" or "events" or "messaging" or "inputs" or "outputs");
 
     private static SandboxBindingEntry ParseSandboxesSection(
         Dictionary<string, string> raw,
@@ -1837,6 +1847,7 @@ public static class OrgBindingsLoader
 
     public static void ValidateAgainstSpec(OrgBindingsConfig config, OrgSpec spec)
     {
+        config.Messaging.Validate(spec);
         if (config.Events.Count > 0)
             throw new OrgBindingsValidationException(
                 $"[events.{config.Events.Keys.First()}] works only in organizations created from an AI app (aorg-server --profile desktop or hosted). Nothing listens to it here.");
