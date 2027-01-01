@@ -174,6 +174,39 @@ public static class OrgValueTypes
         return result;
     }
 
+    /// <summary>Check external fields against the active schema before routing, key selection or state coercion.</summary>
+    public static void ValidateIngressPayload(OrgSpec spec, string msgType, IReadOnlyDictionary<string, object?> payload)
+    {
+        var declaration = spec.Messages.FirstOrDefault(m => m.Name == msgType);
+        if (declaration is null) return; // Timers and reminders have synthetic message types.
+        foreach (var field in declaration.Fields)
+        {
+            if (!payload.TryGetValue(field.Name, out var value)) continue;
+            if (!Valid(field.TypeName, value))
+                throw new OrgValueTypeException(msgType, field.Name, field.TypeName, value, "Invalid field value.");
+        }
+
+        bool Valid(string typeName, object? value)
+        {
+            if (value is JsonElement json) value = FromJson(json);
+            if (value is null) return OrgFile.IsOptionalType(typeName);
+            var type = OrgFile.UnwrapOptionalType(typeName);
+            if (TryGetElementType(type, "List", out var element) || TryGetElementType(type, "Set", out element))
+                return AsSequence(value) is { } items && items.All(v => Valid(element, v));
+            return type switch
+            {
+                "Int" => CoerceInt(value) is int,
+                "Int64" => CoerceInt(value) is int or long,
+                "Float" or "Double" or "Decimal" => CoerceFloat(value) is double d && double.IsFinite(d),
+                "Bool" => value is bool,
+                "Str" or "Hash" => value is string,
+                "Id" => value is string id && !string.IsNullOrWhiteSpace(id),
+                _ => spec.Enums.FirstOrDefault(e => e.Name == type) is not { } decl ||
+                    value is string text && decl.Values.Contains(text, StringComparer.Ordinal)
+            };
+        }
+    }
+
     /// <summary>
     /// Coerces a message payload to its declared field types: the boundary where values enter the org. A declared
     /// `Int` field must then hold a 32-bit int, the only `Int` the kernel's checked arithmetic and every verifier
@@ -221,14 +254,14 @@ public static class OrgValueTypes
 
     /// <summary>
     /// Coerces an extern or pre-commit tool return value to its declared return type and validates that a declared
-    /// `Int` return holds a 32-bit integer (null is allowed for nullable or absent results).
+    /// `Int` return holds a 32-bit integer (null is allowed only for optional results).
     /// </summary>
     /// <exception cref="OrgValueTypeException">A declared `Int` return value holds something other than a 32-bit integer.</exception>
     public static object? CoerceReturnValue(string subject, string returnType, object? value)
     {
         var coerced = Coerce(value, returnType);
         var baseType = OrgFile.UnwrapOptionalType(returnType);
-        if (baseType == "Int" && coerced is not (null or int))
+        if (baseType == "Int" && coerced is not int && !(coerced is null && OrgFile.IsOptionalType(returnType)))
             throw new OrgValueTypeException(subject, "result", returnType, coerced);
         ValidateFileValue(subject, "result", returnType, coerced);
         return coerced;

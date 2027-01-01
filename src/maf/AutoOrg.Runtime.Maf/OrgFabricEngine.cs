@@ -33,6 +33,8 @@ public sealed class OrgFabricEngine : IOrgIngressEngine, IOutboxStatsSource, IAs
     private readonly EnclosingDelivery _enclosing = new();
     private readonly List<ExternalOutputEvent> _externalOutputs = [];
     private volatile bool _disposed;
+    private readonly object _disposeLock = new();
+    private Task? _disposeTask;
     private OutboxBacklogStats _cachedOutboxStats;
 
     private BundleVersion Current => _instances.Current;
@@ -430,7 +432,13 @@ public sealed class OrgFabricEngine : IOrgIngressEngine, IOutboxStatsSource, IAs
         return recovered;
     }
 
-    public async ValueTask DisposeAsync()
+    public ValueTask DisposeAsync()
+    {
+        lock (_disposeLock)
+            return new ValueTask(_disposeTask ??= DisposeCoreAsync());
+    }
+
+    private async Task DisposeCoreAsync()
     {
         _disposed = true;
         // Deliveries that a sweep left running still use what is disposed below. One that hangs is left behind.
@@ -728,6 +736,14 @@ public sealed class OrgFabricEngine : IOrgIngressEngine, IOutboxStatsSource, IAs
         _events.EmitNodeStatus(env.CorrelationId, env.Sender, "idle");
     }
 
+    private void ValidateSubmission(string correlationId, string msgType, IReadOnlyDictionary<string, object?> payload)
+    {
+        if (_disposed) throw new ObjectDisposedException(nameof(OrgFabricEngine));
+        ArgumentException.ThrowIfNullOrWhiteSpace(correlationId);
+        ArgumentNullException.ThrowIfNull(payload);
+        OrgValueTypes.ValidateIngressPayload(Current.Spec, msgType, payload);
+    }
+
     public Task SubmitExternalAsync(
         string correlationId,
         string externalSender,
@@ -755,6 +771,7 @@ public sealed class OrgFabricEngine : IOrgIngressEngine, IOutboxStatsSource, IAs
         int hopCount,
         string? rootEnvelopeId = null)
     {
+        ValidateSubmission(correlationId, msgType, payload);
         var context = _enclosing.Begin();
         context = context with
         {
@@ -823,6 +840,7 @@ public sealed class OrgFabricEngine : IOrgIngressEngine, IOutboxStatsSource, IAs
 
     public async Task<IngressHandoff> SubmitExternalWithHandoffAsync(OrgEnvelope env, CancellationToken ct, bool awaitForwardedCascade, int hopCount)
     {
+        ValidateSubmission(env.CorrelationId, env.MsgType, env.Payload);
         RecordExternalInput(env);
         var context = _enclosing.Begin();
         var root = env.RootEnvelopeId ?? context.InboxRoot ?? env.EnvelopeId;
