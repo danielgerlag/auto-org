@@ -53,6 +53,30 @@ public sealed class PluginPackageTests : IDisposable
     }
 
     [Theory]
+    [InlineData("null")]
+    [InlineData("{}")]
+    [InlineData("""{"runtime":{"Other.dll":{}}}""")]
+    public void RejectsMissingRuntimeEntry(string metadata)
+    {
+        Package(deps: false);
+        using (var zip = ZipFile.Open(Archive, ZipArchiveMode.Update))
+        using (var writer = new StreamWriter(zip.CreateEntry("AutoOrg.Tests.deps.json").Open()))
+            writer.Write("{\"targets\":{\".NETCoreApp,Version=v10.0\":{\"AutoOrg.Tests/1.0.0\":" + metadata + "}}}");
+        var hash = Convert.ToHexString(SHA256.HashData(File.ReadAllBytes(Archive)));
+        Assert.Throws<InvalidDataException>(() => PluginPackages.Install(Root, Archive, hash));
+    }
+
+    [Fact]
+    public void CanRemoveAndReinstallAfterLosingAnAssembly()
+    {
+        var hash = Package();
+        PluginPackages.Install(Root, Archive, hash);
+        File.Delete(Path.Combine(Root, "sample", "AutoOrg.Tests.dll"));
+        PluginPackages.Remove(Root, "sample");
+        Assert.Equal("sample", PluginPackages.Install(Root, Archive, hash).Id);
+    }
+
+    [Theory]
     [InlineData("../escape")]
     [InlineData("/absolute")]
     [InlineData("C:/outside")]
