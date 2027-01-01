@@ -1,0 +1,8 @@
+{
+  "envelopeId": "result-1",
+  "correlationId": "delivery-1",
+  "sender": "OrderManager",
+  "target": "External",
+  "msgType": "OrderConfirmed",
+  "payload": {"order_id": "ord-1", "trace": "trace-1"}
+}

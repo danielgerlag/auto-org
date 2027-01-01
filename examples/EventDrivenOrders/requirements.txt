@@ -1,0 +1,4 @@
+azure-storage-queue>=12.12,<13
+boto3>=1.35,<2
+confluent-kafka>=2.8,<3
+python-qpid-proton>=0.41.1,<1

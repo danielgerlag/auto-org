@@ -10,7 +10,17 @@ from autoorg_core.tck_adapter import run_stdio_tck_adapter
 
 
 fault = sys.argv[1]
-if fault == "extend":
+if fault == "duplicate":
+    from autoorg_core.kernel import TurnSession
+
+    original_rebase = TurnSession.rebase_state
+
+    def rebase(self, fresh):
+        fresh.processed_envelope_ids.discard(self.env.envelope_id)
+        original_rebase(self, fresh)
+
+    TurnSession.rebase_state = rebase
+elif fault == "extend":
     original_policy = OutboxRetryPolicy.from_binding
     OutboxRetryPolicy.from_binding = staticmethod(lambda binding: replace(original_policy(binding), window_seconds=24 * 3600))
 elif fault == "extra-hop":

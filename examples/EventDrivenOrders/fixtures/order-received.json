@@ -1,0 +1,5 @@
+{
+  "id": "delivery-1",
+  "body": {"order": {"id": "ord-1", "amount": "42"}},
+  "headers": {"trace-id": "trace-1", "private": "do-not-forward"}
+}

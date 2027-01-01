@@ -2165,8 +2165,7 @@ public static class AorgCliRunner
         return new StdioRuntimeTckAdapter(OrleansCommand(File.Exists(sibling) ? sibling : "aorg-server"));
     }
 
-    internal static string OrleansCommand(string executable)
-        => $"\"{executable.Replace("\\", "\\\\").Replace("\"", "\\\"")}\" certify-orleans";
+    internal static string[] OrleansCommand(string executable) => [executable, "certify-orleans"];
 
     private static async Task<int> CmdCertifyAsync(string[] args, TextWriter stdout, TextWriter stderr, CliTheme t, CancellationToken ct)
     {
@@ -2192,7 +2191,7 @@ public static class AorgCliRunner
                 return await OrleansCertificationHarness.RunAsync(server, ct, suiteFilter);
             }
             await using IRuntimeTckAdapter adapter = builtin is not null
-                ? new DotNetRuntimeTckAdapter()
+                ? CertificationWorker.Start()
                 : new StdioRuntimeTckAdapter(adapterCmd!);
             return await RuntimeCertificationHarness.RunAsync(adapter, suiteFilter, ct);
         }

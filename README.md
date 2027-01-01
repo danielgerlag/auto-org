@@ -29,6 +29,7 @@ AI agents are great at reasoning and drafting, and unreliable at enforcing hard 
 - **Formally verified before deployment:** Built-in static analysis, SMT checks, bounded model checking (`aorg verify`), and unbounded proofs (`aorg prove`) catch broken approval gates and produce concrete counterexamples offline.
 - **Safe side effects & human roles:** Stateful actors with persistent storage use a [durable outbox](docs/persistence.md#tool-delivery-order) for `irreversible` calls. Recovery is at least once, so destinations must deduplicate the supplied idempotency keys. Stateless workers deliver from memory. Human `approval` and structured `task` gates support SLAs and escalation.
 - **Compile once, run anywhere:** One proof-carrying bundle (`*.orgir.json`) runs on the no-code [`aorg-server`](https://auto-org.io/server), [`.NET 10` (MAF & Orleans)](https://auto-org.io/maf-guide), or [`Python 3.12` (LangGraph)](https://auto-org.io/langgraph-guide).
+- **[Process orders from a broker](examples/EventDrivenOrders/):** Run one verified order workflow against Kafka, AMQP 1.0, AWS SQS and SNS, or Azure Storage Queues. Change the bindings, not the actor. [Local Kafka walkthrough](https://auto-org.io/messaging/getting-started).
 
 ---
 

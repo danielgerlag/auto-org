@@ -1,5 +1,8 @@
 # Broker message mappings
 
+Try these rules with the [runnable orders example](/messaging/getting-started) or
+[preview a fixture offline](/cli#test-a-messaging-binding-offline).
+
 Use a bindings file to reshape broker JSON without changing the organization's message declarations.
 The .NET and Python SDKs parse and validate the same rules. Loading the file does **not** install a
 broker driver, start a listener, or publish a message. A host and a matching provider are required.
