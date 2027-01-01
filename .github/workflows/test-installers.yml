@@ -32,7 +32,9 @@ permissions:
   actions: read
 
 jobs:
+  # A PR's CI run has no macOS binaries, so this tests published packages only.
   homebrew-macos:
+    if: ${{ inputs.pr_run_id == '' }}
     runs-on: macos-latest
     env:
       HOMEBREW_NO_AUTO_UPDATE: 1
@@ -46,14 +48,7 @@ jobs:
         with:
           python-version: "3.12"
 
-      - uses: ./.github/actions/install-pr-artifacts
-        if: ${{ inputs.pr_run_id != '' }}
-        with:
-          run-id: ${{ inputs.pr_run_id }}
-          manager: homebrew
-
       - name: Install aorg and aorg-server from the Homebrew tap
-        if: ${{ inputs.pr_run_id == '' }}
         run: |
           set -euo pipefail
           brew tap autonomous-organization/tap

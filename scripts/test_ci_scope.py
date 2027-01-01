@@ -19,7 +19,7 @@ class ScopeTests(unittest.TestCase):
         self.assertEqual(set(), select_jobs(["docs/public/logo.svg", "docs/public/auto-org-mark-dark.svg", "docs/package.json"]))
 
     def test_runtime_and_harness_dependencies(self):
-        shared_runtime = set(JOBS) - {"helm", "tlaps", "microsaas_macos", "desktop_safeguards", "messaging"}
+        shared_runtime = set(JOBS) - {"helm", "tlaps", "microsaas", "desktop_safeguards", "messaging"}
         cases = {
             "src/messaging/AutoOrg.Messaging.Kafka/Kafka.cs": {"dotnet", "messaging", "binaries"},
             "scripts/check_installed_plugins.py": {"dotnet", "binaries"},
@@ -87,7 +87,7 @@ class ScopeTests(unittest.TestCase):
                 {"dotnet", "dotnet_examples", "snippets"},
             "examples/ExternContractGate/langgraph/app.py": {"python", "dotnet_examples"},
             "examples/MicroSaaSCompany/world/web/walkthroughs.js":
-                {"dotnet", "dotnet_examples", "python", "snippets", "microsaas_macos"},
+                {"dotnet", "dotnet_examples", "python", "snippets", "microsaas"},
             "specs/tla/PersistenceBatches.tla": {"dotnet", "persistence_tla"},
             "specs/tla/proofs/PerKeyInduction.tla": {"tlaps"},
             "scripts/check_tla_proofs.sh": {"tlaps"},
@@ -117,7 +117,7 @@ class ScopeTests(unittest.TestCase):
 
     def test_safeguard_mutations_run_only_for_safeguards_and_their_tests(self):
         server = {"dotnet", "orleans", "persistence", "persistence_tla", "binaries", "desktop", "windows_arm"}
-        shared_runtime = set(JOBS) - {"helm", "tlaps", "microsaas_macos", "messaging"}
+        shared_runtime = set(JOBS) - {"helm", "tlaps", "microsaas", "messaging"}
         cases = {
             "src/maf/AutoOrg.Server/Desktop/OwnerGate.cs": server | {"desktop_safeguards"},
             "src/maf/AutoOrg.Server/Desktop/DesktopHost.cs": server | {"desktop_safeguards"},

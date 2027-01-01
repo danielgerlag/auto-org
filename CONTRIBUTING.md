@@ -60,7 +60,8 @@ Run **Test installers** to check Homebrew, Chocolatey, and Scoop. It downloads
 the plugins for the installed server, checks that a wrong digest fails, then
 installs, lists, and removes all four plugins in a temporary directory. To test
 a trusted PR from this repository, supply the `pr_run_id` of a CI run that
-produced both `binaries-*` and `server-plugins` artifacts.
+produced both `binaries-*` and `server-plugins` artifacts. CI builds no macOS
+binaries, so a PR run skips the macOS Homebrew check.
 
 Before publishing the SDK packages, configure PyPI trusted publishing for
 `autoorg-messaging-amqp`, `autoorg-messaging-aws`, `autoorg-messaging-azure-storage`,

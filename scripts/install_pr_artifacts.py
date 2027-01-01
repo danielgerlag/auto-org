@@ -28,7 +28,9 @@ def install(manager, version, checksums, base_url, work):
 
     if manager == "homebrew":
         tap = "auto-org/pr-build"
-        rendered = brew.render_all(version, checksums)
+        # CI builds no macOS archives, but a formula names one. Linux never downloads it.
+        absent = {f"{spec['archive_prefix']}-osx-arm64.tar.gz": "0" * 64 for spec in brew.FORMULAE}
+        rendered = brew.render_all(version, absent | checksums)
         run("brew", "tap-new", "--no-git", tap)
         repo = subprocess.check_output(["brew", "--repo", tap], text=True).strip()
         formulae = Path(repo) / "Formula"

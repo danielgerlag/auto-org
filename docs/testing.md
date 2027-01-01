@@ -55,12 +55,12 @@ Pushes to `main` run the entire CI suite. Configure branch protection to require
 even when jobs are skipped. It fails if change detection fails or any selected
 job fails, is cancelled, or is unexpectedly skipped.
 
-If a required macOS job is cancelled, check the job annotations and confirm
-the run is still for the candidate commit. When GitHub reports no hosted runner
-acquired the job, wait for capacity to recover, then use **Re-run failed jobs**
-on that run (or **Re-run all jobs** if cancelled jobs are omitted). Check the
-macOS results and **CI required** on that same commit before releasing. A PR
-Linux binary check alone cannot establish macOS readiness.
+CI does not run on macOS. The release workflow builds and smoke-tests the
+`osx-arm64` binaries, and signs them when signing is configured. If that fails, the
+GitHub release and its Homebrew, Chocolatey, Scoop and WinGet packages are not
+published, but the NuGet and PyPI packages may be.
+After a release, run **Test installers** to check the published Homebrew packages
+on macOS. Test changes to macOS-specific behavior on a Mac before merging them.
 
 Release verification blocks publication when NuGet cannot load advisory data
 (`NU1900`) or detects a high or critical vulnerability (`NU1903` or `NU1904`).

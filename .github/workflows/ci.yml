@@ -20,7 +20,7 @@ jobs:
       dotnet: ${{ steps.scope.outputs.dotnet }}
       dotnet_examples: ${{ steps.scope.outputs.dotnet_examples }}
       messaging: ${{ steps.scope.outputs.messaging }}
-      microsaas_macos: ${{ steps.scope.outputs.microsaas_macos }}
+      microsaas: ${{ steps.scope.outputs.microsaas }}
       python: ${{ steps.scope.outputs.python }}
       snippets: ${{ steps.scope.outputs.snippets }}
       binaries: ${{ steps.scope.outputs.binaries }}
@@ -337,10 +337,10 @@ jobs:
           path: ${{ runner.temp }}/dotnet-examples.json
           if-no-files-found: ignore
 
-  microsaas-macos:
+  microsaas-walkthroughs:
     needs: changes
-    if: needs.changes.outputs.microsaas_macos == 'true'
-    runs-on: macos-latest
+    if: needs.changes.outputs.microsaas == 'true'
+    runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
@@ -354,7 +354,7 @@ jobs:
         run: |
           dotnet build examples/MicroSaaSCompany/live --nologo -v:q
           python3 -m pip install playwright
-          python3 -m playwright install webkit
+          python3 -m playwright install --with-deps webkit
           python3 examples/MicroSaaSCompany/check_walkthroughs.py
 
   python-langgraph:
@@ -477,7 +477,6 @@ jobs:
         include:
           - {rid: linux-x64, os: ubuntu-latest, smoke: "true"}
           - {rid: linux-arm64, os: ubuntu-24.04-arm, smoke: "true"}
-          - {rid: osx-arm64, os: macos-latest, smoke: "true"}
           - {rid: win-x64, os: windows-latest, smoke: "true"}
     runs-on: ${{ matrix.os }}
     steps:
@@ -550,7 +549,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest, windows-latest]
+        os: [ubuntu-latest, windows-latest]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 90
     defaults:
@@ -708,7 +707,7 @@ jobs:
       - dotnet-and-tla
       - dotnet-examples
       - messaging-orders
-      - microsaas-macos
+      - microsaas-walkthroughs
       - python-langgraph
       - documentation-snippets
       - build-binaries

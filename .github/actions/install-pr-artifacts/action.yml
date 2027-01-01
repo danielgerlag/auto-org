@@ -30,8 +30,8 @@ runs:
       with:
         github-token: ${{ github.token }}
         run-id: ${{ inputs.run-id }}
-        # The release formula renderer requires checksums for all three Unix targets.
-        pattern: ${{ inputs.manager == 'homebrew' && 'binaries-@(osx-arm64|linux-x64|linux-arm64)' || 'binaries-win-x64' }}
+        # CI builds no macOS binaries. Only the release does.
+        pattern: ${{ inputs.manager == 'homebrew' && 'binaries-linux-@(x64|arm64)' || 'binaries-win-x64' }}
         merge-multiple: true
         path: dist-pr
 
