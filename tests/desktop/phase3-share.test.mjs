@@ -133,7 +133,7 @@ describe('phase 3: shared', { skip }, () => {
     // Alone at first, so that everything under way is on the replica that dies.
     await serve(1, [bank.url]);
     for (let i = 0; i < 6; i++) await clients.ben.call('create_org', { org_id: `letters${i}`, source: letters });
-    // Two of hers, because each one hangs too: recovered in turn, one of them never is, whichever comes first.
+    // Two of hers, because each one hangs too.
     const hers = ['A1', 'A2'];
     for (const ticket of hers) await clients.ana.call('create_org', { org_id: `mail-${ticket}`, source: letters });
     await as('ana', 'POST', '/desktop/model', { provider: 'api_key', key: models.issue(), endpoint: `${models.origin}/api/v1`, agentModel: 'openai/gpt-4o-mini', inputUsdPer1M: 0.01, outputUsdPer1M: 0.01 });
@@ -149,13 +149,17 @@ describe('phase 3: shared', { skip }, () => {
     // The claim of the replica that died lasts 30 seconds.
     const resumed = () => counts().every((n, i) => n > before[i]);
     const started = Date.now(), held = models.calls.length;
-    await until('her work to go on', () => resumed() || Date.now() - started >= 75_000, 75_000);
-    if (!resumed()) {
+    // A recovery waits 10 seconds for a call that hangs. In turn, no two of these would go on closer together than that. Each
+    // on its own, two of hers and two of his start as soon as their claims are over, which is within about 12 seconds.
+    const together = () => { const at = models.calls.slice(held).map(call => call.at); return at.some((time, i) => i > 0 && time - at[i - 1] < 7000); };
+    const independent = () => resumed() && together();
+    await until('her work to go on', () => independent() || Date.now() - started >= 75_000, 75_000);
+    if (!independent()) {
       // Distinguish serialized recovery from a replica that made no progress at all.
       assert.ok(models.calls.length > held, 'recovery started on the surviving replica');
       assert.equal((await as('ana', 'GET', '/owner/api/items')).status, 200);
     }
-    assert.ok(resumed(), "organizations recover independently");
+    assert.ok(independent(), "organizations recover independently");
   });
 
   test('a model connected on one replica is used by all of them at once', async () => {
