@@ -14,6 +14,31 @@ public class QueueTests
     private static MessagingInput Input(Dictionary<string, string> options) =>
         new("in", "storage", "Request", "worker", "external", options);
 
+    [Theory]
+    [InlineData("visibilty_timeout_seconds", "5")]
+    [InlineData("visibility_timeout_seconds", "0")]
+    [InlineData("max_dequeue_count", "abc")]
+    [InlineData("poison_queue", "source")]
+    [InlineData("envelope", "yes")]
+    public void InvalidInputNamesOptionAtStartup(string key, string value)
+    {
+        var connection = new MessagingConnection("storage", "azure-storage",
+            new Dictionary<string, string> { ["connection_string"] = "UseDevelopmentStorage=true" });
+        var input = Input(new() { ["queue"] = "source", [key] = value });
+        var error = Assert.Throws<OrgBindingsValidationException>(() => new AzureStorageFactory().Validate(connection, [input], []));
+        Assert.Contains(key, error.Message);
+    }
+
+    [Fact]
+    public void MalformedConnectionDoesNotExposeValue()
+    {
+        var connection = new MessagingConnection("storage", "azure-storage",
+            new Dictionary<string, string> { ["connection_string"] = "secret" });
+        var error = Assert.Throws<OrgBindingsValidationException>(() => new AzureStorageFactory().Create(connection));
+        Assert.Contains("connection_string", error.Message);
+        Assert.DoesNotContain("secret", error.Message);
+    }
+
     [Fact]
     public async Task RawModeRefusesUnsupportedFieldsBeforeSending()
     {
@@ -39,7 +64,8 @@ public class QueueTests
         using var stop = new CancellationTokenSource();
         service.Source.Next = QueuesModelFactory.QueueMessage("physical", "receipt", BinaryData.FromString(text), count);
         service.Source.Stop = stop;
-        await using var provider = new AzureStorageProvider(service);
+        var warnings = new List<string>();
+        await using var provider = new AzureStorageProvider(service, warnings.Add);
         int calls = 0;
         await Assert.ThrowsAnyAsync<OperationCanceledException>(() => provider.RunAsync(
             Input(new() { ["queue"] = "source" }), (_, _) =>
@@ -49,6 +75,14 @@ public class QueueTests
             }, stop.Token));
         Assert.Equal(text == "{}" && count <= 5 ? 1 : 0, calls);
         Assert.Equal(deleted, service.Source.Deleted);
+        if (poisoned)
+        {
+            var warning = Assert.Single(warnings);
+            Assert.Contains("physical", warning);
+            Assert.Contains("from 'source' to poison queue 'source-poison'", warning);
+            Assert.Contains(count >= 5 ? "max_dequeue_count" : text == "{}" ? "admission rejected" : "invalid JSON", warning);
+        }
+        else Assert.DoesNotContain(warnings, w => w.Contains("poison queue"));
         Assert.Equal(poisoned ? new[] { text } : Array.Empty<string>(), service.Poison.Sent);
     }
 

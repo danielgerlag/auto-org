@@ -1,4 +1,3 @@
-using System.Diagnostics;
 using System.Globalization;
 using System.Text;
 using System.Text.Json;
@@ -12,15 +11,50 @@ public sealed class AzureStorageFactory : IMessagingProviderFactory
 {
     public string Provider => "azure-storage";
 
-    public IMessagingProvider Create(MessagingConnection connection) =>
-        new AzureStorageProvider(new QueueServiceClient(Required(connection.Options, "connection_string")));
+    public void Validate(MessagingConnection connection, IEnumerable<MessagingInput> inputs, IEnumerable<MessagingOutput> outputs)
+    {
+        static void Check(string section, IReadOnlyDictionary<string, string> options, params string[] allowed)
+        {
+            foreach (var key in options.Keys)
+                if (!allowed.Contains(key))
+                    throw new OrgBindingsValidationException($"Unknown azure-storage option '{key}' in [{section}].");
+        }
+
+        Check($"messaging.{connection.Name}", connection.Options, "connection_string");
+        Required(connection.Options, "connection_string");
+        foreach (var input in inputs)
+        {
+            Check($"inputs.{input.Name}", input.Options, "queue", "envelope", "poison_queue",
+                "visibility_timeout_seconds", "max_dequeue_count");
+            AzureStorageProvider.ParseInput(input);
+        }
+        foreach (var output in outputs)
+        {
+            Check($"outputs.{output.Name}", output.Options, "queue", "envelope");
+            Required(output.Options, "queue");
+            if (!AzureStorageProvider.Envelope(output.Options) && (output.Headers?.Count > 0 || output.Key is not null))
+                throw new OrgBindingsValidationException("Azure Storage Queues require envelope=true for headers or key.");
+        }
+    }
+
+    public IMessagingProvider Create(MessagingConnection connection) => Create(connection, Console.Error.WriteLine);
+
+    public IMessagingProvider Create(MessagingConnection connection, Action<string> warn)
+    {
+        var value = Required(connection.Options, "connection_string");
+        try { return new AzureStorageProvider(new QueueServiceClient(value), warn); }
+        catch (Exception ex) when (ex is FormatException or ArgumentException)
+        {
+            throw new OrgBindingsValidationException($"Invalid azure-storage 'connection_string' in [messaging.{connection.Name}].");
+        }
+    }
 
     internal static string Required(IReadOnlyDictionary<string, string> options, string name) =>
         options.TryGetValue(name, out var value) && !string.IsNullOrWhiteSpace(value)
-            ? value : throw new ArgumentException($"azure-storage requires '{name}'.");
+            ? value : throw new OrgBindingsValidationException($"azure-storage requires '{name}'.");
 }
 
-internal sealed class AzureStorageProvider(QueueServiceClient service) : IMessagingProvider
+internal sealed class AzureStorageProvider(QueueServiceClient service, Action<string>? warn = null) : IMessagingProvider
 {
     private static readonly UTF8Encoding Utf8 = new(false, true);
     private sealed record WireMessage(string Id, string Body, Dictionary<string, string> Headers, string? Key);
@@ -31,11 +65,12 @@ internal sealed class AzureStorageProvider(QueueServiceClient service) : IMessag
         if (!options.TryGetValue(name, out var value)) return fallback;
         if (int.TryParse(value, NumberStyles.None, CultureInfo.InvariantCulture, out int n) && n > 0 && n <= max)
             return n;
-        throw new ArgumentException($"'{name}' must be between 1 and {max}.");
+        throw new OrgBindingsValidationException($"'{name}' must be between 1 and {max}.");
     }
 
-    private static bool Envelope(IReadOnlyDictionary<string, string> options) =>
-        bool.Parse(options.GetValueOrDefault("envelope", "false"));
+    internal static bool Envelope(IReadOnlyDictionary<string, string> options) =>
+        bool.TryParse(options.GetValueOrDefault("envelope", "false"), out var value)
+            ? value : throw new OrgBindingsValidationException("'envelope' must be true or false.");
 
     public Task SendAsync(MessagingOutput output, BrokerMessage message, CancellationToken cancellationToken)
     {
@@ -77,17 +112,23 @@ internal sealed class AzureStorageProvider(QueueServiceClient service) : IMessag
         return new(wire.Id, Utf8.GetBytes(wire.Body), wire.Headers, metadata, wire.Key);
     }
 
-    public async Task RunAsync(MessagingInput input, Func<BrokerMessage, CancellationToken, Task<AdmissionDisposition>> admit,
-        CancellationToken cancellationToken)
+    internal static (string, string, TimeSpan, int, bool) ParseInput(MessagingInput input)
     {
         var options = input.Options;
         var name = AzureStorageFactory.Required(options, "queue");
         var poison = options.GetValueOrDefault("poison_queue", name + "-poison");
         if (poison == name || string.IsNullOrWhiteSpace(poison) || poison.Length > 63)
-            throw new ArgumentException("Set poison_queue to a distinct queue name of at most 63 characters.");
+            throw new OrgBindingsValidationException("Set poison_queue to a distinct queue name of at most 63 characters.");
         var visibility = TimeSpan.FromSeconds(Number(options, "visibility_timeout_seconds", 30, 604800));
         var limit = Number(options, "max_dequeue_count", 5, int.MaxValue);
         var envelope = Envelope(options);
+        return (name, poison, visibility, limit, envelope);
+    }
+
+    public async Task RunAsync(MessagingInput input, Func<BrokerMessage, CancellationToken, Task<AdmissionDisposition>> admit,
+        CancellationToken cancellationToken)
+    {
+        var (name, poison, visibility, limit, envelope) = ParseInput(input);
         var queue = service.GetQueueClient(name);
         while (!cancellationToken.IsCancellationRequested)
         {
@@ -99,28 +140,37 @@ internal sealed class AzureStorageProvider(QueueServiceClient service) : IMessag
             }
             cancellationToken.ThrowIfCancellationRequested();
             var result = AdmissionDisposition.Reject;
+            var reason = "max_dequeue_count reached";
             if (delivery.DequeueCount <= limit)
             {
                 BrokerMessage? message;
                 try { message = Decode(delivery, name, envelope); }
                 catch (JsonException)
                 {
-                    Trace.TraceWarning("Invalid Azure Storage message {0}; sending to poison queue.", delivery.MessageId);
+                    reason = "invalid JSON or envelope";
                     message = null;
                 }
                 if (message is not null)
                 {
-                    try { result = await admit(message, cancellationToken); }
+                    try
+                    {
+                        result = await admit(message, cancellationToken);
+                        if (result == AdmissionDisposition.Reject) reason = "admission rejected";
+                    }
                     catch (Exception) when (!cancellationToken.IsCancellationRequested)
                     {
-                        Trace.TraceWarning("Admission failed for Azure Storage message {0}.", delivery.MessageId);
+                        if (delivery.DequeueCount < limit)
+                            warn?.Invoke($"Admission failed for Azure Storage message {delivery.MessageId} on '{name}', retrying.");
                         result = AdmissionDisposition.Retry;
                     }
                 }
             }
             if (result == AdmissionDisposition.Retry && delivery.DequeueCount < limit) continue;
             if (result is AdmissionDisposition.Reject or AdmissionDisposition.Retry)
+            {
                 await SendConfirmed(service.GetQueueClient(poison), delivery.Body.ToString(), cancellationToken);
+                warn?.Invoke($"Sent Azure Storage message {delivery.MessageId} from '{name}' to poison queue '{poison}' ({reason}).");
+            }
             else if (result != AdmissionDisposition.Accept)
                 throw new InvalidOperationException("Unknown admission disposition.");
             await queue.DeleteMessageAsync(delivery.MessageId, delivery.PopReceipt, cancellationToken);

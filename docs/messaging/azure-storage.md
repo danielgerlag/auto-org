@@ -47,6 +47,10 @@ also enables envelopes on input because it reads `trace-id` from a header.
 | `max_dequeue_count` | Input | `5` | 1 to 2147483647 |
 | `poison_queue` | Input | `<queue>-poison` | A different queue name, up to 63 characters |
 
+The .NET server validates these options at startup. Unknown options produce
+an error naming the binding and option. After Azure confirms a poison copy,
+the server logs the message ID, both queues, and the reason for the move.
+
 ## Wire format and delivery
 
 Send UTF-8 JSON text without Base64. In an envelope, `body` is a **string**
