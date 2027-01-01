@@ -45,6 +45,42 @@ public class KafkaTests
         admit.VerifyNoOtherCalls();
     }
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task ShutdownDuringProbeLeavesAdminPollThreadBeforeCleanup(bool fail)
+    {
+        using var stop = new CancellationTokenSource();
+        var consumer = new Mock<IConsumer<byte[], byte[]>>();
+        var probe = new TaskCompletionSource();
+        var started = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        int cleanupThread = 0;
+        var run = Task.Run(async () =>
+        {
+            try
+            {
+                var loop = KafkaProvider.ConsumeAsync(consumer.Object, (_, _) => throw new InvalidOperationException(),
+                    stop.Token, _ => Assert.Fail(), () => probe.Task, TimeSpan.Zero);
+                started.SetResult();
+                await loop;
+            }
+            finally { cleanupThread = Environment.CurrentManagedThreadId; }
+        });
+        await started.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        await stop.CancelAsync();
+        // Simulate the dedicated poll thread completing its task with inline continuations.
+        var poll = new Thread(() =>
+        {
+            if (fail) probe.SetException(new IOException("probe failed"));
+            else probe.SetResult();
+        });
+        poll.Start();
+        if (fail) await Assert.ThrowsAsync<IOException>(() => run.WaitAsync(TimeSpan.FromSeconds(5)));
+        else await run.WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.NotEqual(poll.ManagedThreadId, cleanupThread);
+        consumer.Verify(c => c.Consume(It.IsAny<TimeSpan>()), Times.Once);
+    }
+
     [Fact]
     public async Task MissingGroupFailsBeforeStartingConsumer()
     {

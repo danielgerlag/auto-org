@@ -74,10 +74,11 @@ internal sealed class KafkaProvider(string servers, Action<string> warn,
         while (!token.IsCancellationRequested)
         {
             using var consumer = create();
-            // Kafka treats subscriptions beginning with ^ as regexes, not literal topic names.
-            using var admin = topic.StartsWith('^') ? null : new DependentAdminClientBuilder(consumer.Handle).Build();
             try
             {
+                // The admin borrows the consumer handle and must be disposed before Close().
+                // Regex subscriptions have no single topic to describe.
+                using var admin = topic.StartsWith('^') ? null : new DependentAdminClientBuilder(consumer.Handle).Build();
                 consumer.Subscribe(topic);
                 await ConsumeAsync(consumer, admit, token, warn,
                     admin is null ? null : () => CheckTopicAsync(admin, topic, warn));
@@ -132,8 +133,9 @@ internal sealed class KafkaProvider(string servers, Action<string> warn,
 
     internal static async Task ConsumeAsync(IConsumer<byte[], byte[]> consumer,
         Func<BrokerMessage, CancellationToken, Task<AdmissionDisposition>> admit, CancellationToken token,
-        Action<Error> warn, Func<Task>? checkTopic)
+        Action<Error> warn, Func<Task>? checkTopic, TimeSpan? probeInterval = null)
     {
+        var idleTimeout = probeInterval ?? TimeSpan.FromSeconds(15);
         var lastActivity = Stopwatch.GetTimestamp();
         while (!token.IsCancellationRequested)
         {
@@ -150,8 +152,14 @@ internal sealed class KafkaProvider(string servers, Action<string> warn,
             token.ThrowIfCancellationRequested();
             if (record is null)
             {
-                if (checkTopic is null || Stopwatch.GetElapsedTime(lastActivity) < TimeSpan.FromSeconds(15)) continue;
-                await checkTopic();
+                if (checkTopic is null || Stopwatch.GetElapsedTime(lastActivity) < idleTimeout) continue;
+                try { await checkTopic(); }
+                finally
+                {
+                    // Confluent may complete the probe inline on its admin poll thread.
+                    // Move off that thread before polling again or joining it during disposal.
+                    await Task.Yield();
+                }
                 lastActivity = Stopwatch.GetTimestamp();
                 continue;
             }
