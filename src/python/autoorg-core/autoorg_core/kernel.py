@@ -397,7 +397,9 @@ def eval_decision(
             span = term["maxVal"] - term["minVal"]
             norm = 0.0 if span <= 0 else max(0.0, min(1.0, (raw - term["minVal"]) / span))
             score += term["weight"] * norm
-        return round(score, 6)
+        # Match Math.Round(score, 6): scale in binary64 before rounding ties to even.
+        # Python's round(score, 6) can pick the other side of a scaled midpoint.
+        return round(score * 1_000_000, 0) / 1_000_000 if abs(score) < 1e16 else score
 
     if hp == "protocol" and dec.get("protocol"):
         proto = dec["protocol"]
