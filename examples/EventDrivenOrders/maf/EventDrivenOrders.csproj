@@ -8,6 +8,7 @@
 
   <ItemGroup>
     <ProjectReference Include="../../../src/maf/AutoOrg.Runtime.Maf/AutoOrg.Runtime.Maf.csproj" />
+    <ProjectReference Include="../../../src/maf/AutoOrg.Runtime.Foundry/AutoOrg.Runtime.Foundry.csproj" />
     <ProjectReference Include="../../../src/messaging/AutoOrg.Messaging.Amqp/AutoOrg.Messaging.Amqp.csproj" />
     <ProjectReference Include="../../../src/messaging/AutoOrg.Messaging.Aws/AutoOrg.Messaging.Aws.csproj" />
     <ProjectReference Include="../../../src/messaging/AutoOrg.Messaging.AzureStorage/AutoOrg.Messaging.AzureStorage.csproj" />
