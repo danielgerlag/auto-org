@@ -2162,9 +2162,11 @@ public static class AorgCliRunner
     private static StdioRuntimeTckAdapter OrleansAdapter()
     {
         var sibling = Path.Combine(AppContext.BaseDirectory, OperatingSystem.IsWindows() ? "aorg-server.exe" : "aorg-server");
-        var command = File.Exists(sibling) ? $"\"{sibling}\"" : "aorg-server";
-        return new StdioRuntimeTckAdapter($"{command} certify-orleans");
+        return new StdioRuntimeTckAdapter(OrleansCommand(File.Exists(sibling) ? sibling : "aorg-server"));
     }
+
+    internal static string OrleansCommand(string executable)
+        => $"\"{executable.Replace("\\", "\\\\").Replace("\"", "\\\"")}\" certify-orleans";
 
     private static async Task<int> CmdCertifyAsync(string[] args, TextWriter stdout, TextWriter stderr, CliTheme t, CancellationToken ct)
     {

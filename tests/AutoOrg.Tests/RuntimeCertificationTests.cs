@@ -94,6 +94,12 @@ public sealed class RuntimeCertificationTests
         Assert.Equal(0, Convert.ToInt32(engine.GetActorState("Watch", "A")!["reminder_hits"]));
     }
 
+    [Theory]
+    [InlineData(@"\\server\shared tools\aorg-server.exe")]
+    [InlineData("tools with \"quotes\"/aorg-server")]
+    public void Orleans_command_preserves_the_sibling_executable_path(string executable)
+        => Assert.Equal([executable, "certify-orleans"], StdioRuntimeTckAdapter.TokenizeCommandLine(AorgCliRunner.OrleansCommand(executable)));
+
     [Fact]
     [Trait("Category", "OrleansCertification")]
     public async Task Orleans_profile_distinguishes_exclusions_and_never_claims_portable_certification()
