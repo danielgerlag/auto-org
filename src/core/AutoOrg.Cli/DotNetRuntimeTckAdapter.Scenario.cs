@@ -177,7 +177,7 @@ public partial class DotNetRuntimeTckAdapter
                 }
             }
             var bundle = OrgBundle.FromManifestJson(request["bundle"]!.ToJsonString(), ProofPolicy.DevBfs);
-            foreach (var actor in bundle.Spec.Actors) _storedActors.Add(actor.Name, actor);
+            RememberActors(bundle.Spec);
             var cfg = OrgRuntimeConfig.FromBindingsFile(Text(request, "bindingsPath"), bundle.Spec);
             var providers = cfg.ModelTiers.Values.Select(t => t.Provider).Concat(cfg.DecisionTiers.Values.Select(t => t.Provider));
             var steps = request["steps"]!.AsArray();
@@ -315,11 +315,17 @@ public partial class DotNetRuntimeTckAdapter
             finally { _boundary.TrySetResult(); }
         }
 
+        private void RememberActors(OrgSpec spec)
+        {
+            // Keep retired names, but never coerce pinned keys to a different law's field types.
+            foreach (var actor in spec.Actors)
+                _storedActors.TryAdd(actor.Name, actor with { StateFields = [] });
+        }
+
         private async Task<JsonObject> SnapshotAsync(OrgFabricEngine engine, CancellationToken ct)
         {
             var spec = engine.ActiveBundle.Spec;
-            // LoadAllAsync filters by declaration, but retired actors can still own dead letters.
-            foreach (var actor in spec.Actors) _storedActors[actor.Name] = actor;
+            RememberActors(spec);
             var entries = await engine.ActorStore.LoadAllAsync(_storedActors, ct);
             return Node(new
             {

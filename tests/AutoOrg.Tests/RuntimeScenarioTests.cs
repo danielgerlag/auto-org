@@ -116,6 +116,14 @@ public sealed class RuntimeScenarioTests
             Order(results[3]);
             Assert.True(JsonNode.DeepEquals(Actor(results[2]), Actor(results[3])));
 
+            var withSet = delivery.Replace("count: Int = 0", "count: Int = 0 tags: Set<Str> = {}");
+            var withString = withSet.Replace("1.0.0", "1.0.1").Replace("Set<Str> = {}", "Str = \"new\"");
+            results = await Run(withSet, [Submit("Desk", "Start", "pinned"),
+                new JsonObject { ["op"] = "upgrade", ["policy"] = "drain_in_flight", ["bundle"] = Bundle(withString) }]);
+            Order(results[1]);
+            Assert.Contains(Actor(results[1])["state"]!["set_fields"]!.AsArray(), f => f!.ToString() == "tags");
+            Assert.True(JsonNode.DeepEquals(Actor(results[0]), Actor(results[1])));
+
             var capped = delivery.Replace("msg Start", "budget Cap { max_latency_ms: 1000 on_exceeded: halt } msg Start");
             results = await Run(capped, [Submit("Desk", "Start", "a"), new JsonObject { ["op"] = "advance", ["ms"] = 1001 },
                 Submit("Desk", "Start", "b")], bindings: """
