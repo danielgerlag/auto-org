@@ -108,6 +108,22 @@ public class QueueTests
     }
 
     [Fact]
+    public async Task ConsumerReportsStatusAndCodeWithoutResponseContent()
+    {
+        var service = new Service();
+        var failure = new RequestFailedException(404, "private response\nheaders", "QueueNotFound", null);
+        service.Source.ReceiveError = failure;
+        await using var provider = new AzureStorageProvider(service);
+        var error = await Assert.ThrowsAsync<InvalidOperationException>(() => provider.RunAsync(
+            Input(new() { ["queue"] = "source" }), (_, _) => throw new InvalidOperationException(), default));
+        Assert.Contains("404", error.Message);
+        Assert.Contains("QueueNotFound", error.Message);
+        Assert.DoesNotContain("private", error.Message);
+        Assert.DoesNotContain("headers", error.Message);
+        Assert.Same(failure, error.InnerException);
+    }
+
+    [Fact]
     public async Task PoisonSendFailureLeavesSourceUnsettled()
     {
         var service = new Service();
@@ -128,6 +144,7 @@ public class QueueTests
 
     private sealed class FakeQueue : QueueClient
     {
+        public RequestFailedException? ReceiveError;
         public QueueMessage? Next;
         public CancellationTokenSource? Stop;
         public bool Deleted;
@@ -136,6 +153,7 @@ public class QueueTests
 
         public override Task<Response<QueueMessage>> ReceiveMessageAsync(TimeSpan? visibilityTimeout, CancellationToken cancellationToken)
         {
+            if (ReceiveError != null) throw ReceiveError;
             if (Next is null)
             {
                 Stop!.Cancel();

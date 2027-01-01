@@ -123,8 +123,15 @@ internal sealed class AwsProvider(IAmazonSQS sqs, IAmazonSimpleNotificationServi
         catch (Exception ex)
         {
             var region = sqs.Config.RegionEndpoint?.SystemName ?? sqs.Config.AuthenticationRegion;
+            var reason = ex switch
+            {
+                AmazonServiceException aws => $"HTTP {(int)aws.StatusCode}, {aws.ErrorCode}",
+                AmazonClientException => "Check AWS credentials and client configuration.",
+                InvalidOperationException => ex.Message,
+                _ => "Check the queue, region and redrive policy."
+            };
             throw new InvalidOperationException(
-                $"SQS input '{input.Name}' on queue '{queue}' in region '{region}' failed: {ex.GetType().Name}: {ex.Message}", ex);
+                $"SQS input '{input.Name}' on queue '{queue}' in region '{region}' failed: {ex.GetType().Name}: {reason}", ex);
         }
     }
 

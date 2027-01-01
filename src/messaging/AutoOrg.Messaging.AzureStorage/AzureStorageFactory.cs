@@ -2,6 +2,7 @@ using System.Globalization;
 using System.Text;
 using System.Text.Json;
 using AutoOrg.Core;
+using Azure;
 using Azure.Storage.Queues;
 using Azure.Storage.Queues.Models;
 
@@ -136,6 +137,20 @@ internal sealed class AzureStorageProvider(QueueServiceClient service, Action<st
     }
 
     public async Task RunAsync(MessagingInput input, Func<BrokerMessage, CancellationToken, Task<AdmissionDisposition>> admit,
+        CancellationToken cancellationToken)
+    {
+        try { await ConsumeAsync(input, admit, cancellationToken); }
+        catch (RequestFailedException ex)
+        {
+            // The SDK message can include response content, request headers and credentials.
+            var code = ex.ErrorCode is { Length: > 0 and <= 100 } value && value.All(char.IsAsciiLetterOrDigit)
+                ? value : "Unknown";
+            throw new InvalidOperationException(
+                $"Azure Storage input '{input.Name}' RequestFailedException (HTTP {ex.Status}, {code}).", ex);
+        }
+    }
+
+    private async Task ConsumeAsync(MessagingInput input, Func<BrokerMessage, CancellationToken, Task<AdmissionDisposition>> admit,
         CancellationToken cancellationToken)
     {
         var (name, poison, visibility, limit, envelope) = ParseInput(input);

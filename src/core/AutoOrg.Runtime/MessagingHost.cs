@@ -61,6 +61,14 @@ public sealed class MessagingHost : IAsyncDisposable
         }
     }
 
+    private static string Summary(Exception error)
+    {
+        var detail = error.Message.AsSpan();
+        var end = detail.IndexOfAny('\r', '\n');
+        if (end >= 0) detail = detail[..end];
+        return detail[..Math.Min(512, detail.Length)].ToString();
+    }
+
     public async Task RunAsync(IngressInbox inbox, CancellationToken ct)
     {
         if (inbox.Engine.ActiveBundle.Spec.Name != _org)
@@ -79,6 +87,11 @@ public sealed class MessagingHost : IAsyncDisposable
                     throw new InvalidOperationException($"Messaging input '{input.Name}' stopped unexpectedly.");
             }
             catch (OperationCanceledException) when (stop.IsCancellationRequested) { }
+            catch (Exception ex)
+            {
+                throw new InvalidOperationException(
+                    $"Input '{input.Name}' failed ({ex.GetType().Name}): {Summary(ex)}", ex);
+            }
             finally { await stop.CancelAsync().ConfigureAwait(false); }
         }
         await Task.WhenAll(Bindings.Inputs.Values.Select(ConsumeAsync)).ConfigureAwait(false);
@@ -137,10 +150,7 @@ public sealed class MessagingHost : IAsyncDisposable
                 var failure = new UnconfirmedSendException(binding.Name, ex);
                 // Only the summary belongs in durable outbox state. Response bodies and
                 // headers often follow the first line of an SDK exception.
-                var detail = ex.Message.AsSpan();
-                var end = detail.IndexOfAny('\r', '\n');
-                if (end >= 0) detail = detail[..end];
-                Warn($"{failure.Message} {detail[..Math.Min(512, detail.Length)]}");
+                Warn($"{failure.Message} {Summary(ex)}");
                 throw failure;
             }
         }
