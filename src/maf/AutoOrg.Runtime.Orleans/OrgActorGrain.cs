@@ -922,6 +922,8 @@ public abstract class OrgActorGrainBase(
     /// <summary>Carries the first failure of a drain past the effects of other turns.</summary>
     private sealed class EffectFailedException(Exception error) : Exception(error.Message, error);
 
+    private static bool IsReminder(PendingOutboxItemDto item) => item.Kind is "schedule_reminder" or "cancel_reminder";
+
     private static string TurnOf(PendingOutboxItemDto item) => item.TurnEnvelopeId ?? item.ItemId.ToString();
 
     /// <summary>
@@ -935,7 +937,6 @@ public abstract class OrgActorGrainBase(
         var pending = storage.State.PendingOutbox;
         // Block a whole turn if any of its reminder operations would overtake a pending change
         // to the same name. A tool hold can last indefinitely, so unrelated reminders must still run.
-        static bool IsReminder(PendingOutboxItemDto item) => item.Kind is "schedule_reminder" or "cancel_reminder";
         var reminders = pending.Where(IsReminder)
             .ToLookup(TurnOf, i => i.TargetOrTool, StringComparer.Ordinal);
         var held = new HashSet<string>(StringComparer.Ordinal);
@@ -1250,7 +1251,8 @@ public abstract class OrgActorGrainBase(
         try
         {
             if (storage.State.HeldToolItemId != itemId)
-                return new(storage.State.DeadOutbox.Any(i => i.ItemId == itemId) ? OutboxItemChange.WrongStatus : OutboxItemChange.NotFound);
+                return new(storage.State.DeadOutbox.Any(i => i.ItemId == itemId) || storage.State.PendingOutbox.Any(i => i.ItemId == itemId)
+                    ? OutboxItemChange.WrongStatus : OutboxItemChange.NotFound);
             var before = CloneRecord(storage.State);
             storage.State.HeldToolItemId = null;
             await PersistStateOrRestoreAsync(before);
@@ -1280,16 +1282,23 @@ public abstract class OrgActorGrainBase(
         return new(OutboxItemChange.Done, 1);
     }
 
+    // Stopping a requeued tool turn would put it ahead of any pending turn it currently waits for.
+    private bool CanHoldToolTurn(int index)
+    {
+        var pending = storage.State.PendingOutbox;
+        if (storage.State.HeldToolItemId is not null || pending.FindIndex(i => i.TurnCallsTool) != index) return false;
+        var names = pending.Skip(index).Where(i => IsSameTurn(i, pending[index]) && IsReminder(i))
+            .Select(i => i.TargetOrTool).ToHashSet(StringComparer.Ordinal);
+        return !pending.Take(index).Any(i => IsReminder(i) && names.Contains(i.TargetOrTool));
+    }
+
     public async Task<OutboxItemResult> StopRetryingOutboxItemAsync(Guid itemId)
     {
         await _stateLock.WaitAsync();
         try
         {
             if (FindRetrying(itemId, out var index) is { } refused) return refused;
-            // A requeued item can retain a first failure time while another tool turn is ahead of it.
-            // Stopping that follower must never move it ahead of the head or replace an existing hold.
-            if (_settings.HoldDeadTools && storage.State.PendingOutbox[index].TurnCallsTool &&
-                (storage.State.HeldToolItemId is not null || storage.State.PendingOutbox.FindIndex(i => i.TurnCallsTool) != index))
+            if (_settings.HoldDeadTools && storage.State.PendingOutbox[index].TurnCallsTool && !CanHoldToolTurn(index))
                 return new(OutboxItemChange.WrongStatus);
             var stopped = CloneOutboxItem(storage.State.PendingOutbox[index]);
             stopped.LastError = $"Stopped by an operator. Last error: {stopped.LastError}";

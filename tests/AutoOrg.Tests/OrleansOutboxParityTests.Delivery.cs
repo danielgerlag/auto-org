@@ -51,6 +51,7 @@ public sealed partial class OrleansOutboxParityTests
           msg Settle(id: Id)
           msg HoldAlarm(id: Id)
           msg CancelAlarm(id: Id)
+          msg CancelAfterSend(id: Id)
           msg OtherAlarm(id: Id)
           msg Done(id: Id)
           msg Review(id: Id)
@@ -76,6 +77,10 @@ public sealed partial class OrleansOutboxParityTests
             on h: HoldAlarm from Client {
               call Ledger.charge(h.id, "alarm")
               reminder alarm after 1h
+            }
+            on c: CancelAfterSend from Client {
+              emit Work(c.id) -> Busy
+              cancel reminder alarm
             }
             on c: CancelAlarm from Client { cancel reminder alarm }
             on o: OtherAlarm from Client { reminder other after 1h }
