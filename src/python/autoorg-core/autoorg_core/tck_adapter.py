@@ -485,6 +485,7 @@ def handle_tck_request(
         bindings = load_bindings(bpath)
         inner_store = create_actor_state_store(bindings.actors, base_dir=bpath.parent)
         written_actors: set[str] = set()
+        copy_commits = []
 
         class _SpyStore:
             is_distributed = getattr(inner_store, "is_distributed", False)
@@ -495,9 +496,13 @@ def handle_tck_request(
                 return inner_store.load_all(*args, **kwargs)
             def load_one(self, *args, **kwargs):
                 return inner_store.load_one(*args, **kwargs)
-            def commit(self, actor_name: str, *args, **kwargs):
+            def commit(self, actor_name: str, key, state, *args, **kwargs):
                 written_actors.add(actor_name)
-                return inner_store.commit(actor_name, *args, **kwargs)
+                if actor_name == "ConcurrentAcc" and key == "W2":
+                    copy_commits.append(state.fields["completed"])
+                return inner_store.commit(actor_name, key, state, *args, **kwargs)
+            def __getattr__(self, name):
+                return getattr(inner_store, name)
             def save_state(self, actor_name: str, *args, **kwargs):
                 written_actors.add(actor_name)
                 return inner_store.save_state(actor_name, *args, **kwargs)
@@ -513,11 +518,22 @@ def handle_tck_request(
 
         slow_started = threading.Event()
         release_slow = threading.Event()
+        copy_started, release_copy = threading.Event(), threading.Event()
+        copy_order = []
         completion_order: list[str] = []
         order_lock = threading.Lock()
 
         def slow_api(op_name: str, ctx: dict[str, Any], args: dict[str, Any]) -> str:
             tag = str(args.get("tag", ""))
+            if tag == "copy":
+                if copy_started.is_set():
+                    copy_order.append("second")
+                else:
+                    copy_order.append("started")
+                    copy_started.set()
+                    if not release_copy.wait(timeout=5):
+                        raise TimeoutError("Concurrent copy did not finish")
+                    copy_order.append("released")
             if tag == "slow":
                 slow_started.set()
                 release_slow.wait(timeout=5.0)
@@ -573,6 +589,25 @@ def handle_tck_request(
             w1 = eng.get_actor_state("ConcurrentAcc", "W1") or {}
             eng.submit_external("W1-fast", "Client", "ConcurrentAcc", "CheckWork", {"work_id": "W1", "tag": "fast"}, envelope_id="env-w-fast")
             w1_after = eng.get_actor_state("ConcurrentAcc", "W1") or {}
+            w1_order = list(completion_order)
+
+            from concurrent.futures import ThreadPoolExecutor
+
+            def submit_copy():
+                eng.submit_external("W2", "Client", "ConcurrentAcc", "CheckWork",
+                                    {"work_id": "W2", "tag": "copy"}, envelope_id="env-w-copy")
+
+            with ThreadPoolExecutor(max_workers=1) as pool:
+                first = pool.submit(submit_copy)
+                try:
+                    if not copy_started.wait(timeout=5):
+                        raise TimeoutError("First copy did not suspend")
+                    submit_copy()
+                finally:
+                    release_copy.set()
+                first.result()
+            race = {"order": copy_order, "commits": copy_commits, "state": eng.get_actor_state("ConcurrentAcc", "W2"),
+                    "outputs": [o["payload"] for o in eng.get_external_outputs("W2")]}
 
             for payload in p["fanIn"]:
                 eng.submit_external(f"forward-{payload['src']}", "Client", "Producer", "Forward", payload, envelope_id="first")
@@ -648,7 +683,8 @@ def handle_tck_request(
             "writtenActors": sorted(written_actors),
             "statelessOutputVal": stateless_val,
             "toolCalls": audit_calls,
-            "reentrantCompletionOrder": list(completion_order),
+            "reentrantCompletionOrder": w1_order,
+            "duplicateRace": race,
             "beforeReplay": w1,
             "afterReplay": w1_after,
             "fanInState": fan_in_state,
@@ -903,8 +939,15 @@ def _failed_deliveries(p: dict[str, Any], engine_factory: Callable[..., Any], bi
             return "ok"
         raise ConnectionRefusedError("refused") if status == 0 else ValueError("unknown") if status == -1 else _ToolError(status)
 
+    output_attempts = []
+
+    def fail_output(output):
+        output_attempts.append(now[0] - started)
+        raise _ToolError(503)
+
     def start() -> Any:
-        return engine_factory(p["bundle"], bindings, actor_store=store, tools={"Ledger": charge}, clock=lambda: now[0])
+        kwargs = {"on_external_output": fail_output} if p.get("outputOnly") else {}
+        return engine_factory(p["bundle"], bindings, actor_store=store, tools={"Ledger": charge}, clock=lambda: now[0], **kwargs)
 
     def pending() -> dict[str, Any] | None:
         return next((b for entry in store.load_all() for b in entry.pending_batches), None)
@@ -932,7 +975,8 @@ def _failed_deliveries(p: dict[str, Any], engine_factory: Callable[..., Any], bi
 
     engine = start()
     try:
-        attempt(lambda: engine.submit_external("c-fail", "Client", "Payer", "Start", {"id": "A", "n": 1}, envelope_id="env-fail-1"))
+        payload = {"id": "A", "n": 0 if p.get("outputOnly") else 1}
+        attempt(lambda: engine.submit_external("c-fail", "Client", "Payer", "Start", payload, envelope_id="env-fail-1"))
         steps = [report()]
         for step in p["steps"]:
             change = None
@@ -955,7 +999,7 @@ def _failed_deliveries(p: dict[str, Any], engine_factory: Callable[..., Any], bi
                 attempt(engine.recover_pending_outboxes)
             steps.append(report(change))
         record_warnings()
-        return {"steps": steps, "warnings": warnings}
+        return {"steps": steps, "warnings": warnings, "outputAttempts": output_attempts}
     finally:
         engine.close()
 

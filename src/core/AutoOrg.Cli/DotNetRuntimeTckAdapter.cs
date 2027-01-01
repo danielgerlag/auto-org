@@ -1030,6 +1030,7 @@ public partial class DotNetRuntimeTckAdapter : IRuntimeTckAdapter
     }
 
     internal virtual IOrgToolAdapter BindAuditTool(IOrgToolAdapter tool) => tool;
+    internal virtual IActorStateStore BindActorStore(IActorStateStore store) => store;
 
     private async Task<TckResponse> HandleActorFeaturesTestAsync(JsonObject p, CancellationToken ct)
     {
@@ -1040,7 +1041,8 @@ public partial class DotNetRuntimeTckAdapter : IRuntimeTckAdapter
         var barrierTool = new ReentrantBarrierToolAdapter(bundle.Spec.Tools.First(t => t.Name == "SlowApi"));
         var auditTool = new RecordingMockToolAdapter(bundle.Spec.Tools.First(t => t.Name == "EchoAudit"));
         var baseStore = ActorStateStoreFactory.Create(cfg.ActorBinding, cfg.BaseDirectory);
-        var spyStore = new SpyPersistActorStateStore(baseStore);
+        var spyStore = new SpyPersistActorStateStore(BindActorStore(baseStore));
+        JsonObject duplicateRace;
 
         int statelessOutputVal = -1;
         int timerHits, reminderHits, cancelledTimerHits, cancelledRemHits, restartedTimerHits, rescheduledTimerHits;
@@ -1080,6 +1082,21 @@ public partial class DotNetRuntimeTckAdapter : IRuntimeTckAdapter
             await engine.SubmitExternalAsync("W1-fast", "Client", "ConcurrentAcc", "CheckWork",
                 new Dictionary<string, object?> { ["work_id"] = "W1", ["tag"] = "fast" }, "env-w-fast", ct).ConfigureAwait(false);
             afterReplay = JsonSerializer.SerializeToNode(engine.GetActorState("ConcurrentAcc", "W1"));
+
+            Task Copy() => engine.SubmitExternalAsync("W2", "Client", "ConcurrentAcc", "CheckWork",
+                new Dictionary<string, object?> { ["work_id"] = "W2", ["tag"] = "copy" }, "env-w-copy", ct);
+            var first = Copy();
+            await barrierTool.CopyStarted.Task.WaitAsync(TimeSpan.FromSeconds(5), ct);
+            try { await Copy(); }
+            finally { barrierTool.ReleaseCopy.TrySetResult(); }
+            await first;
+            duplicateRace = new JsonObject
+            {
+                ["order"] = JsonSerializer.SerializeToNode(barrierTool.CopyOrder),
+                ["commits"] = JsonSerializer.SerializeToNode(spyStore.CopyCommits),
+                ["state"] = JsonSerializer.SerializeToNode(engine.GetActorState("ConcurrentAcc", "W2")),
+                ["outputs"] = JsonSerializer.SerializeToNode(engine.GetExternalOutputs("W2").Select(o => o.Payload))
+            };
 
             JsonNode? SinkState() => JsonSerializer.SerializeToNode(engine.GetActorState("Sink", "S"));
             foreach (var item in p["fanIn"]!.AsArray())
@@ -1169,6 +1186,7 @@ public partial class DotNetRuntimeTckAdapter : IRuntimeTckAdapter
             ["reentrantCompletionOrder"] = new JsonArray(completionOrder.Select(s => (JsonNode)JsonValue.Create(s)!).ToArray()),
             ["beforeReplay"] = beforeReplay,
             ["afterReplay"] = afterReplay,
+            ["duplicateRace"] = duplicateRace,
             ["fanInState"] = fanInState,
             ["rejectedInts"] = rejectedInts,
             ["afterInvalid"] = afterInvalid,
@@ -1192,11 +1210,25 @@ public partial class DotNetRuntimeTckAdapter : IRuntimeTckAdapter
         public EffectKind Effect => decl.Effect;
         public TaskCompletionSource SlowStarted { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
         public TaskCompletionSource ReleaseSlow { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        public TaskCompletionSource CopyStarted { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        public TaskCompletionSource ReleaseCopy { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        public ConcurrentQueue<string> CopyOrder { get; } = new();
         public System.Collections.Concurrent.ConcurrentQueue<string> CompletionOrder { get; } = new();
 
         public async Task<object?> InvokeAsync(string opName, OrgCallContext ctx, IReadOnlyDictionary<string, object?> args, CancellationToken ct = default)
         {
             var tag = args.TryGetValue("tag", out var tv) ? tv?.ToString() ?? "" : "";
+            if (tag == "copy")
+            {
+                if (CopyStarted.Task.IsCompleted) CopyOrder.Enqueue("second");
+                else
+                {
+                    CopyOrder.Enqueue("started");
+                    CopyStarted.SetResult();
+                    await ReleaseCopy.Task.WaitAsync(TimeSpan.FromSeconds(5), ct);
+                    CopyOrder.Enqueue("released");
+                }
+            }
             if (tag == "slow")
             {
                 SlowStarted.TrySetResult();
@@ -1210,16 +1242,18 @@ public partial class DotNetRuntimeTckAdapter : IRuntimeTckAdapter
     private sealed class SpyPersistActorStateStore(IActorStateStore inner) : IActorStateStore
     {
         public System.Collections.Concurrent.ConcurrentBag<string> WrittenActors { get; } = [];
+        public ConcurrentQueue<object?> CopyCommits { get; } = new();
         public bool IsDistributed => inner.IsDistributed;
         public string Capabilities => inner.Capabilities;
         public Task<IAsyncDisposable> AcquireDistributedLockAsync(string actorName, string key, CancellationToken ct = default) => inner.AcquireDistributedLockAsync(actorName, key, ct);
         public async Task<IActorTurn> OpenTurnAsync(string actorName, string key, CancellationToken ct = default)
-            => new SpyTurn(this, actorName, await inner.OpenTurnAsync(actorName, key, ct));
-        private sealed class SpyTurn(SpyPersistActorStateStore spy, string actorName, IActorTurn turn) : IActorTurn
+            => new SpyTurn(this, actorName, key, await inner.OpenTurnAsync(actorName, key, ct));
+        private sealed class SpyTurn(SpyPersistActorStateStore spy, string actorName, string key, IActorTurn turn) : IActorTurn
         {
             public Task CommitAsync(ActorInstanceState state, ActorDeliveryBatch? batch, CancellationToken ct)
             {
                 spy.WrittenActors.Add(actorName);
+                if (actorName == "ConcurrentAcc" && key == "W2") spy.CopyCommits.Enqueue(state.Fields["completed"]);
                 return turn.CommitAsync(state, batch, ct);
             }
             public ValueTask DisposeAsync() => turn.DisposeAsync();
@@ -1502,7 +1536,20 @@ public partial class DotNetRuntimeTckAdapter : IRuntimeTckAdapter
             var answers = p["answers"]!.AsArray().Select(a => a!.GetValue<int>()).ToArray();
             var ledger = new FailingLedger(answers, time);
             var cfg = new OrgRuntimeConfig(new Dictionary<string, ModelTierBinding>(), new Dictionary<string, DecisionTierBinding>());
-            OrgFabricEngine Start() => CreateRetryEngine(bundle, cfg, ledger, store, time);
+            var outputOnly = p["outputOnly"]?.GetValue<bool>() == true;
+            var outputAttempts = new JsonArray();
+            var started = time.GetUtcNow();
+            OrgFabricEngine Start()
+            {
+                var host = CreateRetryEngine(bundle, cfg, ledger, store, time);
+                if (outputOnly)
+                    host.DeliverExternalOutput += (_, _) =>
+                    {
+                        outputAttempts.Add((time.GetUtcNow() - started).TotalSeconds);
+                        throw new HttpRequestException("Unavailable", null, System.Net.HttpStatusCode.ServiceUnavailable);
+                    };
+                return host;
+            }
             var engine = Start();
             var warnings = new List<FlightEvent>();
             void RecordWarnings() => warnings.AddRange(engine.FlightLog.Where(e => e.EventKind == "OUTBOX_BATCH_RETRYING"));
@@ -1511,7 +1558,7 @@ public partial class DotNetRuntimeTckAdapter : IRuntimeTckAdapter
                 try
                 {
                     await engine.SubmitExternalAsync("c-fail", "Client", "Payer", "Start",
-                        new Dictionary<string, object?> { ["id"] = "A", ["n"] = 1 }, "env-fail-1", ct).ConfigureAwait(false);
+                        new Dictionary<string, object?> { ["id"] = "A", ["n"] = outputOnly ? 0 : 1 }, "env-fail-1", ct).ConfigureAwait(false);
                 }
                 catch (Exception ex) when (ex is not OperationCanceledException || !ct.IsCancellationRequested) { }
 
@@ -1566,6 +1613,7 @@ public partial class DotNetRuntimeTckAdapter : IRuntimeTckAdapter
                 return new TckResponse(true, new JsonObject
                 {
                     ["steps"] = steps,
+                    ["outputAttempts"] = outputAttempts,
                     ["warnings"] = JsonSerializer.SerializeToNode(warnings, JsonSerializerOptions.Web)
                 });
             }

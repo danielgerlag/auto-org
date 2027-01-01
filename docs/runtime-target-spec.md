@@ -327,11 +327,11 @@ Only a complete pass of all 15 suites earns `CERTIFIED`. Select one suite by num
 
 With `--json`, gate releases on `certified`, not `passed`: `passed` describes just the selection and `partial` indicates a filter. `totalChecks` includes `notRunChecks`. A skipped check or suite has `notRun: true` and `passed: false`. Before checks start, errors have `passed: false`, `certified: false`, `kind` (`usage_error` or `adapter_error`) and `error`.
 
-If a stdio peer crashes, times out (30 seconds per call), or sends an invalid protocol response, completed checks stand. The current check fails with the last stderr output and the rest of that suite is not run. Before the next suite the harness starts a fresh process and repeats `hello`, requiring the same runtime, protocol and capabilities. If restart fails, remaining suites are listed as not run. Do not put secrets on stderr.
+The CLI runs built-in MAF in a child process, using the same stdio transport and **30-second per-operation timeout** as LangGraph. A synchronous loop cannot block the parent indefinitely. If a peer crashes, times out, or sends an invalid protocol response, completed checks stand. The current check fails with the last stderr output and the rest of that suite is not run. Before the next suite the harness starts a fresh process and repeats `hello`, requiring the same runtime, protocol and capabilities. If restart fails, remaining suites are listed as not run. Do not put secrets on stderr. Direct in-process calls to `DotNetRuntimeTckAdapter` are not isolated.
 
 ### Fault coverage and known gaps
 
-CI runs `Category=CertificationFault` with a LangGraph venv in the .NET job. Each engine case injects one fault **before or during execution** and leaves the evidence collector alone. Tests check the failed IDs and the evidence, not just a nonzero exit. One fault may affect several related checks. The separate refuse-everything stdio peer must score **0/108**, even advertising all capabilities. It tests error handling, not the semantics of each rule.
+CI runs `Category=CertificationFault` with a LangGraph venv in the .NET job. Each engine case injects one fault **before or during execution** and leaves the evidence collector alone. Tests check the failed IDs and the evidence, not just a nonzero exit. One fault may affect several related checks. The separate refuse-everything stdio peer must score **0/110**, even advertising all capabilities. It tests error handling, not the semantics of each rule.
 
 | Live runtime | Fault | Checks |
 | --- | --- | --- |
@@ -341,7 +341,8 @@ CI runs `Category=CertificationFault` with a LangGraph venv in the .NET job. Eac
 | MAF, LangGraph | Run the candidate against live tools; separately discard primary tunables | 8.1; 8.1–8.3 |
 | MAF, LangGraph | Remove tool pricing or bypass tool admission; MAF also removes the token cap | 10.1 |
 | MAF | Strip the execution key at the stateless tool boundary | 11.7 |
-| MAF, LangGraph | Allow an extra actor hop; rotate the stored key mid-retry; extend the retry window to 24 hours | 13.4; 13.11–13.12; 13.12 |
+| MAF, LangGraph | Lose the processed envelope ID before a suspended copy rebases | 11.14 |
+| MAF, LangGraph | Allow an extra actor hop; rotate the stored key mid-retry; extend the retry window to 24 hours | 13.4; 13.11–13.12; 13.12 and 13.15 |
 | MAF | Route a model failure to the wrong role; inject an invalid flight; allow an extra hop on mixed and agent-only routes | 15.1; 15.6; 15.8 and 15.13 |
 | LangGraph | Drop model-error escalations; separately omit deduplication flights | 15.1, 15.3, 15.4, 15.10; 15.5 |
 
@@ -355,6 +356,8 @@ The following tests instead change an input or the adapter's **answer**. They ch
 | 3.3, 5.3 | Remove the recorded read or write denial |
 | 10.1 | Drop the permitted model answer or return a second one after token exhaustion |
 | 6.6, 12.3, 13.1, 14.2 | Wrong reason for invalid egress, unknown schema, invalid backoff or path escape |
+
+The timeout tests keep both workers busy with repeated recovery, not an actual infinite hop graph. The duplicate race covers one forced interleaving, not every schedule. The output test observes a failing callback and the durable batch, not exactly-once delivery by a remote receiver.
 
 No targeted mutation yet: 1.1–1.6, 1.8–1.10, 2.2–2.4, 2.8, 3.2, 3.4, 5.1–5.2, 6.1–6.5, 7.2, 7.2b, 7.4, 8.4, 9.1, 10.2–10.3, 11.1–11.6, 11.8–11.13, 12.1–12.2, 12.4–12.7, 13.2–13.3, 13.5–13.10, 13.13–13.14, 14.0–14.1, 14.3–14.11, 15.2, 15.7, 15.9 and 15.11–15.12.
 
@@ -433,6 +436,8 @@ The 29 protocol operations exercised by `aorg certify` are:
 | `actor_features_test` | 11 | Params: `{bundle, bindingsPath, echoPayload, fanIn, invalidInts, overflow}`. With `json_dir` actors, send `echoPayload` to `StatelessEcho` as `env-echo-1`. Return `writtenActors` (names observed at store writes), `statelessOutputVal` (`final_val`) and `toolCalls` (all `EchoAudit` calls). Interleave `CheckWork` tag `fast` inside blocked `slow` on `ConcurrentAcc[W1]`. Return `reentrantCompletionOrder` (tags in tool completion order), `beforeReplay`, `afterReplay` (actor fields before and after replaying the fast envelope), plus the observations below. |
 | `actor_features_test` (fan-in and Int observations) | 11 | Submit each `fanIn` payload from `Client` as `Forward` to a different `Producer` key, reusing local envelope ID `first` across keys. Read `Sink[S]` as `fanInState`. Submit each `invalidInts` value as `Increment(S, amount)` directly to `Sink`; return the actual values rejected for `Increment.amount` type errors as `rejectedInts` in order. Read `afterInvalid`. Submit `Increment(S, overflow)` with correlation `overflow`; return `overflowError` (`CONTRACT_VIOLATION` on contract exception, otherwise null) and `overflowCodes` (code prefixes from matching `Sink[S]` contract violation events). Read `afterOverflow`. |
 | `actor_features_test` (scheduler observations) | 11 | Open then close `TK2`, then open `TK1`. After both `TK1` one-shots fire, read `{timerHits, reminderHits, cancelledTimerHits, cancelledReminderHits}` on the original engine. Open `TK3` and stop before either deadline. Restart against the same store and read `{restartedTimerHits, restartedReminderHits}` after the reminder fires (`0, 1`). Reopen `TK3` and read `{rescheduledTimerHits, rescheduledReminderHits}` after both fire (`1, 2`). |
+| `actor_features_test` (concurrent duplicate) | 11 | Submit `CheckWork(W2, copy)` twice with correlation `W2` and envelope `env-w-copy`. Block the first `SlowApi.inspect` until the second turn finishes. Return `duplicateRace`: tool `order` (`started`, `second`, `released`), `commits` (each W2 store commit's `completed` value), final `state` and `outputs` (all W2 external payloads). Both pre-commit calls run but only one turn may commit and emit. |
+| `internal_delivery_test` (output retry) | 13 | For `failed_deliveries` with `outputOnly: true`, submit `Start(A, 0)` instead of `Start(A, 1)` and fail every external output with HTTP 503. Return `outputAttempts` (elapsed seconds for every callback across restarts) alongside the usual steps, with empty `toolCalls`. At 82,799 seconds even the shortest next wait crosses the 23-hour window. The batch must be dead with no scheduled retry, including after restart 301 seconds later. |
 | `ingress_lane` | 12 | Params: `{bundle, target, payload, envelopeId, correlationId}`. Result: `{lane}`; `ok: false` for an undeclared target or `External`. |
 | `inbox_codec` | 12 | Params: `{entry}` (an `autoorg.ingress.v1` document). Result: `{serialized}`, the runtime's canonical JSON for the parsed entry; `ok: false` for an unknown `schema`. |
 | `inbox_receipt_id` | 12 | Params: `{secretBase64, scope, envelopeId}`. Result: `{receiptId, receiptIdSha256}`. |

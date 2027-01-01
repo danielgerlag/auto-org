@@ -3,6 +3,7 @@ using AutoOrg.Core;
 using AutoOrg.Runtime;
 using AutoOrg.Runtime.Maf;
 using AutoOrg.Verify;
+using System.Text.Json.Nodes;
 
 namespace AutoOrg.Tests;
 
@@ -16,6 +17,7 @@ public sealed class DeliveryCertificationFaultTests
     [InlineData("extra-hop", "13.4", "DELIVERY_MAX_HOPS_EXCEEDED")]
     [InlineData("rotate", "13.11", "toolCalls[50]")]
     [InlineData("extend", "13.12", "dead")]
+    [InlineData("duplicate", "11.14", "\"commits\":[1,2]")]
     public async Task Maf_engine_fault_breaks_the_corresponding_delivery_guarantee(string fault, string check, string evidence)
     {
         await using var adapter = new FaultyDeliveryAdapter(fault);
@@ -29,7 +31,8 @@ public sealed class DeliveryCertificationFaultTests
         foreach (var (fault, check, evidence) in new[]
         {
             ("reverse", "4.1", "matchCall=False"), ("forget", "4.2", "replayEvents"),
-            ("extra-hop", "13.4", "DELIVERY_MAX_HOPS_EXCEEDED"), ("rotate", "13.11", "toolCalls[50]"), ("extend", "13.12", "dead")
+            ("extra-hop", "13.4", "DELIVERY_MAX_HOPS_EXCEEDED"), ("rotate", "13.11", "toolCalls[50]"), ("extend", "13.12", "dead"),
+            ("duplicate", "11.14", "\"commits\":[1,2]")
         })
         {
             await using var adapter = new StdioRuntimeTckAdapter($"\"{PythonLangGraphVenvFactAttribute.PythonPath}\" \"{script}\" {fault}");
@@ -37,11 +40,49 @@ public sealed class DeliveryCertificationFaultTests
         }
     }
 
+    [Fact]
+    public async Task Builtin_worker_can_be_stopped_during_unbounded_recovery()
+    {
+        await using var worker = CertificationWorker.Start(TimeSpan.FromSeconds(4));
+        await CheckTimeoutAsync(worker);
+    }
+
+    [PythonLangGraphVenvFact]
+    public async Task LangGraph_worker_can_be_stopped_during_unbounded_recovery()
+    {
+        await using var worker = new StdioRuntimeTckAdapter($"\"{PythonLangGraphVenvFactAttribute.PythonPath}\" -m autoorg.tck_adapter",
+            timeout: TimeSpan.FromSeconds(8));
+        await CheckTimeoutAsync(worker);
+    }
+
+    private static async Task CheckTimeoutAsync(StdioRuntimeTckAdapter worker)
+    {
+        Assert.True((await worker.InvokeAsync("hello", new())).Ok);
+        const string source = RuntimeCertificationHarness.TckFailedDeliverySpec;
+        var bundle = OrgBundle.Build(AorgParser.Parse(source), source, new ProofAttestation("dev_bfs", true, 1, 1, [], "TCK"));
+        var timeout = await Assert.ThrowsAsync<TimeoutException>(() => worker.InvokeAsync("internal_delivery_test", new()
+        {
+            ["scenario"] = "failed_deliveries", ["bundle"] = JsonNode.Parse(bundle.ToManifestJson()),
+            ["answers"] = new JsonArray(503),
+            ["steps"] = new JsonArray(new JsonObject { ["recoveries"] = int.MaxValue, ["everySec"] = 0 })
+        }).WaitAsync(TimeSpan.FromSeconds(15)));
+        Assert.Contains("failed_deliveries", timeout.Message);
+        await worker.StopAsync();
+        worker.Restart();
+        Assert.True((await worker.InvokeAsync("hello", new())).Ok);
+    }
+
     private static async Task CheckAsync(IRuntimeTckAdapter adapter, string check, string evidence)
     {
         var report = await RuntimeCertificationHarness.RunAsync(adapter, check.Split('.')[0]);
         var checks = Assert.Single(report.Suites).Checks;
-        string[] expected = check == "13.11" ? ["13.11", "13.12"] : [check];
+        string[] expected = check switch
+        {
+            "13.11" => ["13.11", "13.12"],
+            "13.12" => ["13.12", "13.15"],
+            _ => [check]
+        };
+        Assert.Equal(expected, checks.Where(c => !c.Passed).Select(c => c.Id));
         Assert.All(checks, c =>
         {
             Assert.False(c.NotRun);
@@ -56,6 +97,8 @@ public sealed class DeliveryCertificationFaultTests
 
     private sealed class FaultyDeliveryAdapter(string fault) : DotNetRuntimeTckAdapter
     {
+        internal override IActorStateStore BindActorStore(IActorStateStore store) => new FaultyStore(store, fault);
+
         protected override IActorStateStore CreateRecoveryStore(OrgRuntimeConfig config)
             => new FaultyStore(base.CreateRecoveryStore(config), fault);
 
@@ -77,6 +120,13 @@ public sealed class DeliveryCertificationFaultTests
 
     private sealed class FaultyStore(IActorStateStore inner, string fault) : ForwardingActorStateStore(inner)
     {
+        public override Task CommitAsync(string actorName, string key, ActorInstanceState state, ActorDeliveryBatch? batch = null, CancellationToken ct = default)
+        {
+            if (fault == "duplicate" && actorName == "ConcurrentAcc" && key == "W2")
+                state.ProcessedEnvelopeIds.Clear();
+            return base.CommitAsync(actorName, key, state, batch, ct);
+        }
+
         public override async Task<IReadOnlyList<ActorPersistedEntry>> LoadAllAsync(
             IReadOnlyDictionary<string, ActorDecl> actors, CancellationToken ct = default)
         {

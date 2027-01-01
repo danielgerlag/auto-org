@@ -61,10 +61,14 @@ public sealed class StdioRuntimeTckAdapter : IRuntimeTckAdapter
     private int _seq;
 
     public StdioRuntimeTckAdapter(string commandLine, string? workingDirectory = null, TimeSpan? timeout = null)
+        : this(TokenizeCommandLine(commandLine), workingDirectory, timeout)
     {
-        var tokens = TokenizeCommandLine(commandLine);
+    }
+
+    public StdioRuntimeTckAdapter(IReadOnlyList<string> tokens, string? workingDirectory = null, TimeSpan? timeout = null)
+    {
         if (tokens.Count == 0)
-            throw new ArgumentException("TCK adapter command line must not be empty.", nameof(commandLine));
+            throw new ArgumentException("TCK adapter command line must not be empty.", nameof(tokens));
 
         var psi = new ProcessStartInfo(tokens[0])
         {
@@ -142,7 +146,8 @@ public sealed class StdioRuntimeTckAdapter : IRuntimeTckAdapter
             }
             catch (OperationCanceledException) when (!ct.IsCancellationRequested)
             {
-                throw new TimeoutException($"TCK adapter timed out ({_timeout.TotalSeconds}s) during '{op}'.");
+                var scenario = parameters["scenario"] is { } name ? $" ({name})" : "";
+                throw new TimeoutException($"TCK adapter timed out ({_timeout.TotalSeconds}s) during '{op}'{scenario}.");
             }
 
             if (line is null)
@@ -314,6 +319,7 @@ public static partial class RuntimeCertificationHarness
           reentrant on w: CheckWork from Client {
             let res = call SlowApi.inspect(w.work_id, w.tag)
             completed = completed + 1
+            emit EchoRes(w.work_id, completed) -> External
           }
         }
 
@@ -472,9 +478,9 @@ public static partial class RuntimeCertificationHarness
         new(8, "shadow-mode", "Zero-Side-Effect Shadow Mode & Cross-Runtime JSONL", 4),
         new(9, "visualizer-topology", "Visualizer Topology Parity", 2),
         new(10, "budget-migration", "Enterprise Budgets & Zero-Downtime State Migration", 3),
-        new(11, "actor-features", "Actor features & runtime parity", 13),
+        new(11, "actor-features", "Actor features & runtime parity", 14),
         new(12, "ingress-inbox", "Durable Ingress Inbox", 7, "ingress_inbox"),
-        new(13, "internal-delivery", "Internal Delivery Flow Control", 14, "internal_delivery"),
+        new(13, "internal-delivery", "Internal Delivery Flow Control", 15, "internal_delivery"),
         new(14, "sandboxes", "Portable Agent Sandboxes & Zero-Secret Egress", 12, "sandboxes"),
         new(15, "runtime-events", "Model Failures & Flight Events", 13, "runtime_events"),
     ];
@@ -1647,6 +1653,13 @@ public static partial class RuntimeCertificationHarness
             rFeat.Ok && result?["reminderHits"]?.GetValue<int>() == 1
             && result["restartedTimerHits"]?.GetValue<int>() == 0 && result["rescheduledTimerHits"]?.GetValue<int>() == 1,
             !rFeat.Ok ? rFeat.Describe() : $"reminder={result?["reminderHits"]}, timerAfterRestart={result?["restartedTimerHits"]}, timerAfterReopen={result?["rescheduledTimerHits"]}"));
+        var race = result?["duplicateRace"];
+        checks.Add(new("11.14", "Concurrent copies of one reentrant envelope commit and emit only once",
+            rFeat.Ok && JsonNode.DeepEquals(race?["order"], new JsonArray("started", "second", "released"))
+            && JsonNode.DeepEquals(race?["commits"], new JsonArray(1))
+            && race?["state"]?["completed"]?.GetValue<int>() == 1
+            && JsonNode.DeepEquals(race["outputs"], new JsonArray(new JsonObject { ["req_id"] = "W2", ["final_val"] = 1 })),
+            race?.ToJsonString() ?? rFeat.Describe()));
     }
 
     private const string TckLaneSpec = """
@@ -1933,17 +1946,22 @@ public static partial class RuntimeCertificationHarness
         }
         """;
 
-    /// <summary>One turn that pays twice, in one batch.</summary>
-    private const string TckFailedDeliverySpec = """
+    /// <summary>One batch containing two charges or a single external output.</summary>
+    internal const string TckFailedDeliverySpec = """
         org TckFailedDelivery version "1.0.0"
         msg Start(id: Id, n: Int)
+        msg Paid(id: Id, n: Int)
         irreversible tool Ledger { charge(id: Id, n: Int) -> Str }
         actor Payer[id: Id] {
           state { paid: Int = 0 }
           on s: Start from Client {
             paid = paid + 1
-            call Ledger.charge(s.id, 1)
-            call Ledger.charge(s.id, 2)
+            if s.n == 0 {
+              emit Paid(s.id, paid) -> External
+            } else {
+              call Ledger.charge(s.id, 1)
+              call Ledger.charge(s.id, 2)
+            }
           }
         }
         verify V {
@@ -2208,6 +2226,24 @@ public static partial class RuntimeCertificationHarness
         checks.Add(new("13.14", "An operator can try a waiting delivery at once, stop it, and requeue it",
             operated is { Steps: [_, { ToolCalls.Length: 1, Change: "done" }, { ToolCalls.Length: 0, Change: "done", Dead: true }, { ToolCalls.Length: 0, Dead: true },
                 { ToolCalls.Length: 1, Change: "done", Dead: false }, { ToolCalls.Length: 2, BatchId: null }] }, operatedDetail));
+
+        // The next jittered wait (1.6–2 s) would cross the deadline. No tool-key guard can mask a scheduler bug.
+        var output = await adapter.InvokeAsync("internal_delivery_test", new JsonObject
+        {
+            ["scenario"] = "failed_deliveries", ["bundle"] = payerBundle.DeepClone(), ["outputOnly"] = true,
+            ["answers"] = new JsonArray(503), ["steps"] = new JsonArray(After(23 * hour - 1), After(301, restart: true))
+        }, ct).ConfigureAwait(false);
+        var steps = output.Result?["steps"]?.AsArray();
+        var id = steps?.FirstOrDefault()?["batchId"]?.GetValue<string>();
+        checks.Add(new("13.15", "An external output stops retrying at the window even without a tool call",
+            output.Ok && steps is { Count: 3 } && !string.IsNullOrWhiteSpace(id)
+            && steps.All(s => s?["batchId"]?.GetValue<string>() == id && s["toolCalls"]?.AsArray().Count == 0)
+            && steps[0]?["dead"]?.GetValue<bool>() == false && steps[0]?["attempts"]?.GetValue<int>() == 1
+            && steps[0]?["nextInSec"]?.GetValue<double>() is >= 0.79 and <= 1.01
+            && steps.Skip(1).All(s => s?["dead"]?.GetValue<bool>() == true && s["attempts"]?.GetValue<int>() == 2
+                && s.AsObject().ContainsKey("nextInSec") && s["nextInSec"] is null)
+            && JsonNode.DeepEquals(output.Result?["outputAttempts"], new JsonArray(0, 23 * hour - 1)),
+            output.Describe()));
     }
 
     // -------------------------------------------------------------------------
