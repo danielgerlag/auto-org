@@ -269,6 +269,29 @@ def test_agent_tool_budget_is_checked_before_dispatch(tmp_path, bundles):
         assert engine.budgets.get_snapshot("run").total_usd == 0.60
 
 
+def test_settlement_observes_latency_even_with_zero_tokens():
+    from types import SimpleNamespace
+
+    now = 0.0
+
+    def create(**kwargs):
+        nonlocal now
+        now = 2.0
+        return SimpleNamespace(choices=[SimpleNamespace(message=SimpleNamespace(content="done", tool_calls=[]))], usage=None)
+
+    agent = {"name": "Writer", "modelTier": "tier", "maxTurns": 3, "directive": "test", "emits": []}
+    bundle = {"ir": {"messages": [], "budgetDecls": [{"name": "Cap", "maxLatencyMs": 1000,
+                                                       "onExceededAction": "escalate", "escalateRole": "Ops"}]}}
+    client = SimpleNamespace(chat=SimpleNamespace(completions=SimpleNamespace(create=create)))
+    turns = AgentTurns(bundle, foundry_drivers(client))
+    turns.budget.tracker._clock = lambda: now
+    turns.run(agent, {}, corr="run")
+    assert turns.escalations == ["Ops:run:BudgetExceeded"]
+    assert [f[2] for f in turns.flights] == ["BUDGET_EXCEEDED", "AGENT_RUN"]
+    spent = turns.budget.tracker.peek_snapshot("run")
+    assert spent.total_tokens == spent.total_usd == spent.reserved_usd == 0
+
+
 def test_create_file_over_budget_escalates():
     from types import SimpleNamespace
 

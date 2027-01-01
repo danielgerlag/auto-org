@@ -14,7 +14,7 @@ import uuid
 from langgraph.errors import GraphBubbleUp
 
 from autoorg_core.bindings import ModelTierEntry, OrgBindingsConfig, SandboxProfileEntry
-from autoorg_core.budget import BudgetSnapshot, model_cost_usd
+from autoorg_core.budget import model_cost_usd
 from autoorg_core.ingress_inbox import InboxOutcome
 from autoorg_core.kernel import OrgAclDeniedError, OrgContractViolationError
 from autoorg_core.sandbox import ActiveCallerSandbox
@@ -56,7 +56,6 @@ class _Turn:
     models: ModelCaller
     compaction: ThreadCompaction
     usage: TokenUsage = field(default_factory=TokenUsage)
-    breach: BudgetSnapshot | None = None
     run: ModelRun = ModelRun()
     error: Exception | None = None
 
@@ -139,8 +138,7 @@ class AgentTurnRunner:
                     if before_turn is not None:
                         before_turn()
                     self._run_and_save(turn, thread)
-            if turn.breach is not None and not turn.use.budget_breach_recorded:
-                self._budget.report_model_breach(turn.breach)
+            self._budget.complete_turn(corr_id, turn.use.budget_breach_recorded)
             self._record_run(turn, int((time.monotonic() - started) * 1000))
             escalation = self._settle(turn, span, retries_failed_turn)
         if escalation:
@@ -270,7 +268,7 @@ class AgentTurnRunner:
     def _record_usage(self, turn: _Turn, input_tokens: int, output_tokens: int) -> None:
         turn.usage.add(input_tokens, output_tokens)
         if input_tokens > 0 or output_tokens > 0:
-            turn.breach = self._budget.record_model_usage(
+            self._budget.record_model_usage(
                 turn.activation.correlation_id, turn.activation.agent["modelTier"], input_tokens, output_tokens)
 
     @staticmethod

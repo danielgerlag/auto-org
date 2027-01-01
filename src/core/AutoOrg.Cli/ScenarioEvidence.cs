@@ -20,6 +20,8 @@ internal static class ScenarioEvidence
             var actors = new HashSet<(string, string)>();
             var paused = new Dictionary<string, string>();
             var positions = new Dictionary<(string, string), int>();
+            var escalations = new List<string>();
+            var attempts = new Dictionary<string, (int Count, bool Dead)>();
             var ir = request["bundle"]!["ir"]!;
             // A removed actor's dead batches and state remain visible after a compatible swap.
             var actorSchemas = new Dictionary<string, JsonArray>();
@@ -49,6 +51,8 @@ internal static class ScenarioEvidence
                     if (step["elapsedMs"]!.GetValue<long>() != elapsed)
                         throw new InvalidDataException("Wrong virtual clock");
                     CheckScripts(step, request, positions);
+                    CheckEscalations(step, escalations);
+                    CheckFailures(step, attempts);
                 }
                 catch (Exception ex) when (ex is InvalidDataException or InvalidOperationException or ArgumentException or FormatException)
                 {
@@ -63,6 +67,53 @@ internal static class ScenarioEvidence
         for (int i = 0; i < a.Count; i++)
             if (Diff(i, "", a[i], b[i]) is { } d) return d;
         return null;
+    }
+
+    private static void CheckEscalations(JsonObject step, List<string> expected)
+    {
+        foreach (var flight in Rows(step, "events"))
+        {
+            var correlation = flight["correlationId"]!.ToString();
+            string escalation;
+            switch (flight["eventKind"]!.ToString())
+            {
+                case "MAX_TURNS_ESCALATE": case "AGENT_ERROR_ESCALATE":
+                    const string prefix = "Deterministic harness escalation (";
+                    var detail = flight["detail"]!.ToString();
+                    var end = detail.LastIndexOf(") -> ", StringComparison.Ordinal);
+                    if (!detail.StartsWith(prefix, StringComparison.Ordinal) || end <= prefix.Length)
+                        throw new InvalidDataException("Missing harness escalation reason");
+                    escalation = $"{detail[(end + 5)..]}:{correlation}:{detail[prefix.Length..end]}";
+                    break;
+                case "BUDGET_EXCEEDED":
+                    var budget = Rows(step, "budgets").Single(b => b["correlationId"]!.ToString() == correlation);
+                    if (!budget["breached"]!.GetValue<bool>()) throw new InvalidDataException("Missing budget breach");
+                    if (budget["onExceededAction"]!.ToString() != "escalate") continue;
+                    escalation = $"{budget["escalateRole"]}:{correlation}:BudgetExceeded";
+                    break;
+                default: continue;
+            }
+            if (!expected.Contains(escalation)) expected.Add(escalation);
+        }
+        if (!expected.SequenceEqual(step["escalations"]!.AsArray().Select(e => e!.ToString())))
+            throw new InvalidDataException("Escalations disagree with governance flights");
+    }
+
+    private static void CheckFailures(JsonObject step, Dictionary<string, (int Count, bool Dead)> attempts)
+    {
+        var outcomes = Rows(step, "events").Where(e => e["eventKind"]!.ToString() is "OUTBOX_BATCH_RETRY_FAILED" or "OUTBOX_BATCH_DEAD").ToList();
+        foreach (var batch in Rows(step, "actors").SelectMany(a => Rows(a, "pending_batches")))
+        {
+            var id = batch["batch_id"]!.ToString();
+            var count = batch["attempts"]!.GetValue<int>();
+            var dead = batch["dead"]!.GetValue<bool>();
+            if (attempts.GetValueOrDefault(id) == (count, dead)) continue;
+            attempts[id] = (count, dead);
+            var kind = dead ? "OUTBOX_BATCH_DEAD" : "OUTBOX_BATCH_RETRY_FAILED";
+            if (!outcomes.Any(e => e["eventKind"]!.ToString() == kind
+                    && e["detail"]!.ToString().StartsWith($"batch={id} attempts={count} ", StringComparison.Ordinal)))
+                throw new InvalidDataException($"Missing {kind} for {id}");
+        }
     }
 
     private static void CheckScripts(JsonObject step, JsonObject request, Dictionary<(string, string), int> positions)
@@ -335,7 +386,30 @@ internal static class ScenarioEvidence
             CheckActorTrace(step, ir, input, events, paused.Count);
         else if (submit)
             CheckStatefulIngress(step, ir, input["envelope"]!, events);
+        CheckAgentEmits(step, ir, events);
         CheckCalls(step, input, events, paused);
+    }
+
+    private static void CheckAgentEmits(JsonObject step, JsonNode ir, List<JsonObject> events)
+    {
+        foreach (var agent in ir["agents"]!.AsArray())
+        {
+            var name = agent!["name"]!.ToString();
+            var deliveries = Rows(step, "observations").Where(o => o["kind"]!.ToString() == "commit" && o["batch"] != null)
+                .SelectMany(o => Rows(o["batch"]!.AsObject(), "effects"))
+                .Count(effect => effect["kind"]!.ToString() == "emit" && effect["envelope"]!["target"]!.ToString() == name);
+            deliveries += events.Count(e => e["eventKind"]!.ToString() == "AGENT_EMIT"
+                && e["detail"]!.ToString().EndsWith($" -> {name}", StringComparison.Ordinal));
+            if (deliveries == 0) continue;
+            var completed = events.Count(e => e["eventKind"]!.ToString() is "AGENT_RUN" or "AGENT_ERROR"
+                && e["principal"]!.ToString().StartsWith($"Agent:{name}(", StringComparison.Ordinal));
+            var dropped = events.Count(e => e["eventKind"]!.ToString() == "DELIVERY_MAX_HOPS_EXCEEDED"
+                && e["detail"]!.ToString().Contains($" -> {name} at hop ", StringComparison.Ordinal));
+            var waiting = step["paused"]!.AsArray().Any(p => p!.ToString() == "modelRetry")
+                && Rows(step, "observations").Any(o => o["kind"]!.ToString() == "model" && o["agent"]!.ToString() == name);
+            if (deliveries > completed + dropped + (waiting ? 1 : 0))
+                throw new InvalidDataException($"Missing agent delivery outcome for {name}");
+        }
     }
 
     private static void CheckStatefulIngress(JsonObject step, JsonNode ir, JsonNode envelope, List<JsonObject> events)
@@ -419,17 +493,22 @@ internal static class ScenarioEvidence
             throw new InvalidDataException("Missing pause");
         foreach (var row in observations)
         {
-            var name = row["kind"]!.ToString() == "modelRetry" ? "modelRetry" : row["answer"]?["pause"]?.ToString();
-            if (name != null && !paused.TryAdd(name, row["kind"]!.ToString())) throw new InvalidDataException("Duplicate pause");
+            var kind = row["kind"]!.ToString();
+            var name = kind == "modelRetry" ? "modelRetry" : row["answer"]?["pause"]?.ToString();
+            if (kind == "tool" && row["answer"]!["failure"] != null) kind = "failedTool";
+            if (name != null && !paused.TryAdd(name, kind)) throw new InvalidDataException("Duplicate pause");
         }
         int returnedTools = observations.Count(o => o["kind"]!.ToString() == "tool"
             && o["answer"]!["failure"] == null && o["answer"]!["pause"] == null);
         if (resumed == "tool") returnedTools++;
+        int failedTools = observations.Count(o => o["kind"]!.ToString() == "tool"
+            && o["answer"]!["failure"] != null && o["answer"]!["pause"] == null);
+        if (resumed == "failedTool") failedTools++;
         var failedCalls = events.Count(e => e["eventKind"]!.ToString() is "OUTBOX_BATCH_RETRY_FAILED" or "OUTBOX_BATCH_DEAD"
             && e["detail"]!.ToString().Split(" error=").Last() is "temporary" or "permanent" or "unknown");
         if (!paused.Keys.ToHashSet().SetEquals(step["paused"]!.AsArray().Select(n => n!.ToString()))
             || returnedTools != Flights("ACTOR_TOOL_CALL") + Flights("OUTBOX_IRREVERSIBLE_CALL")
-            || failedCalls > observations.Count(o => o["answer"]?["failure"] != null)
+            || failedCalls < failedTools || failedCalls > failedTools + Flights("AGENT_ERROR")
             || Count("output") != Flights("EXTERNAL_OUT") || Count("extern") != Flights("EXTERN_FN_CALL")
             || Count("commit") != Flights("ACTOR_STASHED") + events.Count(e => e["eventKind"]!.ToString() == "ACTOR_TURN"
                 && !e["principal"]!.ToString().EndsWith("[stateless]", StringComparison.Ordinal))

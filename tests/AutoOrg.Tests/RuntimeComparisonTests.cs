@@ -40,6 +40,15 @@ public sealed class RuntimeComparisonTests
                 var copy = new TckResponse(true, result.Result!.DeepClone().AsObject());
                 var steps = copy.Result!["steps"]!.AsArray();
                 if (index == 45) steps[0]!["shadow"]!.AsArray().Clear();
+                else if (index is 72 or 47)
+                {
+                    foreach (var step in steps) step!["escalations"]!.AsArray().Clear();
+                }
+                else if (index is 65 or 97)
+                {
+                    var events = steps[0]!["events"]!.AsArray();
+                    events.Remove(events.Single(e => e!["eventKind"]!.ToString() is "OUTBOX_BATCH_RETRY_FAILED" or "OUTBOX_BATCH_DEAD"));
+                }
                 else if (index == 43)
                 {
                     foreach (var step in steps)
@@ -63,7 +72,11 @@ public sealed class RuntimeComparisonTests
                     Assert.EndsWith(".instructions", ScenarioEvidence.Compare(request, result, copy, mafVsLangGraph: true)!.Field);
                     model["answer"] = new JsonObject();
                     Assert.Throws<InvalidDataException>(() => ScenarioEvidence.Compare(request, copy, copy));
-                    calls.Remove(model);
+                    var events = steps[0]!["events"]!.AsArray();
+                    while (calls.Count > 1) calls.RemoveAt(1);
+                    while (events.Count > 2) events.RemoveAt(2);
+                    Assert.Equal("commit", calls[0]!["kind"]!.ToString());
+                    Assert.Equal(["EXTERNAL_IN", "ACTOR_TURN"], Events(steps[0]));
                 }
                 else return steps;
                 Assert.Throws<InvalidDataException>(() => ScenarioEvidence.Compare(request, copy, copy, sample.Sidecars != null));
@@ -90,6 +103,7 @@ public sealed class RuntimeComparisonTests
             Assert.Contains("BUDGET_EXCEEDED", Events(tokens[0]));
             Assert.DoesNotContain("AGENT_RUN", Events(tokens[1]));
             var retry = await Run(65, 2);
+            await Run(97);
             Assert.Contains(retry.Last()!["events"]!.AsArray(), e => e!["detail"]!.ToString().Contains("next=1970-01-01T00:00:04.001000Z"));
             var role = await Run(51);
             Assert.Contains("EXTERNAL_OUT", Events(role[2]));

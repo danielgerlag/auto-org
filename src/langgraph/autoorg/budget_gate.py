@@ -52,14 +52,14 @@ class BudgetGate:
 
     def record_model_usage(
         self, correlation_id: str, tier: str, input_tokens: int, output_tokens: int, *, explicit_usd: float | None = None,
-    ) -> BudgetSnapshot | None:
-        """Return a breach from this charge for the agent to report at settlement."""
-        allowed, spent = self.tracker.record_model_usage(
-            correlation_id, tier, input_tokens, output_tokens, explicit_usd=explicit_usd)
-        return None if allowed else spent
+    ) -> None:
+        self.tracker.record_model_usage(correlation_id, tier, input_tokens, output_tokens, explicit_usd=explicit_usd)
 
-    def report_model_breach(self, spent: BudgetSnapshot) -> None:
-        self._record_breach(spent, spent.breach_reason or "budget exceeded")
+    def complete_turn(self, correlation_id: str, breach_recorded: bool) -> None:
+        """Check accrued spend and elapsed time after all callbacks, without charging or retrying the turn."""
+        allowed, spent = self.tracker.try_authorize_step(correlation_id)
+        if not allowed and not breach_recorded:
+            self._record_breach(spent, spent.breach_reason or "budget exceeded")
 
     def _record_breach(self, spent: BudgetSnapshot, reason: str) -> None:
         self._record_flight(spent.correlation_id, f"Budget:{spent.breached_budget_name}", "BUDGET_EXCEEDED", reason)
