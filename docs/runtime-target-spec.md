@@ -281,7 +281,7 @@ If you are building a Python **Google ADK** target (`src/adk/autoorg_adk/`), ins
 
 ## 9. Runtime target certification checklist
 
-A new runtime target is considered conformant when all 15 suites pass:
+A runtime must meet all 15 areas below. These are requirements, not an assertion that the portable checks cover every behavior. Section 10 lists the automated checks' scope and gaps. A refusal must identify the rule that rejected the input: an unavailable operation, protocol failure, crash or unrelated error is never evidence of enforcement.
 
 1. **Golden kernel conformance.** Passes 100% of vectors exported by `aorg conformance` for all example specs.
 2. **Bundle integrity.** Rejects tampered `contractSha256`, malformed `lawSha256`, unsigned or forged-tier bundles under `ProofPolicy.STRICT_FORMAL`, signatures from untrusted keys, signed bundles whose IR was changed (even with recomputed hashes), and signed certificates that are vacuous or skipped decision tables. Accepts a `strict_formal` certificate DSSE-signed by a trusted key.
@@ -312,12 +312,37 @@ aorg certify --builtin dotnet
 # Certify the Python LangGraph runtime over JSON-lines stdio
 aorg certify --adapter "python -m autoorg.tck_adapter"
 
-# Certify a single suite or emit machine-readable JSON for CI
+# Run a partial check or emit machine-readable JSON for CI
 aorg certify --builtin dotnet --suite actor-features
 aorg certify --adapter "python -m autoorg.tck_adapter" --suite 11 --json
 aorg certify --adapter "python -m autoorg_adk.tck_adapter" --suite 2
 aorg certify --adapter "node dist/tck-adapter.js" --json
 ```
+
+### Reading a result
+
+Only a complete pass of all 15 suites earns `CERTIFIED`. Select one suite by number or name (`aorg certify --help` lists both). It reports `PARTIAL PASS` or `PARTIAL FAILED`, never certification. Exit **0** means the selected checks passed, **1** means failure (including an incompatible adapter or incomplete run), **2** means usage error (including an unknown suite), and **130** means cancellation.
+
+With `--json`, gate releases on `certified`, not `passed`: `passed` describes just the selection and `partial` indicates a filter. `totalChecks` includes `notRunChecks`. A skipped check or suite has `notRun: true` and `passed: false`. Before checks start, errors have `passed: false`, `certified: false`, `kind` (`usage_error` or `adapter_error`) and `error`.
+
+If a stdio peer crashes, times out (30 seconds per call), or sends an invalid protocol response, completed checks stand. The current check fails with the last stderr output and the rest of that suite is not run. Before the next suite the harness starts a fresh process and repeats `hello`, requiring the same runtime, protocol and capabilities. If restart fails, remaining suites are listed as not run. Do not put secrets on stderr.
+
+### Fault coverage and known gaps
+
+CI runs `Category=CertificationFault` in the .NET job. Each targeted fault wraps the real .NET adapter, changes one input or observation, and must fail **only** the named check with the expected evidence. The separate refuse-everything stdio peer must score **0/108**, even advertising all capabilities. It tests error handling, not the semantics of each rule.
+
+| Targeted checks | Faults |
+| --- | --- |
+| 1.7, 7.1, 7.3 | Accept an untrusted certificate, a changed ingress body or a changed signed task |
+| 2.5, 4.2, 5.5, 8.2, 9.2 | Malformed later field in a shared response; completed checks must stand and only the remaining checks are skipped |
+| 2.1, 2.5, 2.6, 2.7, 4.1 | Unsupported instead of ACL denial, missing execution keys, forgotten processed IDs, wrong contract error, lost recovery key |
+| 3.3, 5.3, 10.1 | Retain a revoked read grant, allow an ungranted write, ignore a budget breach |
+| 6.6, 12.3, 13.1, 14.2 | Wrong reason for invalid egress, unknown schema, invalid backoff or path escape |
+| 13.4, 13.12 | Ignore `max_hops` or never end the retry window |
+
+No targeted mutation yet: 1.1–1.6, 1.8–1.10, 2.2–2.4, 2.8, 3.1–3.2, 3.4, 5.1–5.2, 5.4, 6.1–6.5, 7.2, 7.2b, 7.4, 8.1, 8.3–8.4, 9.1, 10.2–10.3, suite 11, 12.1–12.2, 12.4–12.7, 13.2–13.3, 13.5–13.11, 13.13–13.14, 14.0–14.1, 14.3–14.11 and suite 15.
+
+**Engine-coverage gaps for the next harness revision:** 10.1 exercises the budget tracker, not whether the engine stops or escalates work. Suite 5 calls the memory broker, not whether the engine supplies and enforces grants on each turn. Mutating those reported observations proves the harness checks them, not that it would catch an engine bypass. The adapter still summarizes some probes; certification is not independent verification of a dishonest adapter.
 
 ### Orleans grain certification
 
@@ -331,7 +356,7 @@ It checks routing, fan-in, numeric rollback, reentrant turns, timers across deac
 
 ### Python runtimes (3-line adapter)
 
-Any Python target built on `autoorg-core` (such as `autoorg-adk`) gets a complete `aorg-tck/1.0` stdio adapter by passing its engine constructor to `run_stdio_tck_adapter`:
+Any Python target built on `autoorg-core` (such as `autoorg-adk`) gets an `aorg-tck/2.0` stdio adapter by passing its engine constructor to `run_stdio_tck_adapter`:
 
 ```python
 from autoorg_core.tck_adapter import run_stdio_tck_adapter
@@ -341,7 +366,7 @@ if __name__ == "__main__":
     run_stdio_tck_adapter(runtime_name="autoorg-adk/python", engine_factory=AutoOrgAdkEngine)
 ```
 
-### Non-Python runtimes (`aorg-tck/1.0` JSON-lines stdio protocol)
+### Non-Python runtimes (`aorg-tck/2.0` JSON-lines stdio protocol)
 
 For TypeScript, Go, Rust, or Java targets, implement a small CLI process that reads one JSON request line per call from `stdin` and writes one JSON response line to `stdout`:
 
@@ -353,14 +378,26 @@ For TypeScript, Go, Rust, or Java targets, implement a small CLI process that re
 {"id": 1, "ok": true, "result": {"contractSha256": "...", "lawSha256": "..."}}
 
 // Failure response
-{"id": 1, "ok": false, "error": {"code": "OrgBundleIntegrityError", "message": "..."}}
+{"id": 1, "ok": false, "error": {"code": "CONTRACT_HASH_MISMATCH", "message": "..."}}
 ```
+
+Echo the integer `id`. Supply a boolean `ok` and exactly one object: `result` on success, `error` on failure. `error.code` is a nonempty, case-sensitive string, not a language exception name. `error.message` is diagnostic text. Return `UNSUPPORTED_OP` for an unknown operation and `ADAPTER_ERROR` for unexpected failures. Neither satisfies a refusal. `hello` must report exactly the string `"2.0"`; missing and other versions fail before any suite runs.
+
+| Operation | Required refusal codes, in probe order |
+| --- | --- |
+| `verify_bundle` | `SIGNATURE_REQUIRED` (unsigned, including forged tier), `CONTRACT_HASH_MISMATCH`, `INVALID_LAW_HASH`, `UNTRUSTED_SIGNATURE`, `CERTIFICATE_IR_MISMATCH`, `VACUOUS_PROOF`, `SKIPPED_DECISIONS` |
+| `hot_swap` | `CONTRACT_CHANGED` |
+| `validate_bindings` | `TUNABLE_RANGE`, `SHADOW_SAMPLE_RATE`, `THREAD_TTL`, `UNKNOWN_SANDBOX_PROFILE`, `SANDBOX_EGRESS`; for delivery: `DELIVERY_RECEIVER_WAIT`, `UNKNOWN_DELIVERY_KEY`, `DELIVERY_BACKOFF`, `DELIVERY_WINDOW`, `DELIVERY_ATTEMPTS` |
+| `verify_crypto` | `INVALID_SIGNATURE` (changed body or task), `TIMESTAMP_EXPIRED`, `TIMESTAMP_REQUIRED`, `PRINCIPAL_DENIED` |
+| `ingress_lane`, `inbox_codec` | `UNKNOWN_TARGET`, `UNKNOWN_INBOX_SCHEMA`, respectively |
+
+Some operations return a **successful protocol response** describing a domain outcome instead. `step_turn` requires `outcome: "acl_denied"` for sender denial or `outcome: "contract_violation"` with `errorCode: "ENSURES_VIOLATION"` for the failed postcondition. `sandbox_op` requires `result.ok: false` with `result.errorCode` equal to `NOT_FOUND` for another workspace's file, `PATH_JAIL_VIOLATION` for an escape or `READ_ONLY_VIOLATION` for a write to a read-only seed. These are not interchangeable with top-level errors.
 
 The 29 protocol operations exercised by `aorg certify` are:
 
 | Operation | Suite(s) | Request `params` and required `result` fields |
 | :--- | :---: | :--- |
-| `hello` | Startup | Params: `{}`. Result: `{runtime, protocolVersion: "1.0", capabilities: [...]}`. |
+| `hello` | Startup | Params: `{}`. Result: `{runtime, protocolVersion: "2.0", capabilities: [...]}`. |
 | `verify_bundle` | 1 | Params: `{bundle, proofPolicy, trustedKeys?, reverify?}` (`dev_bfs` or `strict_formal`; `trustedKeys` is a list of SubjectPublicKeyInfo PEM strings and is the only trust source for the call; `reverify` is always `false` in the TCK). Succeed with `{contractSha256, lawSha256}` or return `ok: false` on tampering, an untrusted or missing signature, or a certificate that fails binding or strict-formal rules. |
 | `step_turn` | 2 | Params: `{bundle, tunables?, actorName, key, state?, envelope, effectResults?}`. Result: `{outcome, state?, decisionsEvaluated?, outbox?, unstashed?, errorCode?, detail?}`. |
 | `hot_swap` | 3 | Params: `{baseBundle, nextBundle, bindingsPath, proofPolicy, preSwapEnvelope, postSwapEnvelope?}`. Run `preSwapEnvelope`, hot-swap to `nextBundle`, run `postSwapEnvelope`, and return `{swapped, statePreserved, postSwapToolCalls}` (or `ok: false` on contract mismatch). |
@@ -368,7 +405,7 @@ The 29 protocol operations exercised by `aorg certify` are:
 | `recover_outbox` | 4 | Params: `{bundle, bindingsPath}`. Boot against `[actors]` `json_dir` containing a `.NET` PascalCase `<actor>/<key>.actor.json` file, flush pending outbox, and return `{recoveredCount, toolCalls: [{tool, op, idempotencyKey}], remainingPendingOutboxCount}`. |
 | `memory_test` | 5 | Params: `{bundle, bindingsPath}`. Against `TckCertOrg` (`SharedPlaybook`, `OpsFull`, `OpsReadOnly`, `WorkerAgent`, `OtherAgent`, private `scratch`), seed `"canon-1"`, propose `"prop-a"` and `"prop-b"`, verify reloaded quarantine, selectively curate index `0` (`"prop-a"`), verify unauthorized write denial and cross-agent private read denial, and return `{proposeQuarantined, quarantineVerified, selectiveCurateOk, unauthorizedWriteDenied, privateMemoryIsolated}`. |
 | `validate_bindings` | 6, 13 | Params: `{bundle, bindingsPath}`. Return `{valid: true}` or `ok: false` on out-of-range tunables, invalid `[shadow].sample_rate`, non-positive `[threads].ttl_hours`, invalid `[sandboxes]` / egress settings, or invalid/unknown `[delivery]` keys. |
-| `verify_crypto` | 7 | Params: `{mode: "ingress", secret, method, path, sender, correlationId, idempotencyKey, timestamp, rawBody, signature}` or `{mode: "role_task", orgName, secret, allowedPrincipals, correlationId, actorName, actorKey, roleName, taskName, boundHash, taskId, principalId, responseSha256, expiresAtUnix, signatureHex}`. Result: `{valid: true\|false}`. |
+| `verify_crypto` | 7 | Params: `{mode: "ingress", secret, method, path, sender, correlationId, idempotencyKey, timestamp, rawBody, signature}` or `{mode: "role_task", orgName, secret, allowedPrincipals, correlationId, actorName, actorKey, roleName, taskName, boundHash, taskId, principalId, responseSha256, expiresAtUnix, signatureHex}`. Result: `{valid: true}` or the specific error above. |
 | `shadow_turn` | 8 | Params: `{bundle, bindingsPath, divergenceLogPath, envelopes: [...]}`. Boot engine with the `[shadow]` and `[telemetry] replay_log` bindings, dispatch every envelope in `envelopes` (recording `LedgerApi` calls), and return `{primaryToolCalls, divergedCount}` while persisting structured JSONL to `divergenceLogPath`. |
 | `build_topology` | 9 | Params: `{bundle}`. Result: `{orgName, nodes: [{id, ...}], edges: [{source, target, label, ...}], domains?: [...]}` including `GateActor`, `SharedPlaybook`, and the `curate` edge. |
 | `budget_test` | 10 | Params: `{bundle, bindingsPath}`. Initialize `CorrelationBudgetTracker`, record one `LedgerApi` tool call exceeding `max_usd_per_correlation`, and return `{breached, totalUsd, onExceededAction, escalateRole}`. |

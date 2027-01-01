@@ -367,16 +367,28 @@ class SignedRoleTaskVerifier:
         header_value: str | None,
         max_skew_seconds: int = 300,
     ) -> bool:
-        if not header_value or not header_value.strip() or not timestamp or not timestamp.strip():
-            return False
+        return SignedRoleTaskVerifier.ingress_signature_error(
+            secret, method, path, sender, correlation_id, idempotency_key, timestamp, raw_body, header_value, max_skew_seconds
+        ) is None
+
+    @staticmethod
+    def ingress_signature_error(
+        secret: str, method: str, path: str, sender: str, correlation_id: str | None,
+        idempotency_key: str | None, timestamp: str | None, raw_body: bytes, header_value: str | None,
+        max_skew_seconds: int = 300,
+    ) -> str | None:
+        if not header_value or not header_value.strip():
+            return "INVALID_SIGNATURE"
+        if not timestamp or not timestamp.strip():
+            return "TIMESTAMP_REQUIRED"
         if not _UNIX_SECONDS_RE.fullmatch(timestamp):
-            return False
+            return "INVALID_TIMESTAMP"
         if abs(int(time.time()) - int(timestamp)) > max_skew_seconds:
-            return False
+            return "TIMESTAMP_EXPIRED"
         expected = SignedRoleTaskVerifier.compute_ingress_signature(
             secret, method, path, sender, correlation_id, idempotency_key, timestamp, raw_body
         )
-        return hmac.compare_digest(expected, header_value.strip().lower())
+        return None if hmac.compare_digest(expected, header_value.strip().lower()) else "INVALID_SIGNATURE"
 
 
 def format_role_task_card(req: dict[str, Any], card_format: str = "generic") -> dict[str, Any]:

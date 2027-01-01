@@ -237,14 +237,21 @@ public sealed class SignedRoleTaskVerifier
         ReadOnlySpan<byte> rawBody,
         string? headerValue,
         int maxSkewSeconds = 300)
+        => IngressSignatureError(secret, method, path, sender, correlationId, idempotencyKey, timestamp, rawBody, headerValue, maxSkewSeconds) is null;
+
+    public static string? IngressSignatureError(
+        string secret, string method, string path, string sender, string? correlationId,
+        string? idempotencyKey, string? timestamp, ReadOnlySpan<byte> rawBody, string? headerValue,
+        int maxSkewSeconds = 300)
     {
-        if (string.IsNullOrWhiteSpace(headerValue) || string.IsNullOrWhiteSpace(timestamp)) return false;
-        if (!long.TryParse(timestamp, NumberStyles.AllowLeadingSign, CultureInfo.InvariantCulture, out var unixSec)) return false;
+        if (string.IsNullOrWhiteSpace(headerValue)) return "INVALID_SIGNATURE";
+        if (string.IsNullOrWhiteSpace(timestamp)) return "TIMESTAMP_REQUIRED";
+        if (!long.TryParse(timestamp, NumberStyles.AllowLeadingSign, CultureInfo.InvariantCulture, out var unixSec)) return "INVALID_TIMESTAMP";
         var skew = Math.Abs(DateTimeOffset.UtcNow.ToUnixTimeSeconds() - unixSec);
-        if (skew > maxSkewSeconds) return false;
+        if (skew > maxSkewSeconds) return "TIMESTAMP_EXPIRED";
         var expected = Encoding.ASCII.GetBytes(ComputeIngressSignature(secret, method, path, sender, correlationId, idempotencyKey, timestamp, rawBody));
         var actual = Encoding.ASCII.GetBytes(headerValue.Trim().ToLowerInvariant());
-        return expected.Length == actual.Length && CryptographicOperations.FixedTimeEquals(expected, actual);
+        return expected.Length == actual.Length && CryptographicOperations.FixedTimeEquals(expected, actual) ? null : "INVALID_SIGNATURE";
     }
 
     public const string IngressEnvelopeIdDomain = "autoorg.ingress_env.v1";
