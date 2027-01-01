@@ -30,6 +30,7 @@ class AgentToolUse:
     def __init__(self) -> None:
         self.calls: list[str] = []
         self.emitted: list[dict[str, Any]] = []
+        self.budget_breach_recorded = False
         self.caller_sandbox: ActiveCallerSandbox | None = None
         self.holding_locks: Callable[[], AbstractContextManager[None]] = nullcontext
         """Entered by each call of an external tool, so its sandbox doesn't wait for a lock this turn holds. A harness can

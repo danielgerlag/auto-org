@@ -49,9 +49,11 @@ internal static class CompareCommand
         {
             await using var left = Start(targets[0]);
             await using var right = Start(targets[1]);
+            var runtimes = new HashSet<string>();
             foreach (var adapter in new[] { left, right })
             {
                 var hello = await RuntimeCertificationHarness.HelloAsync(adapter, ct);
+                runtimes.Add(hello.Runtime);
                 if (!hello.Capabilities.Contains("run_scenario"))
                     throw new InvalidDataException($"{hello.Runtime} lacks run_scenario capability");
             }
@@ -64,7 +66,8 @@ internal static class CompareCommand
                     var request = sample.Request(Path.Combine(dir.FullName, "left"), manifest);
                     var a = await left.InvokeAsync("run_scenario", request, ct);
                     var b = await right.InvokeAsync("run_scenario", sample.Request(Path.Combine(dir.FullName, "right"), manifest), ct);
-                    return ScenarioEvidence.Compare(request, a, b);
+                    return ScenarioEvidence.Compare(request, a, b, sample.Sidecars != null,
+                        runtimes.Contains("autoorg-langgraph/python") && runtimes.Any(r => r.StartsWith("dotnet-maf-runtime/", StringComparison.Ordinal)));
                 }
                 finally { dir.Delete(true); }
             }
@@ -109,6 +112,12 @@ internal static class CompareCommand
                 ct.ThrowIfCancellationRequested();
                 var candidate = sample with { Inputs = sample.Inputs.DeepClone().AsObject() };
                 int start = sample.AtomicRanges?.GetValueOrDefault(i, i) ?? i;
+                // Don't shift a deleted role task's scripted pause onto the next submission.
+                if (start < i && candidate.Inputs["roles"] is JsonObject roles)
+                    foreach (var role in roles)
+                        if (role.Value is JsonArray { Count: > 0 } answers && answers[0]?["pause"] is { } pause
+                            && JsonNode.DeepEquals(pause, candidate.Steps[i]!["name"]))
+                            answers.RemoveAt(0);
                 for (int j = i; j >= start; j--) candidate.Steps.RemoveAt(j);
                 i = start;
                 if (candidate.Steps.Count > 0 && await compare(candidate) is { } d && d with { Step = failure.Step } == failure)

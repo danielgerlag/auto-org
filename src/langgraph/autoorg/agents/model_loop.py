@@ -96,7 +96,7 @@ class ModelLoop:
         if state["turns_used"] >= max_turns:
             return _stop(f"exceeded hard max_turns={max_turns}")
         if used >= max_tokens:
-            return _stop(f"exceeded hard token budget={max_tokens} (used={used})")
+            return _stop(f"exceeded hard token budget={max_tokens}")
 
         messages = list(state["messages"])
         if state["turns_used"] > 0:
@@ -143,6 +143,8 @@ class ModelLoop:
             {"role": "tool", "tool_call_id": call["id"], "content": self._call_tool(call)}
             for call in state["pending_tool_calls"]
         ]
+        if state["turns_used"] >= self._activation.max_turns and not self._has_finished():
+            return {"messages": state["messages"] + results, **_stop(f"exceeded hard max_turns={self._activation.max_turns}")}
         return {"messages": state["messages"] + results, "pending_tool_calls": []}
 
     def _call_tool(self, call: dict[str, Any]) -> str:
@@ -158,8 +160,6 @@ class ModelLoop:
             return f"ERROR: tool call '{call.get('name')}' failed: {exc}"
 
     def _escalate(self, state: _State) -> dict[str, Any]:
-        role = self._activation.agent["escalatesToRole"]
-        record_harness_escalation(self._activation, self._record_flight, state["escalation_reason"] or f"Escalated to {role}")
         return {"escalated": True}
 
     def _after_model(self, state: _State) -> str:
@@ -172,7 +172,7 @@ class ModelLoop:
     def _after_tools(self, state: _State) -> str:
         if state["turns_used"] < self._activation.max_turns:
             return "agent"
-        return "done" if self._has_finished() else "escalate"
+        return "escalate" if state["escalated"] else "done"
 
     def _has_finished(self) -> bool:
         return bool(self._use.emitted) or not self._activation.agent["emits"]
@@ -191,4 +191,4 @@ def record_tool_error(
 
 def record_harness_escalation(activation: AgentActivation, record_flight: Callable[..., None], reason: str) -> None:
     record_flight(activation.correlation_id, f"Harness:{activation.agent_name}", "MAX_TURNS_ESCALATE",
-                  f"{reason} -> {activation.agent['escalatesToRole']}")
+                  f"Deterministic harness escalation ({reason}) -> {activation.agent['escalatesToRole']}")
