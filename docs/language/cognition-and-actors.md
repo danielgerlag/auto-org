@@ -96,6 +96,7 @@ decision RankDeal(arr: Int, margin: Int, weeks: Int) -> Float utility {
 
 - Each `require` guard must hold; if any fails, the decision returns `-1.0`.
 - Each `linear(expr, min..max)` term normalizes `expr` into `[0.0, 1.0]` (clamped) and multiplies by its signed weight.
+- The runtime sums the weighted terms in binary64, then rounds the score to six decimal places using .NET `Math.Round(score, 6)` semantics. For magnitudes below 10¹⁶ it multiplies by 1,000,000, rounds to the nearest integer with ties to even, then divides by 1,000,000. Larger magnitudes pass through unchanged.
 
 ### Mode 3: Governance protocol (`protocol(daci | signoff | consent | quorum_vote)`)
 

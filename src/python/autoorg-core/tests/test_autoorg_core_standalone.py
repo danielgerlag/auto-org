@@ -218,6 +218,34 @@ def test_payload_int_outside_int32_is_rejected_at_decode_like_dotnet() -> None:
     assert coerce_payload(messages, "In", {"id": "k", "n": 2.0})["n"] == 2
     assert type(coerce_payload(messages, "In", {"id": "k", "n": 2.0})["n"]) is int
 
+
+@pytest.mark.parametrize(("n", "weight", "expected"), [
+    (5, 1.0, 0.000002),   # 2.5 rounds down to even after binary64 scaling
+    (7, 1.0, 0.000004),   # 3.5 rounds up
+    (5, -1.0, -0.000002),
+    (6, 1.0, 0.000003),   # threshold itself
+    (2_000_000, 1e305, 1e305),  # avoid overflow during scaling
+])
+def test_utility_rounding_matches_dotnet_at_actor_threshold(n, weight, expected):
+    decision = {
+        "name": "Score", "hitPolicy": "utility", "params": [{"name": "n", "typeName": "Int"}],
+        "utility": {"hardConstraints": [], "terms": [
+            {"weight": weight, "valueExpr": _ident("n"), "minVal": 0.0, "maxVal": 2_000_000.0},
+        ]},
+    }
+    bundle = _synthetic_bundle([
+        {"$type": "let_decide", "varName": "s", "decisionName": "Score", "args": [_member("req", "n")]},
+        {"$type": "assign", "targetField": "score", "value": _ident("s")},
+        {"$type": "assign", "targetField": "ready", "value": _bin(">=", _ident("s"), _lit(0.000003))},
+    ], [
+        {"name": "score", "typeName": "Float", "defaultValue": _lit(0.0)},
+        {"name": "ready", "typeName": "Bool", "defaultValue": _lit(False)},
+    ], decisions=[decision])
+    turn = _run(bundle, {"n": n})
+    assert turn["outcome"] == "committed"
+    assert turn["state"].fields == {"score": expected, "ready": expected >= 0.000003}
+
+
 def test_decision_binding_rejects_unknown_calls_and_mismatched_protocol_signatures() -> None:
     import pytest
     from autoorg_core.kernel import eval_decision, eval_expr
