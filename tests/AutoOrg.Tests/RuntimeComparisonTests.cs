@@ -82,6 +82,15 @@ public sealed class RuntimeComparisonTests
             Write(copy).AsObject().Remove("callerKey");
             Assert.Throws<InvalidDataException>(() => ScenarioEvidence.Compare(request, copy, copy));
             copy = Copy();
+            var calls = Write(copy).Parent!.AsArray();
+            foreach (var tool in calls.Where(o => o!["kind"]!.ToString() == "tool").ToArray()) calls.Remove(tool);
+            Assert.Throws<InvalidDataException>(() => ScenarioEvidence.Compare(request, copy, copy));
+            copy = Copy();
+            var turn = Steps(copy).SelectMany(s => s!["events"]!.AsArray())
+                .First(e => e!["principal"]!.ToString().EndsWith("[stateless]") && e["eventKind"]!.ToString() == "ACTOR_TURN")!;
+            turn.Parent!.AsArray().Remove(turn);
+            Assert.Throws<InvalidDataException>(() => ScenarioEvidence.Compare(request, copy, copy));
+            copy = Copy();
             Steps(copy).RemoveAt(0);
             Assert.Throws<InvalidDataException>(() => ScenarioEvidence.Compare(request, copy, copy));
             Assert.Throws<InvalidDataException>(() => ScenarioEvidence.Compare(request, response, new(false)));

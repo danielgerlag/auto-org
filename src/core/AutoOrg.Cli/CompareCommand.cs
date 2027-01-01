@@ -7,7 +7,8 @@ namespace AutoOrg.Cli;
 
 internal static class CompareCommand
 {
-    internal const string Usage = "aorg certify --compare (--builtin dotnet | --adapter \"<command>\") (second target) [--seed N] [--count N | --seconds N | --case N] [--timeout-ms N]";
+    internal const string Usage = "aorg certify --compare <left> <right> [--seed N] [--count N | --seconds N | --case N] [--timeout-ms N]\n"
+        + "  Each target: --builtin dotnet or --adapter \"<command>\". Orleans requires grain scheduling and snapshots.";
 
     internal static async Task<int> RunAsync(string[] args, TextWriter stdout, TextWriter stderr, CancellationToken ct)
     {
@@ -31,7 +32,7 @@ internal static class CompareCommand
         }
         if (targets.Count != 2 || options.Keys.Count(k => k is "--count" or "--seconds" or "--case") > 1
             || options.ContainsKey("--case") && !options.ContainsKey("--seed")) throw new ArgumentException(Usage);
-        var seed = options.GetValueOrDefault("--seed", Random.Shared.Next());
+        var seed = options.TryGetValue("--seed", out var suppliedSeed) ? suppliedSeed : Random.Shared.Next();
         var seconds = options.GetValueOrDefault("--seconds");
         var count = options.GetValueOrDefault("--count", seconds > 0 ? int.MaxValue : 100);
         if (options.ContainsKey("--case")) count = 1;
@@ -105,11 +106,8 @@ internal static class CompareCommand
         for (int i = sample.Steps.Count - 1; i >= 0 && sample.Steps.Count > 1; i--)
         {
             var candidate = sample with { Inputs = sample.Inputs.DeepClone().AsObject() };
-            int start = i;
-            if (candidate.Steps[i]!["op"]!.ToString() == "resume")
-                start = candidate.Steps.Take(i).ToList().FindIndex(s => s!["envelope"]?["msgType"]?.ToString() == "Probe");
-            if (start < 0) continue;
-            for (; i >= start; i--) candidate.Steps.RemoveAt(i);
+            int start = sample.AtomicRanges?.GetValueOrDefault(i, i) ?? i;
+            for (int j = i; j >= start; j--) candidate.Steps.RemoveAt(j);
             i = start;
             if (candidate.Steps.Count > 0 && await compare(candidate) is { } d && d with { Step = failure.Step } == failure)
                 sample = candidate;

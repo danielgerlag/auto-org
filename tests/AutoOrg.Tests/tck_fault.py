@@ -17,8 +17,14 @@ for line in sys.stdin:
             sys.exit("restart failed")
         response["result"] = {
             "runtime": "test-peer", "protocolVersion": version,
-            "capabilities": ["ingress_inbox", "internal_delivery", "sandboxes", "runtime_events"],
+            "capabilities": ["ingress_inbox", "internal_delivery", "sandboxes", "runtime_events", "run_scenario"],
         }
+    elif op == "run_scenario" and fault != "refuse":
+        if fault == "crash":
+            sys.exit(1)
+        if fault == "timeout":
+            time.sleep(60)
+        response["result"] = {"steps": [{} for _ in request["params"]["steps"]]}
     elif fault != "refuse" and op == "verify_bundle":
         bundle = request["params"]["bundle"]
         response["result"] = {name: bundle[name] for name in ("contractSha256", "lawSha256")}

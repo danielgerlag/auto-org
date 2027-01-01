@@ -17,6 +17,7 @@ internal static class ScenarioEvidence
             var copy = steps.DeepClone().AsArray();
             var correlations = new HashSet<string>();
             var actors = new HashSet<(string, string)>();
+            int paused = 0;
             for (int i = 0; i < copy.Count; i++)
             {
                 try
@@ -24,13 +25,15 @@ internal static class ScenarioEvidence
                     var input = request["steps"]![i]!;
                     if (input["envelope"] is { } env) correlations.Add(env["correlationId"]!.ToString());
                     if (copy[i] is not JsonObject step) throw new InvalidDataException("Missing step object");
-                    Normalize(step, request["bundle"]!["ir"]!, input, correlations, actors);
+                    Normalize(step, request["bundle"]!["ir"]!, input, correlations, actors, paused);
+                    paused = step["paused"]!.AsArray().Count;
                 }
                 catch (Exception ex) when (ex is InvalidDataException or InvalidOperationException or ArgumentException or FormatException)
                 {
                     throw new InvalidDataException($"{side}, step {i + 1}: {ex.Message}", ex);
                 }
             }
+            if (paused != 0) throw new InvalidDataException($"{side}: outstanding pauses");
             return copy;
         }
         var a = Read(left, "left");
@@ -104,7 +107,7 @@ internal static class ScenarioEvidence
     }
 
     private static void Normalize(JsonObject step, JsonNode ir, JsonNode input, HashSet<string> correlations,
-        HashSet<(string, string)> committed)
+        HashSet<(string, string)> committed, int previouslyPaused)
     {
         Require(step, "elapsedMs:int paused:array observations:array events:array lawSha256 escalations:array actors:array memory:object privateMemory:array budgets:array shadow:array");
         Strings(step["paused"]!.AsArray(), true);
@@ -199,6 +202,7 @@ internal static class ScenarioEvidence
         foreach (var flight in events)
         {
             Require(flight, "timestamp:time correlationId principal eventKind detail latencyMs:int inputTokens:int outputTokens:int costUsd:number?");
+            if (flight.ContainsKey("eventId")) Require(flight, "eventId");
             flight.Remove("timestamp");
             flight.Remove("eventId");
             flight.Remove("latencyMs");
@@ -207,12 +211,25 @@ internal static class ScenarioEvidence
             if (flight["eventKind"]!.ToString() == "CONTRACT_VIOLATION")
                 flight["detail"] = flight["detail"]!.ToString().Split(':')[0];
         }
-        if (input["op"]!.ToString() == "submit" && !events.Any(e => e["eventKind"]!.ToString() == "EXTERNAL_IN"))
+        if (input["op"]!.ToString() == "submit" && !events.Any(e => e["eventKind"]!.ToString() == "EXTERNAL_IN"
+                && e["correlationId"]!.ToString() == input["envelope"]!["correlationId"]!.ToString()))
             throw new InvalidDataException("Missing ingress event");
         var observations = Rows(step, "observations").ToList();
         int Count(string kind) => observations.Count(o => o["kind"]!.ToString() == kind);
         int Flights(string kind) => events.Count(e => e["eventKind"]!.ToString() == kind);
-        if (Count("output") != Flights("EXTERNAL_OUT") || Count("extern") != Flights("EXTERN_FN_CALL")
+        foreach (var actor in ir["actors"]!.AsArray().Where(a => a!["isStateless"]!.GetValue<bool>()))
+        {
+            var name = actor!["name"]!.ToString();
+            var turns = events.Count(e => e["principal"]!.ToString() == $"{name}[stateless]" && e["eventKind"]!.ToString() == "ACTOR_TURN");
+            var outputs = observations.Count(o => o["kind"]!.ToString() == "output" && o["sender"]!.ToString() == name);
+            // Each generated stateless handler emits one output.
+            if (turns != outputs || input["envelope"]?["target"]?.ToString() == name && turns == 0)
+                throw new InvalidDataException($"Incomplete stateless turn evidence for {name}");
+        }
+        // Calls are observed on entry; their flight is recorded on return, possibly in a later step.
+        if (Count("tool") + previouslyPaused != Flights("ACTOR_TOOL_CALL") + Flights("OUTBOX_IRREVERSIBLE_CALL") + step["paused"]!.AsArray().Count
+            || Count("output") != Flights("EXTERNAL_OUT") || Count("extern") != Flights("EXTERN_FN_CALL")
+            || Count("error") < Flights("CONTRACT_VIOLATION")
             || Count("commit") != Flights("ACTOR_STASHED") + events.Count(e => e["eventKind"]!.ToString() == "ACTOR_TURN"
                 && !e["principal"]!.ToString().EndsWith("[stateless]", StringComparison.Ordinal))
             || events.Count <= (input["op"]!.ToString() == "submit" ? 1 : 0) && observations.Count == 0)
@@ -257,7 +274,16 @@ internal static class ScenarioEvidence
                 var path = field == "" ? key : field + "." + key;
                 if (!x.ContainsKey(key) || !y.ContainsKey(key))
                     return new(step, path, x.ContainsKey(key) ? Text(x[key]) : "missing", y.ContainsKey(key) ? Text(y[key]) : "missing");
-                if (Diff(step, path, x[key], y[key]) is { } d) return d;
+                if (Diff(step, path, x[key], y[key]) is { } d)
+                {
+                    if (key == "kind" && field.StartsWith("observations[", StringComparison.Ordinal) && !field.Contains('.'))
+                    {
+                        static string Kind(JsonObject row, string value) => row["kind"]!.ToString() == "error"
+                            ? $"{value} ({row["message"]})" : value;
+                        return d with { Left = Kind(x, d.Left), Right = Kind(y, d.Right) };
+                    }
+                    return d;
+                }
             }
         }
         else if (a is JsonArray u && b is JsonArray v)

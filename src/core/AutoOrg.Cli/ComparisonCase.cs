@@ -7,7 +7,7 @@ using AutoOrg.Verify;
 namespace AutoOrg.Cli;
 
 internal sealed record ComparisonCase(string Source, string Bindings, JsonObject Inputs,
-    IReadOnlyDictionary<string, string>? Sidecars = null)
+    IReadOnlyDictionary<string, string>? Sidecars = null, IReadOnlyDictionary<int, int>? AtomicRanges = null)
 {
     internal JsonArray Steps => Inputs["steps"]!.AsArray();
 
@@ -134,6 +134,7 @@ internal sealed record ComparisonCase(string Source, string Bindings, JsonObject
         Submit("Open", "B");
         int count = 1 + Next(5);
         for (int i = 0; i < count; i++) Submit("Work", Pick("A", "B"));
+        int pause = steps.Count;
         Submit("Probe");
         Submit("Probe");
         steps.Add(new JsonObject { ["op"] = "resume", ["name"] = "first" });
@@ -141,6 +142,7 @@ internal sealed record ComparisonCase(string Source, string Bindings, JsonObject
         Submit("Check");
         Submit("Work", n: Pick(int.MaxValue, int.MinValue, 46341));
         var bindings = "[tunables]\n\"Tier#0\" = " + Pick("0", "2", "4") + "\n\"Tier#1\" = " + Pick("0.25", "0.75", "1.0") + "\n";
-        return new(source.ReplaceLineEndings("\n"), bindings, inputs);
+        return new(source.ReplaceLineEndings("\n"), bindings, inputs,
+            AtomicRanges: new Dictionary<int, int> { [pause + 2] = pause });
     }
 }

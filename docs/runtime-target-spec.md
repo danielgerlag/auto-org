@@ -343,6 +343,10 @@ Comparison uses the raw `run_scenario` results, not TCK verdicts. Keep flight or
 * Flight `eventId`, `timestamp`, `latencyMs` and batch `created_at_utc` are host-generated, not virtual time.
 * Host diagnostic text for `EXTERNAL_OUT` (the payload is compared separately) and `ACTOR_GUARD_BLOCK`; compare `CONTRACT_VIOLATION` by code. Map the two hosts' contract exception classes and messages to the same `EVAL_ERROR` or `ENSURES_VIOLATION` code. Other errors remain literal. These rules never match similarly named user fields.
 
+#### Known difference: integer written to Float state
+
+`aorg certify --compare --builtin dotnet --adapter "python -m autoorg.tck_adapter" --seed 4281 --case 39` reports `EVAL_ERROR` on .NET versus a Python commit at step 13. The reduced input is `Open(A)`, `Work(A, 34, ...)`, `Work(A, -2147483648, ...)`. The first work item assigns the integer counter (zero) to a Float field. Adding the last amount twice overflows the cached .NET integer; LangGraph restores the declared Float before each turn. .NET also restores Float on durable reload or distributed reads. Changing either host in isolation would leave the arithmetic dependent on the storage boundary, so this needs a separate semantics decision. The [parity test](../src/langgraph/tests/test_cross_runtime_parity_e2e.py) pins this exact difference and reduction; the comparator never exempts it.
+
 ### Reading a result
 
 Only a complete pass of all 15 suites earns `CERTIFIED`. Select one suite by number or name (`aorg certify --help` lists both). It reports `PARTIAL PASS` or `PARTIAL FAILED`, never certification. Exit **0** means the selected checks passed, **1** means failure (including an incompatible adapter or incomplete run), **2** means usage error (including an unknown suite), and **130** means cancellation.

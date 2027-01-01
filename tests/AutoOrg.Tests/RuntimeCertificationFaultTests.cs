@@ -31,6 +31,25 @@ public sealed class RuntimeCertificationFaultTests
 
     [Theory]
     [InlineData("crash", "exited unexpectedly")]
+    [InlineData("timeout", "timed out")]
+    [InlineData("refuse", "UNSUPPORTED_OP")]
+    [InlineData("empty", "Missing elapsedMs")]
+    public async Task Matching_adapter_failures_are_not_agreement_or_a_difference(string fault, string detail)
+    {
+        var output = new StringWriter();
+        var errors = new StringWriter();
+        var result = await AorgCliRunner.RunAsync(["certify", "--compare", "--adapter", Peer(fault), "--adapter", Peer(fault),
+            "--seed", "42", "--case", "0", "--timeout-ms", "3000"], output, errors);
+        Assert.Equal(1, result);
+        Assert.Contains("Incomplete", errors.ToString());
+        Assert.Contains(detail, errors.ToString());
+        Assert.Contains("--seed 42 --case 0", errors.ToString());
+        Assert.DoesNotContain("Difference", output.ToString());
+        Assert.DoesNotContain("Agree:", output.ToString());
+    }
+
+    [Theory]
+    [InlineData("crash", "exited unexpectedly")]
     [InlineData("invalid", "JSON")]
     [InlineData("missing-ok", "Expected ok")]
     [InlineData("bad-field", "String")]
