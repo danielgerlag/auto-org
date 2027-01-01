@@ -125,6 +125,13 @@ public sealed class RuntimeComparisonTests
                     Assert.Throws<InvalidDataException>(() => ScenarioEvidence.Compare(request, missing, missing, sample.Sidecars != null));
                 }
                 if (index == 45) steps[0]!["shadow"]!.AsArray().Clear();
+                else if (index == 104)
+                {
+                    var error = steps.Single(s => Events(s).Contains("AGENT_ERROR_ESCALATE"))!;
+                    var events = error["events"]!.AsArray();
+                    events.Remove(events.Single(e => e!["eventKind"]!.ToString() == "AGENT_ERROR_ESCALATE"));
+                    foreach (var step in steps) step!["escalations"]!.AsArray().Clear();
+                }
                 else if (index == 232)
                 {
                     var retry = steps.Last()!;
@@ -292,6 +299,7 @@ public sealed class RuntimeComparisonTests
             Assert.Null(ScenarioEvidence.Compare(request, response, response));
             Assert.Equal(2, (await Run(45)).Last()!["shadow"]!.AsArray().Count);
             Assert.Contains("OUTBOX_BATCH_RETRY_FAILED", (await Run(232)).SelectMany(Events));
+            await Run(104, 2027);
         }
         finally { dir.Delete(true); }
     }

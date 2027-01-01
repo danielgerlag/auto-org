@@ -110,7 +110,7 @@ internal static class ScenarioEvidence
 
     private static void CheckEscalations(JsonObject step, JsonNode ir, List<string> expected)
     {
-        var required = new List<string>();
+        var required = new List<(string Kind, string Escalation)>();
         var reports = new HashSet<string>();
         foreach (var flight in Rows(step, "events"))
         {
@@ -122,15 +122,32 @@ internal static class ScenarioEvidence
             string escalation;
             switch (kind)
             {
-                case "AGENT_RUN":
+                case "AGENT_RUN": case "AGENT_ERROR":
                     var agent = ir["agents"]!.AsArray().Single(a => flight["principal"]!.ToString()
                         .StartsWith($"Agent:{a!["name"]}(", StringComparison.Ordinal))!;
                     var run = flight["detail"]!.ToString();
+                    if (kind == "AGENT_ERROR")
+                    {
+                        if (run.Contains("emitted=True", StringComparison.Ordinal) || agent["escalatesToRole"] == null) continue;
+                        var failure = Rows(step, "observations").Last(o => o["kind"]!.ToString() == "model"
+                            && o["agent"]!.ToString() == agent["name"]!.ToString() && o["correlationId"]!.ToString() == correlation)["answer"]!["failure"]?.ToString();
+                        if (failure == "temporary" && Rows(step, "actors").SelectMany(a => Rows(a, "pending_batches")).Any(batch =>
+                            Rows(batch, "effects").Skip(BatchCount(batch, "delivered_through")).FirstOrDefault()?["envelope"] is { } envelope
+                            && envelope["target"]!.ToString() == agent["name"]!.ToString() && envelope["correlation_id"]!.ToString() == correlation))
+                            continue;
+                        var marker = run.IndexOf(", error=", StringComparison.Ordinal);
+                        var separator = marker < 0 ? -1 : run.IndexOf(':', marker + 8);
+                        if (separator <= marker + 8)
+                            throw new InvalidDataException("Missing model error type");
+                        var error = run[(marker + 8)..separator];
+                        required.Add(("AGENT_ERROR_ESCALATE", $"{agent["escalatesToRole"]}:{correlation}:ModelError:{error}"));
+                        continue;
+                    }
                     var cap = run.IndexOf(", cap=", StringComparison.Ordinal);
                     if (cap >= 0 || agent["emits"]!.AsArray().Count > 0 && run.Contains("emitted=False", StringComparison.Ordinal))
                     {
                         var reason = cap >= 0 ? run[(cap + 6)..^1] : "AgentDidNotEmit";
-                        required.Add($"{agent["escalatesToRole"]}:{correlation}:{reason}");
+                        required.Add(("MAX_TURNS_ESCALATE", $"{agent["escalatesToRole"]}:{correlation}:{reason}"));
                     }
                     continue;
                 case "MAX_TURNS_ESCALATE": case "AGENT_ERROR_ESCALATE":
@@ -140,7 +157,7 @@ internal static class ScenarioEvidence
                     if (!detail.StartsWith(prefix, StringComparison.Ordinal) || end <= prefix.Length)
                         throw new InvalidDataException("Missing harness escalation reason");
                     escalation = $"{detail[(end + 5)..]}:{correlation}:{detail[prefix.Length..end]}";
-                    if (kind == "MAX_TURNS_ESCALATE" && !required.Remove(escalation))
+                    if (!required.Remove((kind, escalation)))
                         throw new InvalidDataException("Unexpected turn escalation");
                     break;
                 case "BUDGET_EXCEEDED":
