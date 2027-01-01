@@ -111,13 +111,16 @@ public class KafkaTests
     [InlineData("events", "AAAAAAAAAAAAAAAAAAAAAB")]
     [InlineData("events", "AAAAAAAAAAAAAAAAAAAAAA")]
     [InlineData("^orders-.*", "AAAAAAAAAAAAAAAAAAAAAQ")]
-    public void TopicPinRequiresLiteralTopicAndKafkaId(string topic, string id)
+    public async Task TopicPinRequiresLiteralTopicAndKafkaId(string topic, string id)
     {
         var input = new MessagingInput("in", "bus", "Event", "Actor", "external",
             new Dictionary<string, string> { ["topic"] = topic, ["group_id"] = "g", ["topic_id"] = id });
         var error = Assert.Throws<OrgBindingsValidationException>(() =>
             new KafkaProviderFactory().Validate(Unreachable, [input], []));
         Assert.Contains("topic_id", error.Message);
+        await using var provider = new KafkaProviderFactory().Create(Unreachable);
+        await Assert.ThrowsAsync<OrgBindingsValidationException>(() =>
+            provider.RunAsync(input, (_, _) => throw new InvalidOperationException(), new CancellationToken(true)));
     }
 
     [Fact]

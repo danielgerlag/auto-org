@@ -81,7 +81,7 @@ public sealed class MessagingHostTests : IDisposable
             Record(output.Name);
             DuringSend?.Invoke();
             cancellationToken.ThrowIfCancellationRequested();
-            if (Fail && output.Name == "first") throw new IOException("no confirmation");
+            if (Fail && output.Name == "first") throw new IOException("no confirmation\r\nresponse body");
             return Task.CompletedTask;
         }
         public ValueTask DisposeAsync()
@@ -242,6 +242,8 @@ public sealed class MessagingHostTests : IDisposable
         await using var host = await Open(config, factory);
         OrgFabricEngine Engine() => new(host, _bundle, ProofPolicy.DevBfs, config, [], new AutoRespondRoleTaskHandler(),
             timeProvider: clock);
+        var warnings = new List<string>();
+        host.Warning += warnings.Add;
         factory.Instance.Fail = true;
         await using (var engine = Engine())
         {
@@ -249,7 +251,12 @@ public sealed class MessagingHostTests : IDisposable
                 new() { ["id"] = "K", ["n"] = 5 }, "root"));
             Assert.IsAssignableFrom<ITemporaryFailure>(error);
             Assert.Contains("IOException", error.Message);
-            Assert.Contains("no confirmation", error.Message);
+            Assert.DoesNotContain("no confirmation", error.Message);
+            var warning = Assert.Single(warnings);
+            Assert.Contains("no confirmation", warning);
+            Assert.DoesNotContain("response body", warning);
+            var state = await engine.ActorStore.LoadOneAsync("Desk", "K", _bundle.Spec.Actors[0]);
+            Assert.DoesNotContain("no confirmation", Assert.Single(state!.PendingBatches).LastError);
             Assert.Equal(5, engine.GetActorState("Desk", "K")!["last"]);
             Assert.Empty(engine.GetExternalOutputs());
             Assert.Equal(1, (await engine.RefreshOutboxStatsAsync()).PendingBatches);

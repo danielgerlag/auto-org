@@ -318,6 +318,8 @@ public sealed partial class OrleansOutboxParityTests
 
         var dead = Assert.Single((await rig.Desk.InspectStateAsync()).DeadOutbox);
         Assert.Equal(0, dead.LimitedAttempts);
+        Assert.DoesNotContain("no confirmation", dead.LastError);
+        Assert.Contains("InvalidOperationException", dead.LastError);
         rig.Clock.Elapsed = TimeSpan.FromHours(24);
         broker.IsDown = false;
         Assert.Equal(OutboxItemChange.Done, (await rig.Desk.RequeueDeadOutboxAsync(dead.ItemId)).Change);

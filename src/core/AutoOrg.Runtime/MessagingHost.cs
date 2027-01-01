@@ -124,14 +124,21 @@ public sealed class MessagingHost : IAsyncDisposable
             }
             catch (Exception ex) when (!ct.IsCancellationRequested)
             {
-                throw new UnconfirmedSendException(binding.Name, ex);
+                var failure = new UnconfirmedSendException(binding.Name, ex);
+                // Only the summary belongs in durable outbox state. Response bodies and
+                // headers often follow the first line of an SDK exception.
+                var detail = ex.Message.AsSpan();
+                var end = detail.IndexOfAny('\r', '\n');
+                if (end >= 0) detail = detail[..end];
+                Warning?.Invoke($"{failure.Message} {detail[..Math.Min(512, detail.Length)]}");
+                throw failure;
             }
         }
         await Task.WhenAll(Bindings.Outputs.Values.Where(o => o.Message == output.MsgType).Select(PublishAsync)).ConfigureAwait(false);
     }
 
     private sealed class UnconfirmedSendException(string name, Exception cause)
-        : Exception($"Messaging output '{name}' was not confirmed ({cause.GetType().Name}): {cause.Message}", cause), ITemporaryFailure;
+        : Exception($"Messaging output '{name}' was not confirmed ({cause.GetType().Name}).", cause), ITemporaryFailure;
 
     public async ValueTask DisposeAsync()
     {

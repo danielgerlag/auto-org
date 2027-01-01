@@ -16,11 +16,7 @@ public sealed class KafkaProviderFactory : IMessagingProviderFactory
         KafkaProvider.Required(connection.Options, "bootstrap_servers");
         foreach (var input in inputs)
         {
-            var topic = KafkaProvider.Required(input.Options, "topic");
-            if (input.Options.TryGetValue("topic_id", out var id) &&
-                (topic.StartsWith('^') || id.Length != 22 || id[^1] is not ('A' or 'Q' or 'g' or 'w')
-                 || id.All(c => c == 'A') || id.Any(c => !char.IsAsciiLetterOrDigit(c) && c is not ('-' or '_'))))
-                throw new OrgBindingsValidationException("Kafka 'topic_id' requires a literal topic and a 22-character Kafka ID.");
+            KafkaProvider.InputTopic(input);
             KafkaProvider.Required(input.Options, "group_id");
         }
         foreach (var output in outputs) KafkaProvider.Required(output.Options, "topic");
@@ -45,10 +41,20 @@ internal sealed class KafkaProvider(string servers, Action<string> warn,
         options.TryGetValue(name, out var value) && !string.IsNullOrWhiteSpace(value)
             ? value : throw new OrgBindingsValidationException($"Kafka requires '{name}'.");
 
+    internal static string InputTopic(MessagingInput input)
+    {
+        var topic = Required(input.Options, "topic");
+        if (input.Options.TryGetValue("topic_id", out var id) &&
+            (topic.StartsWith('^') || id.Length != 22 || id[^1] is not ('A' or 'Q' or 'g' or 'w')
+             || id.All(c => c == 'A') || id.Any(c => !char.IsAsciiLetterOrDigit(c) && c is not ('-' or '_'))))
+            throw new OrgBindingsValidationException("Kafka 'topic_id' requires a literal topic and a 22-character Kafka ID.");
+        return topic;
+    }
+
     public Task RunAsync(MessagingInput input, Func<BrokerMessage, CancellationToken, Task<AdmissionDisposition>> admit,
         CancellationToken cancellationToken)
     {
-        var topic = Required(input.Options, "topic");
+        var topic = InputTopic(input);
         var group = Required(input.Options, "group_id");
         return Task.Run(async () =>
         {
