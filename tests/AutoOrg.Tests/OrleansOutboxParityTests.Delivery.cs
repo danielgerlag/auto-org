@@ -63,7 +63,7 @@ public sealed partial class OrleansOutboxParityTests
             state { sent: Int = 0 expired: Bool = false }
             on a: ArmWatch from Client { reminder watch after 1h }
             on a: StopWatch from Client { cancel reminder watch }
-            on reminder watch { sent = sent + 1 }
+            on reminder watch { sent = sent + 1 emit Done(id) -> External }
             on w: Work from Client {
               call Ledger.charge(w.id, "first")
               append Trail(w.id)
@@ -179,6 +179,34 @@ public sealed partial class OrleansOutboxParityTests
         await rig.DrainAsync();
         Assert.DoesNotContain("watch", (await rig.Desk.InspectStateAsync()).ReminderCorrelations!.Keys);
         Assert.Null(await table.ReadRow(rig.Desk.GetGrainId(), name));
+    }
+
+    [Fact]
+    public async Task ReminderCorrelationAndParkedSuppressionSurviveSiloReplacement()
+    {
+        await using var rig = await RetryRig.StartAsync();
+        Task Arm(string correlation) => rig.Desk.CommitEnvelopeAsync(new OrleansEnvelopeDto
+        {
+            EnvelopeId = correlation, CorrelationId = correlation, Sender = "Client", Target = "Desk",
+            MsgType = "ArmWatch", PayloadJson = new() { ["id"] = "\"K\"" }
+        });
+        await Arm("persisted");
+        await rig.DrainAsync();
+        await rig.RestartAsync();
+        // The in-memory reminder service is fresh. Deliver the tick against the reloaded record.
+        await rig.Desk.TriggerReminderForTestAsync("aorg1:watch");
+        await rig.DrainAsync();
+        Assert.Equal("persisted", Assert.Single(rig.Silo.Engine.GetExternalOutputs()).CorrelationId);
+
+        await Arm("ambiguous");
+        rig.Storage.NextWrite = () => Task.FromException(new InvalidOperationException("acknowledgement failed"));
+        await rig.FlushAsync();
+        var pending = Assert.Single((await rig.Desk.InspectStateAsync()).PendingOutbox);
+        Assert.Equal(OutboxItemChange.Done, (await rig.Desk.StopRetryingOutboxItemAsync(pending.ItemId)).Change);
+        await rig.RestartAsync();
+        await rig.Desk.TriggerReminderForTestAsync("aorg1:watch");
+        Assert.Equal("1", (await rig.Desk.InspectStateAsync()).FieldsJson["sent"]);
+        Assert.Empty(rig.Silo.Engine.GetExternalOutputs());
     }
 
     [Theory]
