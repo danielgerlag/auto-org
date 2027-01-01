@@ -49,9 +49,10 @@ public static class AorgCliRunner
         ["learn"] = "aorg learn <spec.aorg> --trace <flight.jsonl> --labels <eval.jsonl> [--learn <Name>] [--bindings <toml>] [--out <candidate.toml>] [--apply] [--approved-by <Role>]\n  Run bounded counterfactual replay optimization inside proven tunable [min..max] intervals.",
         ["redesign"] = RedesignCommand.Usage,
         ["shadow-report"] = "aorg shadow-report <shadow-diff.jsonl> [--json]\n  Summarize primary vs shadow turn divergences, decision deltas, and outbox intent diffs.",
-        ["certify"] = "aorg certify (--builtin dotnet | --adapter \"<command>\") [--suite <1-15|id>] [--json]\n"
+        ["certify"] = "aorg certify (--builtin dotnet | --builtin orleans | --adapter \"<command>\") [--suite <number|id>] [--json]\n"
             + $"  Run TCK {RuntimeCertificationHarness.ProtocolVersion}. Only a full pass is CERTIFIED. --suite runs a partial check.\n"
             + $"  Suites: {RuntimeCertificationHarness.SuiteNames}\n"
+            + $"  Orleans profile (requires aorg-server alongside aorg or on PATH): {OrleansCertificationHarness.SuiteNames}\n"
             + "  Exit: 0 selected checks passed, 1 failure or incomplete run, 2 usage error, 130 cancelled.",
         ["init"] = "aorg init <dir> --target <maf|langgraph>\n  Scaffold a clean starter autonomous organization project.",
         ["run"] = "aorg run <spec.aorg> [--bindings <aorg.dev.toml>] [--tools-assembly <path.dll>] [--opt k=v] [--mock-tools] [--auto-approve]\n  Execute scenarios for any .aorg spec in the terminal.",
@@ -259,7 +260,7 @@ public static class AorgCliRunner
         w.WriteLine("      Approval-gated structural redesign (routes, delegates, reviewers, escalations) from replayed history.");
         w.WriteLine(Cmd("shadow-report", "<shadow-diff.jsonl> [--json]"));
         w.WriteLine("      Summarize primary vs shadow turn divergences and outbox deltas.");
-        w.WriteLine(Cmd("certify", "(--builtin dotnet | --adapter \"<cmd>\") [--suite <1-15|id>] [--json]"));
+        w.WriteLine(Cmd("certify", "(--builtin dotnet | --builtin orleans | --adapter \"<cmd>\") [--suite <number|id>] [--json]"));
         w.WriteLine("      Run the Runtime Certification Harness (TCK). Use --suite actor-features for runtime parity checks.");
         w.WriteLine(Cmd("conformance", "<spec.aorg> -o <vectors.json>"));
         w.WriteLine("      Export golden OrgStepKernel conformance vectors for cross-runtime parity.");
@@ -2158,6 +2159,13 @@ public static class AorgCliRunner
         return code;
     }
 
+    private static StdioRuntimeTckAdapter OrleansAdapter()
+    {
+        var sibling = Path.Combine(AppContext.BaseDirectory, OperatingSystem.IsWindows() ? "aorg-server.exe" : "aorg-server");
+        var command = File.Exists(sibling) ? $"\"{sibling}\"" : "aorg-server";
+        return new StdioRuntimeTckAdapter($"{command} certify-orleans");
+    }
+
     private static async Task<int> CmdCertifyAsync(string[] args, TextWriter stdout, TextWriter stderr, CliTheme t, CancellationToken ct)
     {
         var builtin = GetOption(args, "--builtin");
@@ -2165,23 +2173,29 @@ public static class AorgCliRunner
         var suiteFilter = GetOption(args, "--suite");
         var asJson = args.Contains("--json", StringComparer.Ordinal);
 
-        RuntimeCertificationHarness.ValidateSuite(suiteFilter);
+        bool orleans = string.Equals(builtin, "orleans", StringComparison.OrdinalIgnoreCase);
+        if (orleans) OrleansCertificationHarness.ValidateSuite(suiteFilter);
+        else RuntimeCertificationHarness.ValidateSuite(suiteFilter);
         if (GetOptions(args, "--builtin").Count + GetOptions(args, "--adapter").Count != 1
             || GetOptions(args, "--suite").Count > 1)
             throw new ArgumentException(CommandUsage["certify"]);
-        if (builtin is not null && !builtin.Equals("dotnet", StringComparison.OrdinalIgnoreCase))
-            throw new ArgumentException($"Unknown --builtin adapter '{builtin}'. Supported: dotnet.");
+        if (!orleans && builtin is not null && !builtin.Equals("dotnet", StringComparison.OrdinalIgnoreCase))
+            throw new ArgumentException($"Unknown --builtin adapter '{builtin}'. Supported: dotnet, orleans.");
 
         CertificationReport report;
         try
         {
-            await using IRuntimeTckAdapter adapter = builtin is not null
-                ? new DotNetRuntimeTckAdapter()
-                : new StdioRuntimeTckAdapter(adapterCmd!);
+            await using IRuntimeTckAdapter adapter = builtin switch
+            {
+                null => new StdioRuntimeTckAdapter(adapterCmd!),
+                _ when orleans => OrleansAdapter(),
+                _ => new DotNetRuntimeTckAdapter()
+            };
             var targetLabel = builtin is not null ? $"builtin:{builtin}" : adapterCmd!;
             report = await t.RunWithSpinnerAsync(
                 $"Running Runtime Certification Harness ({targetLabel})...",
-                () => RuntimeCertificationHarness.RunAsync(adapter, suiteFilter, ct), ct).ConfigureAwait(false);
+                () => orleans ? OrleansCertificationHarness.RunAsync(adapter, ct, suiteFilter)
+                    : RuntimeCertificationHarness.RunAsync(adapter, suiteFilter, ct), ct).ConfigureAwait(false);
         }
         catch (Exception ex) when (ex is not OperationCanceledException and not ArgumentException)
         {
@@ -2213,8 +2227,13 @@ public static class AorgCliRunner
             if (skipped.Length > 0)
                 stdout.WriteLine($"         [NOT RUN] {string.Join(", ", skipped.Select(c => c.Id))} -- {skipped[0].Detail}");
         }
-        var verdict = report.Certified ? t.Pass("CERTIFIED") : report.Passed ? t.Pass("PARTIAL PASS")
-            : t.Fail(report.Partial ? "PARTIAL FAILED" : "FAILED");
+        foreach (var reason in report.NotApplicable ?? []) stdout.WriteLine($"  [N/A] {reason}");
+        var verdict = report switch
+        {
+            { Partial: true } => report.Passed ? t.Pass("PARTIAL PASS") : t.Fail("PARTIAL FAILED"),
+            { Profile: "orleans" } => report.Passed ? t.Pass("ORLEANS PROFILE PASS") : t.Fail("ORLEANS PROFILE FAILED"),
+            _ => report.Certified ? t.Pass("CERTIFIED") : t.Fail("FAILED")
+        };
         stdout.WriteLine($"\nResult: {verdict} ({report.PassedChecks}/{report.TotalChecks} checks passed in {report.ElapsedMs}ms)");
         return report.Passed ? 0 : 1;
     }

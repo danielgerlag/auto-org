@@ -352,20 +352,12 @@ public sealed partial class OrleansOutboxParityTests
     [InlineData("Desk")]
     [InlineData("Queue")]
     [InlineData("Relay")]
-    public async Task TunableOverridesDecideAlikeOnBothHosts(string target)
+    public async Task TunableOverridesDecideOnFabric(string target)
     {
         var bundle = TunableBundle("1.0.0", "tunable(0.80, 0.50..0.90)");
         var config = TunableConfig(("Route#0", 0.6));
         await using var fabric = TunableEngine(bundle, config);
-        await using var engine = TunableEngine(bundle, config);
-        using var silo = TunableSilo(engine, config);
-        await silo.StartAsync();
-        try
-        {
-            Assert.Equal("Review", await RouteOnFabricAsync(fabric, target, "e1"));
-            Assert.Equal("Review", await RouteOnOrleansAsync(engine, silo.Services.GetRequiredService<IGrainFactory>(), target, "e1"));
-        }
-        finally { await silo.StopAsync(); }
+        Assert.Equal("Review", await RouteOnFabricAsync(fabric, target, "e1"));
     }
 
     [Theory]

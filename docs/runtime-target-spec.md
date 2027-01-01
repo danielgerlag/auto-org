@@ -359,13 +359,37 @@ Suite 5 uses live actor deliveries and offline model drivers that invoke the too
 
 ### Orleans grain certification
 
-`--builtin dotnet` exercises MAF, not the Orleans grain lifecycle. CI also runs this separate gate from the repository root against local Orleans silos:
+`aorg certify --builtin orleans` starts `aorg-server` next to `aorg` or on `PATH`. Install both from the same release. The server already ships the Orleans runtime and appliance effect host; the CLI does not link them. Each probe starts a real loopback silo with the appliance's actor settings, routing, effect host and MAF engine. Grain storage snapshots records in memory, reminders use the in-memory service, and local tools and chat clients take the place of external services. No running appliance or cloud account is required.
 
 ```bash
-dotnet test tests/AutoOrg.Tests --filter "Category=OrleansCertification" -- RunConfiguration.TreatNoTestsAsError=true
+aorg certify --builtin orleans
+aorg certify --builtin orleans --suite policy --json
 ```
 
-It checks routing, fan-in, numeric rollback, reentrant turns, timers across deactivation, reminders, and recovery after a lost handoff. Production-host cases also cover explicit escalations, concurrent outbox drains, and dead-lettering replays after failed irreversible effects. These checks are not counted in the portable adapter score.
+**ORLEANS PROFILE PASS** means all 19 grain-profile checks passed. This is not a complete portable TCK run: `certified` is always false. Gate this profile on exit 0 **without** a suite filter, or on `profile == "orleans"`, `passed == true` and `partial == false` in JSON. A filtered run reports `PARTIAL PASS` or `PARTIAL FAILED`. Profile suite numbers are local to Orleans. `--json` includes each observation in `detail` and lists exclusions in `notApplicable`; text output shows `[N/A]`. Exclusions never add to `passedChecks` or `totalChecks`.
+
+| Suite | Checks | Evidence and live faults (`Category=CertificationFault`) |
+| --- | --- | --- |
+| 1 recovery | O1.1–O1.4 | Lose the handoff, collect the activation, deliver a registered reminder tick and replay the input. Forget processed IDs, replace a key or reverse the stored effects. O1.4 checks registration, state and removal without a separate mutation. |
+| 2 upgrade | O2.1–O2.2 | Change the law and revoke append on one grain while the host still grants it. Drop the stored upgrade or restore the stale grant. |
+| 3 policy | O3.1–O3.3 | Restart with strict trust over an unsigned migrated record. Inspect refused operations and held effects before signed repair. Downgrade the grain policy, leaving the engine strict. |
+| 4 decisions | O4.1–O4.3 | Bind a threshold for stateful, reentrant and stateless turns. Compare outputs, shadow divergences, lookup calls and replay results. Remove the binding, execute a live lookup on shadow divergence or disconnect the recorder. |
+| 5 limits | O5.1 | Hold a receiver across keys, observe a deferred emit with zero failed attempts, release and count deliveries. Remove the target cap. |
+| 6 hops | O6.1–O6.2 | Count turns and inspect the dropped hop in grain-only and agent-only cycles. Allow one extra hop. |
+| 7 agents | O7.1–O7.2 | Invoke private writes from two agents and reject a model request from a grain emit. Share a tool across principals or swallow the model failure. |
+| 8 budget | O8.1 | Share a tool USD cap across keys and compare an independent correlation. Remove tool pricing. |
+| 9 retry | O9.1 | Fail irreversible calls, advance the grain clock to one tick before and exactly at 23 hours, then inspect calls and dead letters. Extend the window to 24 hours. |
+
+Portable file-store recovery (suite 4) doesn't apply to Orleans records. Sub-minute reminder timing (11) doesn't apply because Orleans enforces a minimum period of one minute. `max_waiters_per_key` (13) doesn't apply because Orleans owns its queue; the host refuses that setting. Other portable checks, such as topology, sandboxing and signed ingress, are outside this profile, **not** inferred from a MAF pass. This is not a multi-silo failover, wall-clock scheduling or durable-provider test.
+
+CI runs the profile alongside the remaining Orleans integration tests. From a Release build on Linux:
+
+```bash
+PATH="$PWD/src/maf/AutoOrg.Server/bin/Release/net10.0:$PATH" dotnet run --no-build -c Release --project src/core/AutoOrg.Cli -- certify --builtin orleans
+dotnet test tests/AutoOrg.Tests -c Release --no-build --filter "Category=OrleansCertification" -- RunConfiguration.TreatNoTestsAsError=true
+```
+
+Those tests retain routing, fan-in, numeric rollback, interleaved turns, timers, mixed actor/agent cycles, role-task recovery, workspace locks, concurrent drains and dead-letter requeue cases. Neither gate contributes to the portable adapter score.
 
 ### Python runtimes (3-line adapter)
 
