@@ -1,8 +1,10 @@
+using System.Collections.Concurrent;
 using System.Diagnostics;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
 using Amazon;
+using Amazon.Runtime;
 using Amazon.SimpleNotificationService;
 using Amazon.SQS;
 using AutoOrg.Core;
@@ -15,15 +17,53 @@ public sealed class AwsMessagingProviderFactory : IMessagingProviderFactory
 {
     public string Provider => "aws";
 
+    public void Validate(MessagingConnection connection, IEnumerable<MessagingInput> inputs, IEnumerable<MessagingOutput> outputs)
+    {
+        Required(connection.Options, "region");
+        foreach (var input in inputs) InputSettings(input);
+        foreach (var output in outputs)
+        {
+            var (_, destination) = Destination(output);
+            if (destination.EndsWith(".fifo", StringComparison.Ordinal) &&
+                (output.Key is null || output.Key.Literal is ""))
+                throw new OrgBindingsValidationException($"[outputs.{output.Name}] AWS FIFO requires a nonempty key.");
+            if (output.Headers?.Keys.Any(name => name is "autoorg-id" or "autoorg-key") == true)
+                throw new OrgBindingsValidationException($"[outputs.{output.Name}] AWS reserves autoorg-id and autoorg-key.");
+            var maxHeaders = output.Key is null ? 9 : 8;
+            if (output.Headers?.Count > maxHeaders)
+                throw new OrgBindingsValidationException(
+                    $"[outputs.{output.Name}] AWS supports at most {maxHeaders} custom headers (10 attributes including ID and optional key).");
+        }
+    }
+
     public IMessagingProvider Create(MessagingConnection connection)
     {
         var region = RegionEndpoint.GetBySystemName(Required(connection.Options, "region"));
         return new AwsProvider(new AmazonSQSClient(region), new AmazonSimpleNotificationServiceClient(region));
     }
 
+    internal static (string Queue, int BatchSize) InputSettings(MessagingInput input)
+    {
+        var queue = Required(input.Options, "queue");
+        // Keep FIFO deliveries single so we never process past an unsettled message in a group.
+        var limit = queue.EndsWith(".fifo", StringComparison.Ordinal) ? 1 : 10;
+        if (!input.Options.TryGetValue("max_messages", out var value)) return (queue, limit);
+        if (!int.TryParse(value, out var size) || size < 1 || size > limit)
+            throw new OrgBindingsValidationException($"[inputs.{input.Name}].max_messages must be between 1 and {limit}.");
+        return (queue, size);
+    }
+
+    internal static (bool IsQueue, string Destination) Destination(MessagingOutput output)
+    {
+        var isQueue = output.Options.ContainsKey("queue");
+        if (isQueue == output.Options.ContainsKey("topic_arn"))
+            throw new OrgBindingsValidationException($"[outputs.{output.Name}] requires exactly one of queue or topic_arn.");
+        return (isQueue, Required(output.Options, isQueue ? "queue" : "topic_arn"));
+    }
+
     internal static string Required(IReadOnlyDictionary<string, string> options, string name) =>
         options.TryGetValue(name, out var value) && !string.IsNullOrWhiteSpace(value)
-            ? value.Trim() : throw new ArgumentException($"Missing AWS messaging option '{name}'.");
+            ? value.Trim() : throw new OrgBindingsValidationException($"Missing AWS messaging option '{name}'.");
 }
 
 internal sealed class AwsProvider(IAmazonSQS sqs, IAmazonSimpleNotificationService sns) : IMessagingProvider
@@ -31,6 +71,21 @@ internal sealed class AwsProvider(IAmazonSQS sqs, IAmazonSimpleNotificationServi
     private const string Id = "autoorg-id";
     private const string Key = "autoorg-key";
     private static readonly UTF8Encoding Utf8 = new(false, true);
+
+    private readonly ConcurrentDictionary<string, string> _outputUrls = new(StringComparer.Ordinal);
+    private readonly SemaphoreSlim _lookup = new(1, 1);
+
+    private async Task<string> OutputUrlAsync(string queue, CancellationToken token)
+    {
+        if (_outputUrls.TryGetValue(queue, out var url)) return url;
+        await _lookup.WaitAsync(token);
+        try
+        {
+            if (_outputUrls.TryGetValue(queue, out url)) return url;
+            return _outputUrls[queue] = (await sqs.GetQueueUrlAsync(queue, token)).QueueUrl;
+        }
+        finally { _lookup.Release(); }
+    }
 
     private static BrokerMessage Decode(Sqs.Message item)
     {
@@ -46,7 +101,7 @@ internal sealed class AwsProvider(IAmazonSQS sqs, IAmazonSimpleNotificationServi
     public async Task RunAsync(MessagingInput input,
         Func<BrokerMessage, CancellationToken, Task<AdmissionDisposition>> admit, CancellationToken cancellationToken)
     {
-        var queue = AwsMessagingProviderFactory.Required(input.Options, "queue");
+        var (queue, batchSize) = AwsMessagingProviderFactory.InputSettings(input);
         var url = (await sqs.GetQueueUrlAsync(queue, cancellationToken)).QueueUrl;
         var attributes = await sqs.GetQueueAttributesAsync(url, ["RedrivePolicy"], cancellationToken);
         var policy = attributes.Attributes?.GetValueOrDefault("RedrivePolicy");
@@ -57,7 +112,7 @@ internal sealed class AwsProvider(IAmazonSQS sqs, IAmazonSimpleNotificationServi
         var deadLetter = new Sqs.GetQueueUrlRequest { QueueName = target[5], QueueOwnerAWSAccountId = target[4] };
         var request = new Sqs.ReceiveMessageRequest
         {
-            QueueUrl = url, MaxNumberOfMessages = 1, WaitTimeSeconds = 2,
+            QueueUrl = url, MaxNumberOfMessages = batchSize, WaitTimeSeconds = 2,
             MessageAttributeNames = ["All"], MessageSystemAttributeNames = ["All"]
         };
         while (!cancellationToken.IsCancellationRequested)
@@ -142,14 +197,25 @@ internal sealed class AwsProvider(IAmazonSQS sqs, IAmazonSimpleNotificationServi
 
     public async Task SendAsync(MessagingOutput output, BrokerMessage message, CancellationToken cancellationToken)
     {
-        var isQueue = output.Options.ContainsKey("queue");
-        if (isQueue == output.Options.ContainsKey("topic_arn"))
-            throw new ArgumentException("AWS output requires exactly one of queue or topic_arn.");
-        var destination = AwsMessagingProviderFactory.Required(output.Options, isQueue ? "queue" : "topic_arn");
-        var headers = new Dictionary<string, string>(message.Headers);
-        if (string.IsNullOrWhiteSpace(message.Id) || !headers.TryAdd(Id, message.Id) || headers.ContainsKey(Key))
+        try
+        {
+            await SendCoreAsync(output, message, cancellationToken);
+        }
+        catch (AmazonServiceException ex)
+        {
+            throw new InvalidOperationException(
+                $"{ex.GetType().Name} ({ex.ErrorCode}, HTTP {(int)ex.StatusCode}): {ex.Message}", ex);
+        }
+    }
+
+    private async Task SendCoreAsync(MessagingOutput output, BrokerMessage message, CancellationToken cancellationToken)
+    {
+        var (isQueue, destination) = AwsMessagingProviderFactory.Destination(output);
+        if (string.IsNullOrWhiteSpace(message.Id) || message.Headers.ContainsKey(Id) || message.Headers.ContainsKey(Key))
             throw new ArgumentException("AWS requires a message ID and reserves autoorg-id and autoorg-key.");
-        if (message.Key != null) headers.Add(Key, message.Key);
+        var headers = message.Headers.Where(h => !string.IsNullOrEmpty(h.Value)).ToDictionary();
+        headers.Add(Id, message.Id);
+        if (!string.IsNullOrEmpty(message.Key)) headers.Add(Key, message.Key);
         if (headers.Count > 10)
             throw new ArgumentException("AWS supports at most ten attributes including ID and key.");
         var fifo = destination.EndsWith(".fifo", StringComparison.Ordinal);
@@ -160,14 +226,22 @@ internal sealed class AwsProvider(IAmazonSQS sqs, IAmazonSimpleNotificationServi
         string confirmation;
         if (isQueue)
         {
-            var url = (await sqs.GetQueueUrlAsync(destination, cancellationToken)).QueueUrl;
-            confirmation = (await sqs.SendMessageAsync(new Sqs.SendMessageRequest
+            var url = await OutputUrlAsync(destination, cancellationToken);
+            try
             {
-                QueueUrl = url, MessageBody = body,
-                MessageGroupId = fifo ? message.Key : null, MessageDeduplicationId = deduplicationId,
-                MessageAttributes = headers.ToDictionary(h => h.Key,
-                    h => new Sqs.MessageAttributeValue { DataType = "String", StringValue = h.Value })
-            }, cancellationToken)).MessageId;
+                confirmation = (await sqs.SendMessageAsync(new Sqs.SendMessageRequest
+                {
+                    QueueUrl = url, MessageBody = body,
+                    MessageGroupId = fifo ? message.Key : null, MessageDeduplicationId = deduplicationId,
+                    MessageAttributes = headers.ToDictionary(h => h.Key,
+                        h => new Sqs.MessageAttributeValue { DataType = "String", StringValue = h.Value })
+                }, cancellationToken)).MessageId;
+            }
+            catch (Sqs.QueueDoesNotExistException)
+            {
+                _outputUrls.TryRemove(new KeyValuePair<string, string>(destination, url));
+                throw;
+            }
         }
         else
         {
@@ -185,6 +259,7 @@ internal sealed class AwsProvider(IAmazonSQS sqs, IAmazonSimpleNotificationServi
 
     public ValueTask DisposeAsync()
     {
+        _lookup.Dispose();
         sqs.Dispose();
         sns.Dispose();
         return ValueTask.CompletedTask;

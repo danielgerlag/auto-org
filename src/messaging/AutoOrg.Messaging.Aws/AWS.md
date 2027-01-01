@@ -62,10 +62,16 @@ String and number attributes become headers; binary attributes use base64.
 SQS system attributes and `MessageId` appear in `metadata`. Only allow trusted
 publishers: reserved `autoorg-id` and `autoorg-key` carry logical identity and
 key, falling back to SQS `MessageId` and `MessageGroupId`. These count toward
-the ten-attribute limit. Receipt handles never identify messages.
+the ten-attribute limit. Configure up to nine custom headers, or eight with a
+key. Empty string headers are omitted on send. The provider caches SQS output
+URLs per queue until SQS reports the queue no longer exists. Receipt handles
+never identify messages.
 
-One delivery per poll. Set visibility longer than worst-case durable admission;
-there is no lease renewal. `Accept` deletes after durable admission. `Retry`
+Standard queues poll up to ten messages at a time. Set `max_messages` on an
+input to change this limit (1 to 10 for standard queues, 1 for FIFO).
+Messages are admitted and settled sequentially. Set visibility longer than
+the worst-case time to process a whole batch. There is no lease renewal.
+`Accept` deletes after durable admission. `Retry`
 and admission exceptions wait for visibility expiry. `Reject` copies the body
 and attributes to the policy's dead-letter queue and deletes the source only
 after SQS confirms that transfer. If no logical ID exists and an attribute slot

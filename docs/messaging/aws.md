@@ -70,11 +70,22 @@ Don't map those names as output headers. Of the ten available attributes,
 the provider uses one for the ID and another if you set a key. A successful
 publish means AWS returned a message ID, not that a subscriber processed it.
 
+The .NET provider and `aorg-server` check the region, FIFO key mapping and
+attribute count at startup. You can configure up to nine custom headers, or
+eight with a key. Empty string headers are omitted when publishing to SQS or
+SNS. SQS output queue URLs are cached per connection and queue name. If SQS
+reports that a queue no longer exists, the next send looks up its URL again.
+
 ### When a message comes back
 
-The consumer fetches one message at a time. Set the queue's visibility timeout
-longer than the slowest inbox write. The provider doesn't extend it. After
-acceptance it deletes the message. A temporary failure leaves the message
+The .NET provider and `aorg-server` fetch up to ten messages per poll from
+standard queues. To reduce this, set `max_messages` to an integer from 1 to
+10 in the input table. FIFO queues and the Python provider fetch one message
+at a time. Only `max_messages = 1` is valid for .NET FIFO inputs.
+
+Set the queue's visibility timeout long enough to process the entire batch.
+The consumer handles messages sequentially without extending visibility.
+It deletes each accepted message. A temporary failure leaves that message
 on the queue until it becomes visible again.
 
 On permanent rejection, the provider copies the body and attributes to the

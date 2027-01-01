@@ -27,9 +27,15 @@ public class AwsTests
         public bool ConfirmTransfer;
         public bool Expired;
         public int Polls;
+        public int? BatchSize;
+        public int Lookups;
+        public AmazonSQSException? SendError;
         public SendMessageRequest? Sent;
-        public override Task<GetQueueUrlResponse> GetQueueUrlAsync(string queueName, CancellationToken token) =>
-            Task.FromResult(new GetQueueUrlResponse { QueueUrl = Local });
+        public override Task<GetQueueUrlResponse> GetQueueUrlAsync(string queueName, CancellationToken token)
+        {
+            Lookups++;
+            return Task.FromResult(new GetQueueUrlResponse { QueueUrl = Local + "/" + queueName });
+        }
         public override Task<GetQueueAttributesResponse> GetQueueAttributesAsync(string url, List<string> names, CancellationToken token) =>
             Task.FromResult(new GetQueueAttributesResponse { Attributes = new()
             {
@@ -39,6 +45,7 @@ public class AwsTests
             Task.FromResult(new GetQueueUrlResponse { QueueUrl = Local + "/" + request.QueueName });
         public override Task<ReceiveMessageResponse> ReceiveMessageAsync(ReceiveMessageRequest request, CancellationToken token)
         {
+            BatchSize = request.MaxNumberOfMessages;
             if (++Polls > 1)
             {
                 stop.Cancel();
@@ -57,6 +64,7 @@ public class AwsTests
         }
         public override Task<SendMessageResponse> SendMessageAsync(SendMessageRequest request, CancellationToken token)
         {
+            if (SendError != null) throw SendError;
             Sent = request;
             return Task.FromResult(new SendMessageResponse { MessageId = ConfirmTransfer ? "confirmed" : null });
         }
@@ -103,6 +111,116 @@ public class AwsTests
         Assert.Equal("ac7f39a1e0b7bcd03a4d2c83b773ae28ba3befa34bbfd0341e3fef15dfdfad84", sqs.Sent?.MessageDeduplicationId);
         Assert.Equal("logical", sqs.Sent?.MessageAttributes["autoorg-id"].StringValue);
         Assert.Equal("abc", sqs.Sent?.MessageAttributes["trace"].StringValue);
+    }
+
+    private sealed class TopicStub() : AmazonSimpleNotificationServiceClient(Credentials,
+        new AmazonSimpleNotificationServiceConfig { ServiceURL = Local, AuthenticationRegion = "us-east-1" })
+    {
+        public Sns.PublishRequest? Sent;
+        public override Task<Sns.PublishResponse> PublishAsync(Sns.PublishRequest request, CancellationToken token)
+        {
+            Sent = request;
+            return Task.FromResult(new Sns.PublishResponse { MessageId = "published" });
+        }
+    }
+
+    private static MessagingOutput Destination(string name, string type = "queue") =>
+        new("out", "cloud", "Event", new Dictionary<string, string> { [type] = name });
+
+    [Fact]
+    public async Task EmptyAttributesAreOmittedForQueuesAndTopics()
+    {
+        using var stop = new CancellationTokenSource();
+        var sqs = new Stub(stop) { ConfirmTransfer = true };
+        var sns = new TopicStub();
+        await using var provider = new AwsProvider(sqs, sns);
+        var message = Outbound with
+        {
+            Headers = new Dictionary<string, string> { ["empty"] = "", ["valid"] = "abc" }, Key = ""
+        };
+        await provider.SendAsync(Destination("q"), message, stop.Token);
+        await provider.SendAsync(Destination("topic", "topic_arn"), message, stop.Token);
+        Assert.Equal(2, sqs.Sent!.MessageAttributes.Count);
+        Assert.Equal(2, sns.Sent!.MessageAttributes.Count);
+        Assert.Equal("abc", sqs.Sent.MessageAttributes["valid"].StringValue);
+        Assert.Equal("abc", sns.Sent.MessageAttributes["valid"].StringValue);
+        Assert.Equal("logical", sqs.Sent.MessageAttributes["autoorg-id"].StringValue);
+        Assert.Equal("logical", sns.Sent.MessageAttributes["autoorg-id"].StringValue);
+        await Assert.ThrowsAsync<ArgumentException>(() => provider.SendAsync(Destination("q.fifo"), message, stop.Token));
+    }
+
+    [Fact]
+    public async Task OutputUrlIsCachedUntilQueueDisappears()
+    {
+        using var stop = new CancellationTokenSource();
+        var sqs = new Stub(stop) { ConfirmTransfer = true };
+        await using var provider = new AwsProvider(sqs, TopicClient());
+        Task Send(string name) => provider.SendAsync(Destination(name), Outbound, stop.Token);
+        await Send("a");
+        await Send("b");
+        await Send("a");
+        Assert.Equal(Local + "/a", sqs.Sent!.QueueUrl);
+        Assert.Equal(2, sqs.Lookups);
+        sqs.SendError = new QueueDoesNotExistException("queue disappeared", ErrorType.Sender,
+            "AWS.SimpleQueueService.NonExistentQueue", "request-id", System.Net.HttpStatusCode.BadRequest);
+        var failure = await Assert.ThrowsAsync<InvalidOperationException>(() => Send("a"));
+        Assert.Same(sqs.SendError, failure.InnerException);
+        Assert.Contains("QueueDoesNotExistException", failure.Message);
+        Assert.Contains("AWS.SimpleQueueService.NonExistentQueue", failure.Message);
+        Assert.Contains("HTTP 400", failure.Message);
+        Assert.Contains("queue disappeared", failure.Message);
+        sqs.SendError = null;
+        await Send("b");
+        Assert.Equal(2, sqs.Lookups);
+        await Send("a");
+        Assert.Equal(3, sqs.Lookups);
+    }
+
+    [Theory]
+    [InlineData("in", null, 10)]
+    [InlineData("in", "4", 4)]
+    [InlineData("in.fifo", null, 1)]
+    public async Task PollSizeRespectsQueueTypeAndConfiguration(string queue, string? size, int expected)
+    {
+        using var stop = new CancellationTokenSource();
+        var sqs = new Stub(stop);
+        await using var provider = new AwsProvider(sqs, TopicClient());
+        var options = new Dictionary<string, string> { ["queue"] = queue };
+        if (size != null) options["max_messages"] = size;
+        await provider.RunAsync(Source(queue) with { Options = options },
+            (_, _) => Task.FromResult(AdmissionDisposition.Accept), stop.Token);
+        Assert.Equal(expected, sqs.BatchSize);
+    }
+
+    [Fact]
+    public void BadBindingsFailBeforeOpeningClients()
+    {
+        var factory = new AwsMessagingProviderFactory();
+        var connection = new MessagingConnection("cloud", "aws", new Dictionary<string, string> { ["region"] = "us-east-1" });
+        Assert.Throws<OrgBindingsValidationException>(() =>
+            factory.Validate(connection with { Options = new Dictionary<string, string>() }, [], []));
+        foreach (var type in new[] { "queue", "topic_arn" })
+        {
+            var fifo = Destination("out.fifo", type);
+            Assert.Throws<OrgBindingsValidationException>(() => factory.Validate(connection, [], [fifo]));
+            factory.Validate(connection, [], [fifo with { Key = new MessageValue("payload.id") }]);
+        }
+        var input = Source("in") with { Options = new Dictionary<string, string> { ["queue"] = "in", ["max_messages"] = "11" } };
+        Assert.Throws<OrgBindingsValidationException>(() => factory.Validate(connection, [input], []));
+    }
+
+    [Theory]
+    [InlineData(false, 9)]
+    [InlineData(true, 8)]
+    public void CustomHeaderLimitIncludesIdAndOptionalKey(bool keyed, int maximum)
+    {
+        var factory = new AwsMessagingProviderFactory();
+        var connection = new MessagingConnection("cloud", "aws", new Dictionary<string, string> { ["region"] = "us-east-1" });
+        var headers = Enumerable.Range(0, maximum).ToDictionary(i => $"h{i}", _ => new MessageValue(null, "v"));
+        var output = Destination("out") with { Headers = headers, Key = keyed ? new MessageValue("payload.id") : null };
+        factory.Validate(connection, [], [output]);
+        headers.Add("extra", new MessageValue(null, "v"));
+        Assert.Throws<OrgBindingsValidationException>(() => factory.Validate(connection, [], [output]));
     }
 
     private sealed class MotoFactAttribute : FactAttribute
