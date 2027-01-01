@@ -36,6 +36,7 @@ from autoorg_core.kernel import (
 )
 from autoorg_core.value_types import coerce_state_fields
 from autoorg_core.memory_backends import MemoryAccessDeniedError, MemoryUpgrade, ScopedMemoryBroker
+from autoorg_core.messaging_host import MessagingHost
 from autoorg_core.schedulers import (
     ActorTimerScheduler,
     DueReminderTick,
@@ -373,6 +374,13 @@ class AutoOrgLangGraphEngine:
             role_task_handler=role_task_handler,
             checkpointer=checkpointer,
         )
+        self.messaging = MessagingHost(self) if self.bindings.messaging.connections else None
+        if self.messaging is not None:
+            try:
+                self.messaging.start()
+            except BaseException:
+                self.close()
+                raise
         if any(
             h.get("handlerKind") == "reminder"
             for a in self.ir.get("actors", [])
@@ -393,6 +401,11 @@ class AutoOrgLangGraphEngine:
             self.reminder_dispatcher.signal_wakeup()
 
     def close(self) -> None:
+        if self.messaging is not None:
+            try:
+                self.messaging.close()
+            except Exception:
+                _log.error("Closing messaging providers failed.")
         self.internal_delivery.close()
         self._leases.close()
         self.timers.close()
@@ -485,6 +498,8 @@ class AutoOrgLangGraphEngine:
             if policy not in ("migrate_in_place", "drain_in_flight"):
                 raise ValueError(f"Unknown upgrade policy '{policy}'. Expected 'migrate_in_place' or 'drain_in_flight'.")
             upgraded = BundleVersion.load(next_bundle, validate_against_bundle(self.bindings, next_bundle, running=self.bundle))
+            if self.messaging is not None:
+                self.messaging.validate_emitters(upgraded.ir)
             with self.memory.prepare_upgrade(next_bundle) as memory:
                 return self._upgrade_to(upgraded, policy, memory)
 
@@ -858,6 +873,8 @@ class AutoOrgLangGraphEngine:
         self._emit_signal("flight", corr_id, ev)
 
     def _deliver_output(self, envelope: OrgEnvelope) -> None:
+        if self.messaging is not None:
+            self.messaging.deliver(envelope)
         output = {
             "correlation_id": envelope.correlation_id,
             "sender": envelope.sender,
