@@ -389,7 +389,10 @@ public sealed class InternalDeliveryController : IAsyncDisposable
         var tasks = _activeRetryTasks.Values.ToArray();
         if (tasks.Length > 0)
         {
-            try { await Task.WhenAll(tasks).ConfigureAwait(false); } catch { }
+            // A tool that ignores its cancellation leaves its retry running. It still releases its slot, so the pools must stay.
+            try { await Task.WhenAll(tasks).WaitAsync(TimeSpan.FromSeconds(5)).ConfigureAwait(false); }
+            catch (TimeoutException) when (tasks.Any(task => !task.IsCompleted)) { return; }
+            catch { }
         }
         _disposeCts.Dispose();
         _internalPool.Dispose();

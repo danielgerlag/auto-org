@@ -34,24 +34,37 @@ internal static class StateHttp
     }
 
     /// <summary>Orleans: each instance's state lives in its own grain, so there is nothing to list.</summary>
-    public static void MapGrainEndpoints(OrgRoutes routes, IGrainFactory grains)
+    public static void MapGrainEndpoints(OrgRoutes routes, IGrainFactory grains, OrleansActorSettings settings)
     {
-        MapGrainInstance(routes, grains);
+        MapGrainInstance(routes, grains, settings);
         routes.MapAdmin("POST", "/state/{actor}/{key}/outbox/dead/{itemId}/requeue", async (ctx, org) =>
+        {
+            var confirmed = string.Equals(ctx.Request.Query["confirm"], "true", StringComparison.OrdinalIgnoreCase);
+            return await ChangeAsync(ctx, org, "pending", "Only dead items can be requeued.", (grain, id) => grain.RequeueDeadOutboxAsync(id, confirmed));
+        });
+        routes.MapAdmin("POST", "/state/{actor}/{key}/outbox/retrying/{itemId}/retry", (ctx, org)
+            => ChangeAsync(ctx, org, "pending", "Only retrying items can be retried now.", (grain, id) => grain.RetryOutboxItemNowAsync(id)));
+        routes.MapAdmin("POST", "/state/{actor}/{key}/outbox/retrying/{itemId}/stop", (ctx, org)
+            => ChangeAsync(ctx, org, "dead", "Only retrying items can be stopped.", (grain, id) => grain.StopRetryingOutboxItemAsync(id)));
+
+        async Task<IResult> ChangeAsync(HttpContext ctx, ServedOrg org, string status, string wrongStatus, Func<IOrgActorGrain, Guid, Task<OutboxItemResult>> change)
         {
             var (name, key, itemId) = (ctx.RouteValue("actor"), ctx.RouteValue("key"), ctx.RouteValue("itemId"));
             if (org.Spec.Actors.FirstOrDefault(a => a.Name == name) is not { IsStateless: false } actor)
                 return GuardedRoutes.Refused(404, $"Unknown stateful actor '{name}'.");
-            var requeued = Guid.TryParse(itemId, out var id) && id != Guid.Empty
-                ? await OrleansOrgRouter.GetStatefulActor(grains, actor, key).RequeueDeadOutboxAsync(id)
-                : 0;
-            return requeued == 0
-                ? GuardedRoutes.Refused(404, $"{name}[{key}] has no dead outbox item '{itemId}'.")
-                : Results.Json(new { ok = true, actorName = name, key, requeued });
-        });
+            var result = Guid.TryParse(itemId, out var id) ? await change(OrleansOrgRouter.GetStatefulActor(grains, actor, key), id) : new(OutboxItemChange.NotFound);
+            return result.Change switch
+            {
+                OutboxItemChange.Done => Results.Json(new { ok = true, actorName = name, key, itemId = id, status, items = result.Items }),
+                OutboxItemChange.NotFound => GuardedRoutes.Refused(404, $"{name}[{key}] has no outbox item '{itemId}'."),
+                OutboxItemChange.NeedsConfirmation => OutboxHttp.NeedsConfirmation("item"),
+                OutboxItemChange.Delivering => OutboxHttp.Delivering("item"),
+                _ => Results.Json(new { ok = false, code = "invalid_status", error = wrongStatus }, statusCode: 409)
+            };
+        }
     }
 
-    private static void MapGrainInstance(OrgRoutes routes, IGrainFactory grains) => MapInstance(routes, async (org, actor, key, _) =>
+    private static void MapGrainInstance(OrgRoutes routes, IGrainFactory grains, OrleansActorSettings settings) => MapInstance(routes, async (org, actor, key, _) =>
     {
         if (actor.IsStateless) return Results.NotFound(new { error = $"Actor '{actor.Name}' is stateless and holds no persisted state." });
         var state = await OrleansOrgRouter.GetStatefulActor(grains, actor, key).InspectStateAsync();
@@ -61,8 +74,8 @@ internal static class StateHttp
             ("key", key),
             ("fields", state.FieldsJson.ToDictionary(kv => kv.Key, kv => ServerJsonHelpers.DeserializeScalar(kv.Value), StringComparer.Ordinal)),
             ("processedCount", state.ProcessedEnvelopeIds.Count),
-            ("pendingOutbox", state.PendingOutbox.Select(OutboxView)),
-            ("deadOutbox", state.DeadOutbox.Select(OutboxView))));
+            ("pendingOutbox", state.PendingOutbox.Select(item => OutboxView(item, settings))),
+            ("deadOutbox", state.DeadOutbox.Select(item => OutboxView(item, settings, dead: true)))));
     });
 
     private static void MapInstance(OrgRoutes routes, Func<ServedOrg, ActorDecl, string, CancellationToken, Task<IResult>> read)
@@ -76,7 +89,7 @@ internal static class StateHttp
 
     private static IResult NoState(ActorDecl actor, string key) => Results.NotFound(new { error = $"No state for {actor.Name}::{key}." });
 
-    private static object OutboxView(PendingOutboxItemDto item) => new
+    private static object OutboxView(PendingOutboxItemDto item, OrleansActorSettings settings, bool dead = false) => new
     {
         item.ItemId,
         item.TurnEnvelopeId,
@@ -88,6 +101,10 @@ internal static class StateHttp
         item.InboxRootEnvelopeId,
         item.Attempts,
         item.Deferrals,
-        item.LastError
+        item.LastError,
+        item.FirstFailedAtUtc,
+        item.NextAttemptAtUtc,
+        givesUpAtUtc = dead ? null : item.FirstFailedAtUtc + settings.OutboxRetry.Window,
+        needsConfirmation = settings.NeedsConfirmation(item)
     };
 }

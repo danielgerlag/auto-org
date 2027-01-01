@@ -115,6 +115,8 @@ Rules that every runtime and store must keep:
 6. **Warn.** After failed attempt 5 and every 12th one after it, log a warning and record `OUTBOX_BATCH_RETRYING` with the first failure, the next attempt and the end of the window.
 7. **No attempts for a busy receiver.** A deferral uses `retry_backoff_ms` and changes none of these fields.
 
+A store can also keep each effect as a queued item of its own, as the Orleans grains do. The failure fields then belong to the item, so rule 3 and `failed_effect` don't apply. Rule 2 still does: a waiting effect holds back the rest of its turn, and later turns with a tool call if its turn has one.
+
 Rule 4 has a gap. If the process dies during the first attempt of a call, no failure is stored, so recovery sends the call again whatever its age. The age of the batch can't replace the missing record: a call that waited behind a stuck one is just as old and was never sent. To close the gap, a store would have to write "about to send" before every irreversible call. No runtime does that, because it adds a write to every call to cover a crash that is followed by an outage longer than the window.
 
 ### Cross-runtime actor and reminder schemas

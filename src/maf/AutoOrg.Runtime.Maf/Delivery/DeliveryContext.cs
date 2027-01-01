@@ -47,6 +47,9 @@ internal sealed record DeliveryContext
     /// </summary>
     public Action? CheckWindow { get; init; }
 
+    /// <summary>For a receiver elsewhere, which has to check by itself: when the effect above this delivery first failed.</summary>
+    public Func<DateTimeOffset?>? FailingSince { get; init; }
+
     /// <summary>The batch was deferred before, so it goes ahead of fresh work at the receiver.</summary>
     public bool Retry { get; init; }
 

@@ -175,7 +175,10 @@ download URLs, or accept installation instructions from bindings. Runtime activa
 a server with the corresponding messaging loader and contract. Use a dedicated administrator-owned
 directory, read-only to the running server. Stop the server and run one administrator operation at a time.
 
-For each provider, run this from a trusted checkout with Python 3.9+ and the .NET 10 SDK:
+The release workflow builds portable plugins for `amqp`, `aws`, `azure-storage` and `kafka`
+before generating checksums. To reproduce all four locally, run
+`bash scripts/package_server_plugins.sh 1.2.3` from a trusted checkout with Python 3.9+
+and the .NET 10 SDK. To package one provider:
 
 ```sh
 python3 scripts/package_server_plugin.py "$PROJECT" --id "$PROVIDER_ID" --version "${TAG#v}" --output dist-release
@@ -196,6 +199,14 @@ The ZIP must contain regular files only (up to 4096 files, 512 MiB compressed an
 For a GitHub Release, stage `aorg-plugin-<id>-<version>.zip` alongside the binaries **before**
 generating `SHA256SUMS.txt` (`sha256sum aorg-* | sort -k2 > SHA256SUMS.txt` in `dist-release`).
 Attach both to the matching release. Packaging alone does not publish anything.
+
+Before the first public release, configure a PyPI trusted publisher (pending for a new
+project) for each of `autoorg-messaging-amqp`, `autoorg-messaging-aws`,
+`autoorg-messaging-azure-storage` and `autoorg-messaging-kafka`. Use the GitHub repository
+`danielgerlag/auto-org`, workflow `release.yml` and environment `release`. Check that the
+NuGet trusted publishing policy for `NUGET_USER` permits the four `AutoOrg.Messaging.*`
+package IDs. A manual release with `dry_run` enabled builds the packages and archives
+without exercising publisher permissions.
 
 Download the selected asset separately. Pin its expected SHA-256 from independently authenticated
 release metadata or a trusted deployment configuration, not a checksum computed from the download.

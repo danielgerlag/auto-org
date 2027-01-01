@@ -75,12 +75,14 @@ public sealed partial class IngressInboxTests
         using var http = new HttpClient { BaseAddress = new Uri(server.App.Urls.First()) };
         Task<HttpResponseMessage> RequeueAsync(object item) => http.PostAsync($"/v1/state/Desk/A/outbox/dead/{item}/requeue", null);
         using var requeued = await RequeueAsync(state.DeadOutbox[1].ItemId);
-        Assert.Equal((200, 2), ((int)requeued.StatusCode, System.Text.Json.JsonDocument.Parse(await requeued.Content.ReadAsStringAsync()).RootElement.GetProperty("requeued").GetInt32()));
+        Assert.Equal((200, 2), ((int)requeued.StatusCode, System.Text.Json.JsonDocument.Parse(await requeued.Content.ReadAsStringAsync()).RootElement.GetProperty("items").GetInt32()));
         foreach (var unknown in new object[] { Guid.NewGuid(), Guid.Empty, "nope" })
         {
             using var missing = await RequeueAsync(unknown);
             Assert.Equal(404, (int)missing.StatusCode);
         }
+        using var stopped = await http.PostAsync($"/v1/state/Desk/A/outbox/retrying/{state.DeadOutbox[1].ItemId}/stop", null);
+        Assert.Equal(409, (int)stopped.StatusCode);
         await server.App.StopAsync();
     }
 }

@@ -13,6 +13,7 @@ internal sealed class OutboxDeliveryLeases(
     IActorStateStore store, string owner, string orgName, TimeProvider clock,
     Func<TimeSpan> duration, Action<string, string, string, string> recordFlight)
 {
+    private readonly CancellationTokenSource _closing = new();
     private readonly ConcurrentDictionary<string, byte> _deliveringBatches = new(StringComparer.Ordinal);
     private readonly IActorStateStore _store = store;
     private readonly string _owner = owner;
@@ -20,6 +21,12 @@ internal sealed class OutboxDeliveryLeases(
     private readonly TimeProvider _clock = clock;
     private readonly Func<TimeSpan> _duration = duration;
     private readonly Action<string, string, string, string> _recordFlight = recordFlight;
+
+    /// <summary>
+    /// Gives up every lease that is still held, without waiting for its delivery. A call that hangs can't be stopped, but its
+    /// lease then expires, so that another engine can deliver the batch.
+    /// </summary>
+    public void Close() => _closing.Cancel();
 
     /// <summary>
     /// Takes exclusive delivery of a persisted batch: skips it when this engine is already flushing it or another
@@ -91,6 +98,7 @@ internal sealed class OutboxDeliveryLeases(
         private readonly CancellationTokenSource _stopRenewal = new();
         private readonly CancellationTokenSource _delivery;
         private readonly Task _renewal;
+        private readonly CancellationTokenRegistration _onClose;
         private readonly long _acquiredAt = Stopwatch.GetTimestamp();
         private bool _acknowledged;
         private volatile bool _lost;
@@ -105,6 +113,12 @@ internal sealed class OutboxDeliveryLeases(
             Deferred = deferred;
             _localId = localId;
             _renewal = RenewAsync(_stopRenewal.Token);
+            _onClose = leases._closing.Token.Register(() =>
+            {
+                _lost = true;
+                _stopRenewal.Cancel();
+                _delivery.Cancel();
+            });
         }
 
         public ActorDeliveryBatch Batch { get; }
@@ -164,6 +178,7 @@ internal sealed class OutboxDeliveryLeases(
 
         public async ValueTask DisposeAsync()
         {
+            await _onClose.DisposeAsync().ConfigureAwait(false);
             _stopRenewal.Cancel();
             await _renewal.ConfigureAwait(false);
             _stopRenewal.Dispose();

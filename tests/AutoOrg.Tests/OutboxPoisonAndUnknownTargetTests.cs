@@ -122,10 +122,14 @@ public sealed class OutboxPoisonAndUnknownTargetTests
         public Task<object?> InvokeAsync(string opName, OrgCallContext ctx, IReadOnlyDictionary<string, object?> args, CancellationToken ct = default)
         {
             var key = args["order_id"]?.ToString() ?? "";
-            Attempts[key] = Attempts.GetValueOrDefault(key) + 1;
-            if (FailingKeys.Contains(key))
-                throw new InvalidOperationException($"Permanent failure for {key}");
-            SucceededKeys.Add(key);
+            // A sweep delivers several actors at once.
+            lock (Attempts)
+            {
+                Attempts[key] = Attempts.GetValueOrDefault(key) + 1;
+                if (FailingKeys.Contains(key))
+                    throw new InvalidOperationException($"Permanent failure for {key}");
+                SucceededKeys.Add(key);
+            }
             return Task.FromResult<object?>("ok");
         }
     }

@@ -23,6 +23,9 @@ public sealed class OutboxRetryTests
         msg Announced(id: Id)
         msg Forward(id: Id, n: Int)
         msg Forwarded(id: Id, n: Int)
+        msg Check(id: Id, n: Int)
+        msg Checked(id: Id, n: Int)
+        role Owner sla 1h timeout expire
         irreversible tool Bank {
           transfer(n: Int) -> Str
         }
@@ -52,9 +55,17 @@ public sealed class OutboxRetryTests
             last = f.n
             emit Forwarded(f.id, f.n) -> Payer
           }
+          on c: Check from Client {
+            last = c.n
+            emit Checked(c.id, c.n) -> Payer
+          }
         }
         stateless actor Payer {
           on f: Forwarded from Desk { call Bank.transfer(f.n) }
+          on c: Checked from Desk {
+            call Bank.transfer(c.n)
+            escalate Owner reason "checked"
+          }
         }
         """;
 
@@ -74,9 +85,14 @@ public sealed class OutboxRetryTests
         public string ToolName => "Bank";
         public Func<Exception?> Answer { get; set; } = () => null;
         public List<(int Transfer, string Key)> Calls { get; } = [];
+        /// <summary>A transfer whose call doesn't return before <see cref="Release"/>, whatever its caller cancels.</summary>
+        public int? Hangs { get; set; }
+        public TaskCompletionSource<object?> Release { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
         public Task<object?> InvokeAsync(string opName, OrgCallContext ctx, IReadOnlyDictionary<string, object?> args, CancellationToken ct = default)
         {
-            Calls.Add((Convert.ToInt32(args["n"]), ctx.IdempotencyKey!));
+            var transfer = Convert.ToInt32(args["n"]);
+            lock (Calls) Calls.Add((transfer, ctx.IdempotencyKey!));
+            if (transfer == Hangs) return Release.Task;
             return Answer() is { } error ? Task.FromException<object?>(error) : Task.FromResult<object?>("ok");
         }
     }
@@ -93,11 +109,11 @@ public sealed class OutboxRetryTests
             new(new Dictionary<string, ModelTierBinding>(), new Dictionary<string, DecisionTierBinding>()), [Bank],
             new AutoRespondRoleTaskHandler(), actorStateStore: Store, timeProvider: Clock) { OnErrorLog = Log.Add };
 
-        public async Task PayAsync(int n, string msg = "Pay")
+        public async Task PayAsync(int n, string msg = "Pay", string id = "A")
         {
             try
             {
-                await Engine.SubmitExternalAsync($"c{n}", "Client", "Desk", msg, new() { ["id"] = "A", ["n"] = n }, $"e{n}");
+                await Engine.SubmitExternalAsync($"c{n}", "Client", "Desk", msg, new() { ["id"] = id, ["n"] = n }, $"e{n}");
             }
             catch (Exception ex) when (ex is not Xunit.Sdk.XunitException) { }
         }
@@ -160,6 +176,56 @@ public sealed class OutboxRetryTests
         Assert.Equal(2, attempts.Count(at => at >= TimeSpan.FromHours(10)));
         Assert.Empty(await desk.Engine.ListRetryingOutboxBatchesAsync());
         Assert.Empty(await desk.Engine.ListDeadOutboxBatchesAsync());
+    }
+
+    /// <summary>A custom tool can ignore its cancellation token. That must not stop the retries of every other actor.</summary>
+    [Fact]
+    public async Task ACallThatHangsDoesNotStopOtherRetries()
+    {
+        await using var desk = new Desk();
+        desk.Engine.RecoveryWait = TimeSpan.FromMilliseconds(200);
+        desk.Engine.OutboxRetry = WithoutWaiting(100);
+        desk.Engine.OutboxLeaseDuration = TimeSpan.FromSeconds(1);
+        desk.Bank.Answer = () => new TimeoutException("no answer");
+        await desk.PayAsync(1);
+        await desk.PayAsync(2, id: "B");
+        desk.Bank.Hangs = 1;
+        for (var sweep = 0; sweep < 3; sweep++)
+            await desk.Engine.RecoverStaleDistributedOutboxesAsync(TimeSpan.Zero).WaitAsync(TimeSpan.FromSeconds(10));
+        lock (desk.Bank.Calls)
+        {
+            // The hung call keeps the claim on its batch, so it isn't sent again next to itself.
+            Assert.Equal(2, desk.Bank.Calls.Count(call => call.Transfer == 1));
+            Assert.Equal(4, desk.Bank.Calls.Count(call => call.Transfer == 2));
+        }
+        // Nor does it keep the host from stopping.
+        await desk.RestartAsync().WaitAsync(TimeSpan.FromSeconds(15));
+        // And the next host gets the batch, although the call still hangs in this process.
+        desk.Bank.Hangs = null;
+        desk.Bank.Answer = () => null;
+        for (var deadline = DateTime.UtcNow.AddSeconds(15); (await desk.Store.LoadStalePendingOutboxesAsync(new Dictionary<string, ActorDecl> { ["Desk"] = desk.Engine.ActiveBundle.Spec.Actors[0] }, TimeSpan.Zero)).Count > 0;)
+        {
+            Assert.True(DateTime.UtcNow < deadline, "The lease of the hung call was never given up.");
+            await Task.Delay(100);
+            await desk.Engine.RecoverStaleDistributedOutboxesAsync(TimeSpan.Zero);
+        }
+        lock (desk.Bank.Calls) Assert.Equal(3, desk.Bank.Calls.Count(call => call.Transfer == 1));
+    }
+
+    /// <summary>The next host runs the stateless turn again, so what is left of it must not happen here too.</summary>
+    [Fact]
+    public async Task ACallThatReturnsAfterTheHostStoppedDoesNotContinueItsTurn()
+    {
+        await using var desk = new Desk();
+        desk.Bank.Hangs = 1;
+        var engine = desk.Engine;
+        var paying = desk.PayAsync(1, "Check");
+        for (var i = 0; i < 500 && desk.Bank.Calls.Count == 0; i++) await Task.Delay(10);
+        Assert.Single(desk.Bank.Calls);
+        await desk.RestartAsync().WaitAsync(TimeSpan.FromSeconds(15));
+        desk.Bank.Release.SetResult("ok");
+        await paying.WaitAsync(TimeSpan.FromSeconds(10));
+        Assert.DoesNotContain(engine.FlightLog, f => f.EventKind == "ESCALATED");
     }
 
     [Fact]

@@ -73,6 +73,8 @@ internal sealed class BatchDelivery(
         // The receiver may have waited for its turn, or for a role, since the stored batch was checked.
         void CheckWindow(int next)
         {
+            // A tool can ignore the token and return after the stored batch's lease was lost. Its new holder runs this turn again.
+            if (below.InStoredBatch) ct.ThrowIfCancellationRequested();
             if (MayRepeatToolCall(batch with { DeliveredThrough = next })) below.CheckWindow?.Invoke();
         }
         CheckWindow(0);
@@ -111,15 +113,17 @@ internal sealed class BatchDelivery(
         var batch = lease.Batch;
         var cursor = batch.DeliveredThrough;
         // Runs before each effect up to the one that failed: repeating the earlier ones can outlast the window.
+        DateTimeOffset? FailingSince() => cursor <= Math.Max(batch.DeliveredThrough, batch.FailedEffect) ? batch.FirstFailedAtUtc : null;
         void AdvanceTo(int next)
         {
             cursor = next;
-            if (cursor <= Math.Max(batch.DeliveredThrough, batch.FailedEffect)
-                && retryPolicy().IsWindowOver(batch.FirstFailedAtUtc, clock.GetUtcNow())
+            // A tool can ignore the token, so check here that the remaining effects still belong to this deliverer.
+            lease.Token.ThrowIfCancellationRequested();
+            if (retryPolicy().IsWindowOver(FailingSince(), clock.GetUtcNow())
                 && MayRepeatToolCall(batch with { DeliveredThrough = cursor }))
                 throw new OutboxRetryWindowException(batch.FirstFailedAtUtc!.Value, batch.LastError);
         }
-        context = context with { CheckWindow = () => AdvanceTo(cursor) };
+        context = context with { CheckWindow = () => AdvanceTo(cursor), FailingSince = FailingSince };
         try
         {
             // Never wait for another batch while holding a lease, turn lock or pool slot. The retry checks the head again.
@@ -191,7 +195,7 @@ internal sealed class BatchDelivery(
         });
 
     /// <summary>Only a batch's own memory effect stays denied. A receiver that was denied runs again under the active bundle.</summary>
-    private static DeliveryFailureKind KindOf(Exception ex, OutboxEffect? failedEffect)
+    internal static DeliveryFailureKind KindOf(Exception ex, OutboxEffect? failedEffect)
     {
         if (ex is UnknownEmitTargetException or ToolBudgetExceededException
             || (ex is MemoryAccessDeniedException && failedEffect is AppendMemoryOutbox or CurateMemoryOutbox))
@@ -273,9 +277,9 @@ internal sealed class LocalOutboxHost(EnvelopeRouter router, IRoleTaskHandler ro
 
     /// <summary>A role's answer comes from outside the organization, so it starts a new count of hops, as a parked answer does.</summary>
     public Task SendRoleResponseAsync(OrgEnvelope response, CancellationToken ct)
-        => router.SendAsync(response, context with { HopCount = 0, CheckWindow = null }, ct);
+        => router.SendAsync(response, context with { HopCount = 0, CheckWindow = null, FailingSince = null }, ct);
 
     /// <summary>A new count of hops too. The timeout turn's batch is delivered right away, before the effects that follow the role task.</summary>
     public Task SendRoleTimeoutAsync(OrgEnvelope timeout, CancellationToken ct)
-        => router.RouteAsync(timeout, context with { Committed = null, HopCount = 0, CheckWindow = null }, ct);
+        => router.RouteAsync(timeout, context with { Committed = null, HopCount = 0, CheckWindow = null, FailingSince = null }, ct);
 }

@@ -392,7 +392,7 @@ public static class ApplianceHostBuilder
         }
 
         // Recover pending outboxes AFTER wiring egress webhooks and cluster forwarding so recovered batches deliver cleanly!
-        await engine.RecoverPendingOutboxesAsync(ct, isolateFailures: true).ConfigureAwait(false);
+        await engine.RecoverStaleDistributedOutboxesAsync(TimeSpan.Zero, ct).ConfigureAwait(false);
 
         if (inbox is not null)
         {
@@ -519,7 +519,7 @@ public static class ApplianceHostBuilder
         var egressUrl = config.ServerBinding?.EgressWebhookUrl;
         var egressSecret = config.ServerBinding?.EgressHmacSecret;
 
-        builder.Services.AddSingleton(actorSettings);
+        builder.Services.AddOrgActorGrains(actorSettings);
         builder.Services.AddSingleton(memory);
         builder.Services.AddSingleton(sp =>
             new OrleansRoleTaskGateway(bundle, sp.GetRequiredService<IGrainFactory>(), config, autoRespond: roleTaskMode == "auto"));
@@ -631,7 +631,7 @@ public static class ApplianceHostBuilder
         var routes = MapOrgEndpoints(app, options, config, org, security, DeliverIngressAsync);
         HealthHttp.MapOrg(app, options, "orleans", org, hasOutboxStats: false);
         HealthHttp.MapRing(app, security, options, "orleans", _ => OrleansSilo.PeersAsync(orleansGrains));
-        StateHttp.MapGrainEndpoints(routes, orleansGrains);
+        StateHttp.MapGrainEndpoints(routes, orleansGrains, actorSettings);
         RoleTaskHttp.MapEndpoints(routes, options.PodIp, withCallback: false);
         DocsHttp.MapOrg(routes, "", options, isOrleans: true);
 
@@ -785,7 +785,8 @@ internal sealed class DeclarativeOrleansEffectHost(
                         k => JsonSerializer.Serialize(k.Value is IEnumerable<string> set ? set.ToArray() : k.Value),
                         StringComparer.Ordinal),
                     InboxRootEnvelopeId = env.RootEnvelopeId,
-                    HopCount = hop.HopCount
+                    HopCount = hop.HopCount,
+                    FirstFailedAtUtc = hop.FirstFailedAtUtc
                 }).ConfigureAwait(false);
             }
             catch (OrgAclDeniedException ex)
@@ -800,6 +801,17 @@ internal sealed class DeclarativeOrleansEffectHost(
     {
         var actor = _actors[actorName];
         return engine.Outbox.DispatchAsync(actor, entityKey, ToBatch(correlationId, actor, item), new ItemHost(this, item), ct: ct);
+    }
+
+    public DeliveryFailureKind KindOf(Exception error) => OrgFabricEngine.KindOfDeliveryFailure(error);
+
+    public void OnOutboxEvent(string actorName, string entityKey, PendingOutboxItemDto item, string eventKind, string detail, string? errorType)
+    {
+        var correlationId = string.IsNullOrEmpty(item.CorrelationId) ? entityKey : item.CorrelationId;
+        engine.RecordOutboxEvent(correlationId, actorName, entityKey, eventKind, detail);
+        // The agent's turn threw this failure instead of escalating it, so that the message could be retried. Now nothing will.
+        if (eventKind == "OUTBOX_BATCH_DEAD" && item.Kind == "emit" && errorType is not null)
+            engine.RecordUndeliveredAgentMessage(correlationId, item.TargetOrTool, errorType);
     }
 
     /// <summary>An outbox item doesn't store its actor's groups, and an engine upgrade may have changed them.</summary>
@@ -878,7 +890,8 @@ internal sealed class DeclarativeOrleansEffectHost(
                 HopCount = hopCount,
                 // A stateless actor's effects are stored nowhere and get no item ID.
                 FromOutbox = item.ItemId != Guid.Empty,
-                IsRetry = item.IsRetry
+                IsRetry = item.IsRetry,
+                FirstFailedAtUtc = item.FirstFailedAtUtc
             }).ConfigureAwait(false);
             return;
         }
@@ -886,7 +899,7 @@ internal sealed class DeclarativeOrleansEffectHost(
         {
             await engine.DispatchInternalOutboxEmitAsync(
                 envelope.CorrelationId, envelope.Sender, envelope.Target, envelope.MsgType, new Dictionary<string, object?>(envelope.Payload, StringComparer.Ordinal),
-                envelope.EnvelopeId, envelope.RootEnvelopeId, ct, hopCount, isStored: item.ItemId != Guid.Empty, item.IsRetry).ConfigureAwait(false);
+                envelope.EnvelopeId, envelope.RootEnvelopeId, ct, hopCount, isStored: item.ItemId != Guid.Empty, item.IsRetry, item.FirstFailedAtUtc).ConfigureAwait(false);
             return;
         }
         if (envelope.Target != "External")

@@ -320,7 +320,7 @@ public sealed class DeliveryHardeningTests
 
         await engine.SubmitExternalAsync("c-reap", "Client", "StepA", "Hop",
             new Dictionary<string, object?> { ["id"] = "k-reap" }, "env-reap-1", ct: cts.Token, receiverCommitOnly: true);
-        int recoveredReaper = await engine.RecoverStaleDistributedOutboxesAsync(TimeSpan.Zero, cts.Token);
+        int recoveredReaper = await engine.RecoverStaleDistributedOutboxesAsync(TimeSpan.FromTicks(1), cts.Token);
         Assert.True(recoveredReaper > 0);
         Assert.Contains(longMeasurements, m => m.Name == "aorg.outbox.recovered" && Equals(m.Tags.GetValueOrDefault("reason"), "reaper"));
     }

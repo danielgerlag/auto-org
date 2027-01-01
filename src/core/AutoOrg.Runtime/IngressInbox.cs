@@ -634,7 +634,8 @@ public sealed class IngressDispatcher
     /// <summary>Startup recovery, then the stale-batch reaper, for hosts that run no reaper of their own.</summary>
     private async Task RecoverOutboxesAsync(CancellationToken stop)
     {
-        try { await _engine.RecoverPendingOutboxesAsync(stop).ConfigureAwait(false); }
+        // Not RecoverPendingOutboxesAsync, where one call that hangs or fails keeps the other actors waiting.
+        try { await _engine.RecoverStaleDistributedOutboxesAsync(TimeSpan.Zero, stop).ConfigureAwait(false); }
         catch (Exception ex) when (!stop.IsCancellationRequested)
         {
             _engine.RecordIngressEvent("system", "INGRESS_RECOVERY_FAILED", $"startup outbox recovery: {ex.Message}");
