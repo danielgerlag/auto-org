@@ -16,6 +16,7 @@ public partial class DotNetRuntimeTckAdapter
     {
         private readonly Dictionary<(string, string), int> _positions = [];
         private readonly HashSet<string> _correlations = [];
+        private readonly Dictionary<string, ActorDecl> _storedActors = [];
         private readonly List<Task> _workers = [];
         private readonly Dictionary<string, TaskCompletionSource> _paused = [];
         private readonly List<FlightEvent> _events = [];
@@ -175,6 +176,7 @@ public partial class DotNetRuntimeTckAdapter
                 }
             }
             var bundle = OrgBundle.FromManifestJson(request["bundle"]!.ToJsonString(), ProofPolicy.DevBfs);
+            foreach (var actor in bundle.Spec.Actors) _storedActors.Add(actor.Name, actor);
             var cfg = OrgRuntimeConfig.FromBindingsFile(Text(request, "bindingsPath"), bundle.Spec);
             var providers = cfg.ModelTiers.Values.Select(t => t.Provider).Concat(cfg.DecisionTiers.Values.Select(t => t.Provider));
             var steps = request["steps"]!.AsArray();
@@ -313,7 +315,9 @@ public partial class DotNetRuntimeTckAdapter
         private async Task<JsonObject> SnapshotAsync(OrgFabricEngine engine, CancellationToken ct)
         {
             var spec = engine.ActiveBundle.Spec;
-            var entries = await engine.ActorStore.LoadAllAsync(spec.Actors.ToDictionary(a => a.Name), ct);
+            // LoadAllAsync filters by declaration, but retired actors can still own dead letters.
+            foreach (var actor in spec.Actors) _storedActors[actor.Name] = actor;
+            var entries = await engine.ActorStore.LoadAllAsync(_storedActors, ct);
             return Node(new
             {
                 elapsedMs = _ms, paused = _paused.Keys, observations = _observations, events = _events,
