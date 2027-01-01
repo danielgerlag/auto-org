@@ -38,10 +38,14 @@ as UTF-8. Application properties map to string headers, `group-id` to the
 key, and `subject` and `correlation-id` to `metadata.subject` and
 `metadata.correlation_id`. Inputs also expose `metadata.address`.
 
-Each input admits one delivery at a time. Accept acknowledges it, Retry or
+Each input admits one delivery at a time. Set `credit = 16` on the input to
+prefetch deliveries (default 1). Transient disconnects trigger a warning and
+reconnection with exponential backoff from 1 to 30 seconds.
+Accept acknowledges a delivery, Retry or
 an admission exception releases it, and Reject rejects it (configure broker
-dead-letter policy). Cancel and await `RunAsync` on shutdown. Sends use a
-separate connection and wait for acceptance of a durable message. A timeout
+dead-letter policy). Cancel and await `RunAsync` on shutdown. Sends reuse a
+separate connection, session and sender per address until failure or provider
+disposal, and wait for acceptance of a durable message. A timeout
 or disconnect can leave delivery uncertain; retry with the same ID.
 
 ## Local Artemis integration test

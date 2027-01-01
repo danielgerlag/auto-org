@@ -48,7 +48,8 @@ To send to SQS instead, replace `topic_arn` with `queue = "confirmed"`.
 The [local Moto example](https://github.com/danielgerlag/auto-org/blob/main/examples/EventDrivenOrders/bindings/aws.toml)
 uses SQS for both results.
 
-For a `.fifo` destination, set a nonempty `key` on the output. For example,
+For a `.fifo` destination, set an output `key` with 1 to 128 printable ASCII
+characters, excluding spaces. For example,
 `key = "payload.order_id"` groups messages by order. The provider uses the
 key as `MessageGroupId` and the lowercase SHA-256 hex digest of the UTF-8
 output ID as `MessageDeduplicationId`.
@@ -70,11 +71,32 @@ Don't map those names as output headers. Of the ten available attributes,
 the provider uses one for the ID and another if you set a key. A successful
 publish means AWS returned a message ID, not that a subscriber processed it.
 
+The .NET provider and `aorg-server` check the region, FIFO key mapping,
+attribute names and attribute count at startup. Use 1 to 256 ASCII letters,
+digits, hyphens, underscores or periods per name. Avoid leading, trailing or
+consecutive periods. AWS reserves the prefixes `AWS.` and `Amazon.` regardless
+of case.
+
+You can configure up to nine custom headers, or
+eight with a key. Empty string headers are omitted when publishing to SQS or
+SNS. SQS output queue URLs are cached per connection and queue name. If SQS
+reports that a queue no longer exists, the next send looks up its URL again.
+
 ### When a message comes back
 
-The consumer fetches one message at a time. Set the queue's visibility timeout
-longer than the slowest inbox write. The provider doesn't extend it. After
-acceptance it deletes the message. A temporary failure leaves the message
+The consumer fetches one message per poll by default. For standard queues
+with the .NET provider or `aorg-server`, set `max_messages` in the input table
+to a value from 1 to 10. FIFO queues and the Python provider fetch only one
+message at a time.
+
+SQS counts the whole batch as received immediately. A shutdown can leave
+some messages unprocessed. With `maxReceiveCount = 1`, SQS can move those
+messages straight to the dead-letter queue. Allow enough receive attempts
+for retries before increasing the batch size.
+
+Set the queue's visibility timeout long enough to process the entire batch.
+The consumer handles messages sequentially without extending visibility.
+It deletes each accepted message. A temporary failure leaves that message
 on the queue until it becomes visible again.
 
 On permanent rejection, the provider copies the body and attributes to the

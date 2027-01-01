@@ -60,6 +60,7 @@ public sealed class MessagingHostTests : IDisposable
         public Func<BrokerMessage, CancellationToken, Task<AdmissionDisposition>> Admit { get; private set; } = null!;
         public List<(string Name, string Id)> Sends { get; } = [];
         public bool Fail { get; set; }
+        public Action? DuringSend { get; set; }
         public string? Journal { get; set; }
         private void Record(string action)
         {
@@ -68,6 +69,7 @@ public sealed class MessagingHostTests : IDisposable
         public Task RunAsync(MessagingInput input, Func<BrokerMessage, CancellationToken, Task<AdmissionDisposition>> admit,
             CancellationToken cancellationToken)
         {
+            if (input.Options.ContainsKey("fail")) throw new IOException("queue unavailable");
             Admit = admit;
             Record("started");
             cancellationToken.Register(() => Record("stopped"));
@@ -77,7 +79,9 @@ public sealed class MessagingHostTests : IDisposable
         {
             Sends.Add((output.Name, message.Id));
             Record(output.Name);
-            if (Fail && output.Name == "first") throw new IOException("no confirmation");
+            DuringSend?.Invoke();
+            cancellationToken.ThrowIfCancellationRequested();
+            if (Fail && output.Name == "first") throw new IOException("no confirmation\r\nresponse body");
             return Task.CompletedTask;
         }
         public ValueTask DisposeAsync()
@@ -197,6 +201,32 @@ public sealed class MessagingHostTests : IDisposable
         }
     }
 
+    [Fact]
+    public async Task ShutdownDefersUnconfirmedSendWithoutChargingAnAttempt()
+    {
+        var config = Config;
+        var factory = new Factory();
+        using var stopping = new CancellationTokenSource();
+        factory.Instance.DuringSend = stopping.Cancel;
+        await using (var host = await Open(config, factory))
+        {
+            host.ApplicationStopping = stopping.Token;
+            await using var engine = new OrgFabricEngine(host, _bundle, ProofPolicy.DevBfs, config, [], new AutoRespondRoleTaskHandler());
+            await engine.SubmitExternalAsync("corr", "Client", "Desk", "Inbound", new() { ["id"] = "K", ["n"] = 5 }, "root");
+            var state = await engine.ActorStore.LoadOneAsync("Desk", "K", _bundle.Spec.Actors[0]);
+            var pending = Assert.Single(state!.PendingBatches);
+            Assert.Equal(0, pending.Attempts);
+            Assert.Null(pending.FirstFailedAtUtc);
+        }
+        var first = Assert.Single(factory.Instance.Sends);
+        var replacement = new Factory();
+        await using var reopened = await Open(config, replacement);
+        await using var restarted = new OrgFabricEngine(reopened, _bundle, ProofPolicy.DevBfs, config, [], new AutoRespondRoleTaskHandler());
+        Assert.Equal(1, await restarted.RecoverPendingOutboxesAsync());
+        Assert.Contains(first, replacement.Instance.Sends);
+        Assert.Single(restarted.GetExternalOutputs());
+    }
+
     private sealed class Clock : TimeProvider
     {
         public DateTimeOffset Now { get; set; } = DateTimeOffset.UtcNow;
@@ -212,12 +242,22 @@ public sealed class MessagingHostTests : IDisposable
         await using var host = await Open(config, factory);
         OrgFabricEngine Engine() => new(host, _bundle, ProofPolicy.DevBfs, config, [], new AutoRespondRoleTaskHandler(),
             timeProvider: clock);
+        var warnings = new List<string>();
+        host.Warning += _ => throw new InvalidOperationException("broken logger");
+        host.Warning += warnings.Add;
         factory.Instance.Fail = true;
         await using (var engine = Engine())
         {
             var error = await Record.ExceptionAsync(() => engine.SubmitExternalAsync("corr", "Client", "Desk", "Inbound",
                 new() { ["id"] = "K", ["n"] = 5 }, "root"));
             Assert.IsAssignableFrom<ITemporaryFailure>(error);
+            Assert.Contains("IOException", error.Message);
+            Assert.DoesNotContain("no confirmation", error.Message);
+            var warning = Assert.Single(warnings);
+            Assert.Contains("no confirmation", warning);
+            Assert.DoesNotContain("response body", warning);
+            var state = await engine.ActorStore.LoadOneAsync("Desk", "K", _bundle.Spec.Actors[0]);
+            Assert.DoesNotContain("no confirmation", Assert.Single(state!.PendingBatches).LastError);
             Assert.Equal(5, engine.GetActorState("Desk", "K")!["last"]);
             Assert.Empty(engine.GetExternalOutputs());
             Assert.Equal(1, (await engine.RefreshOutboxStatsAsync()).PendingBatches);
@@ -233,8 +273,10 @@ public sealed class MessagingHostTests : IDisposable
         Assert.Equal(0, (await restarted.RefreshOutboxStatsAsync()).PendingBatches);
     }
 
-    [Fact]
-    public async Task ApplianceLoadsOnlyExplicitPluginRootAndSharesCoreContracts()
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task ApplianceLoadsOnlyExplicitPluginRootAndSharesCoreContracts(bool failConsumer)
     {
         string PathOf(string name) => Path.Combine(_temp.FullName, name);
         var root = PathOf("plugins");
@@ -250,13 +292,20 @@ public sealed class MessagingHostTests : IDisposable
         Assert.NotSame(AssemblyLoadContext.Default, AssemblyLoadContext.GetLoadContext(factory.GetType().Assembly));
         File.WriteAllText(PathOf("bundle.json"), _bundle.ToManifestJson());
         var journal = PathOf("journal");
-        File.WriteAllText(PathOf("bindings.toml"), Toml.Replace("[messaging.bus]", $"[messaging.bus]\njournal = '{journal}'"));
+        var bindings = failConsumer ? Toml.Replace("[inputs.source]", "[inputs.source]\nfail = true") : Toml;
+        File.WriteAllText(PathOf("bindings.toml"), bindings.Replace("[messaging.bus]", $"[messaging.bus]\njournal = '{journal}'"));
         var options = AutoOrgServerOptions.ParseArgs(["--plugin-dir", root, "--bundle", PathOf("bundle.json"),
-            "--bindings", PathOf("bindings.toml")]) with { ProofPolicyOverride = ProofPolicy.DevBfs };
+            "--bindings", PathOf("bindings.toml")]) with { ProofPolicyOverride = ProofPolicy.DevBfs, Port = GetFreePort(), BindHost = "127.0.0.1" };
         await Assert.ThrowsAsync<OrgBindingsValidationException>(() => ApplianceHostBuilder.BuildAsync(options with { PluginDirectory = null }));
         await Assert.ThrowsAsync<OrgBindingsValidationException>(() => ApplianceHostBuilder.BuildAsync(options with { IngressInboxOverride = "off" }));
         await using (var server = await ApplianceHostBuilder.BuildAsync(options))
         {
+            if (failConsumer)
+            {
+                Assert.Equal(1, await server.RunUntilShutdownAsync().WaitAsync(TimeSpan.FromSeconds(15)));
+                Assert.True(server.App.Lifetime.ApplicationStopped.IsCancellationRequested);
+                return;
+            }
             await server.Background!.StartAsync(default);
             using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(5));
             while (!File.Exists(journal) || File.ReadAllText(journal).Length == 0)

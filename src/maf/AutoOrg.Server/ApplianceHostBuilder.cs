@@ -41,10 +41,27 @@ public sealed class BuiltApplianceServer : IAsyncDisposable
     public IngressInbox? Inbox { get; init; }
     internal ServerBackgroundServices? Background { get; init; }
     internal IHostApplicationLifetime? SiloLifetime { get; init; }
+    internal MessagingService? Consumer { get; set; }
     internal MessagingHost? Messaging { get; set; }
 
     private readonly List<IDisposable> _disposables = [];
     internal void TrackDisposable(IDisposable d) => _disposables.Add(d);
+
+    internal async Task<int> RunUntilShutdownAsync()
+    {
+        try
+        {
+            await App.StartAsync().ConfigureAwait(false);
+        }
+        catch (OperationCanceledException) when (Consumer?.Failed == true)
+        {
+            // Kestrel may still be binding after other hosted services, including the silo, started.
+            await App.StopAsync().ConfigureAwait(false);
+            return 1;
+        }
+        await App.WaitForShutdownAsync().ConfigureAwait(false);
+        return Consumer?.Failed == true ? 1 : 0;
+    }
 
     public async ValueTask DisposeAsync()
     {
@@ -62,9 +79,13 @@ public sealed class BuiltApplianceServer : IAsyncDisposable
         {
             if (Engine is not null)
                 await Engine.DisposeAsync();
-            await App.DisposeAsync();
         }
-        finally { if (Messaging is not null) await Messaging.DisposeAsync(); }
+        finally
+        {
+            // Keep the application logger available until the last provider finishes flushing.
+            try { if (Messaging is not null) await Messaging.DisposeAsync(); }
+            finally { await App.DisposeAsync(); }
+        }
     }
 }
 
@@ -248,8 +269,17 @@ public static class ApplianceHostBuilder
                     builder, options, bundle, rawSource, verifyReport, config, security, tools, externs,
                     roleTaskBroker, webhookBroker, deferredInbox, roleTaskHandler, roleTaskVerifier, clusterMode == "rendezvous", disposables, messaging, ct).ConfigureAwait(false);
             server.Messaging = messaging;
-            if (messaging is { Bindings.Inputs.Count: > 0 })
-                server.Background!.Add(new MessagingService(messaging, server.Inbox!, server.App.Lifetime, server.App.Logger));
+            if (messaging is not null)
+            {
+                var logger = server.App.Logger;
+                messaging.Warning += message => logger.LogWarning("{MessagingWarning}", message);
+                messaging.ApplicationStopping = server.App.Lifetime.ApplicationStopping;
+                if (messaging.Bindings.Inputs.Count > 0)
+                {
+                    server.Consumer = new MessagingService(messaging, server.Inbox!, server.App.Lifetime, logger);
+                    server.Background!.Add(server.Consumer);
+                }
+            }
             if (clusterMode != "orleans" && server.Engine is not null)
                 mockSpecSource.Attach(server.Engine);
             return server;

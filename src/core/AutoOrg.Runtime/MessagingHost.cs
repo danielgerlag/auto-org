@@ -8,6 +8,19 @@ public sealed class MessagingHost : IAsyncDisposable
     private readonly Dictionary<string, IMessagingProvider> _providers = new(StringComparer.Ordinal);
     public MessagingBindings Bindings { get; }
 
+    public event Action<string>? Warning;
+    private void Warn(string message)
+    {
+        if (Warning is not { } handlers) return;
+        foreach (var handler in Delegate.EnumerateInvocationList(handlers))
+        {
+            try { handler(message); }
+            catch (Exception) { /* A logging failure must not change delivery or retry semantics. */ }
+        }
+    }
+
+    public CancellationToken ApplicationStopping { get; set; }
+
     private readonly string _org;
     private MessagingHost(string org, MessagingBindings bindings) => (_org, Bindings) = (org, bindings);
 
@@ -34,7 +47,10 @@ public sealed class MessagingHost : IAsyncDisposable
             {
                 if (!factories.TryGetValue(connection.Provider, out var factory))
                     throw new OrgBindingsValidationException($"Messaging provider '{connection.Provider}' is not installed.");
-                host._providers.Add(connection.Name, factory.Create(connection));
+                factory.Validate(connection,
+                    bindings.Inputs.Values.Where(i => i.Connection == connection.Name),
+                    bindings.Outputs.Values.Where(o => o.Connection == connection.Name));
+                host._providers.Add(connection.Name, factory.Create(connection, host.Warn));
             }
             return host;
         }
@@ -43,6 +59,14 @@ public sealed class MessagingHost : IAsyncDisposable
             await host.DisposeAsync().ConfigureAwait(false);
             throw;
         }
+    }
+
+    private static string Summary(Exception error)
+    {
+        var detail = error.Message.AsSpan();
+        var end = detail.IndexOfAny('\r', '\n');
+        if (end >= 0) detail = detail[..end];
+        return detail[..Math.Min(512, detail.Length)].ToString();
     }
 
     public async Task RunAsync(IngressInbox inbox, CancellationToken ct)
@@ -63,6 +87,11 @@ public sealed class MessagingHost : IAsyncDisposable
                     throw new InvalidOperationException($"Messaging input '{input.Name}' stopped unexpectedly.");
             }
             catch (OperationCanceledException) when (stop.IsCancellationRequested) { }
+            catch (Exception ex)
+            {
+                throw new InvalidOperationException(
+                    $"Input '{input.Name}' failed ({ex.GetType().Name}): {Summary(ex)}", ex);
+            }
             finally { await stop.CancelAsync().ConfigureAwait(false); }
         }
         await Task.WhenAll(Bindings.Inputs.Values.Select(ConsumeAsync)).ConfigureAwait(false);
@@ -98,6 +127,7 @@ public sealed class MessagingHost : IAsyncDisposable
 
     public async Task DeliverAsync(ExternalOutputEvent output, CancellationToken ct)
     {
+        using var linked = CancellationTokenSource.CreateLinkedTokenSource(ct, ApplicationStopping);
         var envelope = new OrgEnvelope(output.EnvelopeId, output.CorrelationId, output.Sender, "External",
             output.MsgType, output.Payload, output.RootEnvelopeId);
         async Task PublishAsync(MessagingOutput binding)
@@ -107,18 +137,28 @@ public sealed class MessagingHost : IAsyncDisposable
             var id = "mo_" + InboxEntryCodec.Sha256Hex(IngressLane.EncodeLengthPrefixed(_org, binding.Connection, binding.Name, envelope.EnvelopeId));
             try
             {
-                await _providers[binding.Connection].SendAsync(binding, message with { Id = id }, ct).ConfigureAwait(false);
+                linked.Token.ThrowIfCancellationRequested();
+                await _providers[binding.Connection].SendAsync(binding, message with { Id = id }, linked.Token).ConfigureAwait(false);
+            }
+            catch (OperationCanceledException) when (ApplicationStopping.IsCancellationRequested && !ct.IsCancellationRequested)
+            {
+                // The fabric lease and Orleans grain both preserve deferred work without charging a failure.
+                throw new DeliveryDeferredException("messaging_shutdown");
             }
             catch (Exception ex) when (!ct.IsCancellationRequested)
             {
-                throw new UnconfirmedSendException(binding.Name, ex);
+                var failure = new UnconfirmedSendException(binding.Name, ex);
+                // Only the summary belongs in durable outbox state. Response bodies and
+                // headers often follow the first line of an SDK exception.
+                Warn($"{failure.Message} {Summary(ex)}");
+                throw failure;
             }
         }
         await Task.WhenAll(Bindings.Outputs.Values.Where(o => o.Message == output.MsgType).Select(PublishAsync)).ConfigureAwait(false);
     }
 
     private sealed class UnconfirmedSendException(string name, Exception cause)
-        : Exception($"Messaging output '{name}' was not confirmed.", cause), ITemporaryFailure;
+        : Exception($"Messaging output '{name}' was not confirmed ({cause.GetType().Name}).", cause), ITemporaryFailure;
 
     public async ValueTask DisposeAsync()
     {

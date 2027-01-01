@@ -258,6 +258,7 @@ public sealed partial class OrleansOutboxParityTests
     private sealed class Broker : IMessagingProviderFactory, IMessagingProvider
     {
         public bool IsDown { get; set; } = true;
+        public Action? DuringSend { get; set; }
         public ConcurrentQueue<string> Ids { get; } = new();
         public string Provider => "fixture";
         public IMessagingProvider Create(MessagingConnection connection) => this;
@@ -265,6 +266,8 @@ public sealed partial class OrleansOutboxParityTests
         public Task SendAsync(MessagingOutput output, BrokerMessage message, CancellationToken cancellationToken)
         {
             Ids.Enqueue(message.Id);
+            DuringSend?.Invoke();
+            cancellationToken.ThrowIfCancellationRequested();
             // Not an error that the shared rules know as temporary by itself.
             return IsDown ? Task.FromException(new InvalidOperationException("no confirmation")) : Task.CompletedTask;
         }
@@ -272,8 +275,10 @@ public sealed partial class OrleansOutboxParityTests
     }
 
     /// <summary>Receivers of outputs must recognize repeated messages anyway, so no one has to confirm a late one.</summary>
-    [Fact]
-    public async Task ABrokerOutageGetsTheWholeWindowAndThenNeedsNoConfirmation()
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task BrokerShutdownDefersAndOutageGetsTheWholeWindow(bool shutdown)
     {
         await using var rig = await RetryRig.StartAsync();
         var (broker, engine) = (new Broker(), rig.Silo.Engine);
@@ -286,14 +291,35 @@ public sealed partial class OrleansOutboxParityTests
             """), engine.ActiveBundle.Spec, null).Messaging!;
         await using var messaging = await MessagingHost.OpenAsync(engine.ActiveBundle.Spec, bindings, new Dictionary<string, IMessagingProviderFactory> { ["fixture"] = broker });
         engine.DeliverExternalOutput += messaging.DeliverAsync;
+        using var stopping = new CancellationTokenSource();
+        if (shutdown)
+        {
+            messaging.ApplicationStopping = stopping.Token;
+            broker.DuringSend = stopping.Cancel;
+        }
         await rig.TellAsync("Done");
         await rig.FlushAsync();
+        if (shutdown)
+        {
+            var pending = Assert.Single((await rig.Desk.InspectStateAsync()).PendingOutbox);
+            Assert.Equal(0, pending.Attempts);
+            Assert.Null(pending.FirstFailedAtUtc);
+            var original = Assert.Single(broker.Ids);
+            broker.IsDown = false;
+            broker.DuringSend = null;
+            messaging.ApplicationStopping = default;
+            await rig.DrainAsync();
+            Assert.Equal([original, original], broker.Ids.ToArray());
+            return;
+        }
         await rig.RunUntilAsync(TimeSpan.FromHours(24), () => broker.Ids.Count);
         Assert.InRange(broker.Ids.Count, 270, 360);
         Assert.Empty(engine.GetExternalOutputs());
 
         var dead = Assert.Single((await rig.Desk.InspectStateAsync()).DeadOutbox);
         Assert.Equal(0, dead.LimitedAttempts);
+        Assert.DoesNotContain("no confirmation", dead.LastError);
+        Assert.Contains("InvalidOperationException", dead.LastError);
         rig.Clock.Elapsed = TimeSpan.FromHours(24);
         broker.IsDown = false;
         Assert.Equal(OutboxItemChange.Done, (await rig.Desk.RequeueDeadOutboxAsync(dead.ItemId)).Change);

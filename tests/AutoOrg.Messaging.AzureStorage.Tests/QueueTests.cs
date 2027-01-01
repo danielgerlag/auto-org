@@ -14,6 +14,52 @@ public class QueueTests
     private static MessagingInput Input(Dictionary<string, string> options) =>
         new("in", "storage", "Request", "worker", "external", options);
 
+    [Theory]
+    [InlineData("visibilty_timeout_seconds", "5")]
+    [InlineData("visibility_timeout_seconds", "0")]
+    [InlineData("max_dequeue_count", "abc")]
+    [InlineData("queue", "orders_backup")]
+    [InlineData("queue", "ab")]
+    [InlineData("queue", "-orders")]
+    [InlineData("poison_queue", "Uppercase")]
+    [InlineData("poison_queue", "orders--bad")]
+    [InlineData("poison_queue", "orders-")]
+    [InlineData("poison_queue", "source")]
+    [InlineData("envelope", "yes")]
+    public void InvalidInputNamesOptionAtStartup(string key, string value)
+    {
+        var connection = new MessagingConnection("storage", "azure-storage",
+            new Dictionary<string, string> { ["connection_string"] = "UseDevelopmentStorage=true" });
+        var input = Input(new() { ["queue"] = "source", [key] = value });
+        var error = Assert.Throws<OrgBindingsValidationException>(() => new AzureStorageFactory().Validate(connection, [input], []));
+        Assert.Contains(key, error.Message);
+    }
+
+    [Fact]
+    public void ValidatesOutputAndDerivedPoisonQueueLengths()
+    {
+        var factory = new AzureStorageFactory();
+        var connection = new MessagingConnection("storage", "azure-storage",
+            new Dictionary<string, string> { ["connection_string"] = "UseDevelopmentStorage=true" });
+        var options = new Dictionary<string, string> { ["queue"] = new string('a', 63) };
+        var output = new MessagingOutput("out", "storage", "Request", options);
+        factory.Validate(connection, [], [output]);
+        Assert.Contains("poison_queue", Assert.Throws<OrgBindingsValidationException>(
+            () => factory.Validate(connection, [Input(options)], [])).Message);
+        options["queue"] += "a";
+        Assert.Throws<OrgBindingsValidationException>(() => factory.Validate(connection, [], [output]));
+    }
+
+    [Fact]
+    public void MalformedConnectionDoesNotExposeValue()
+    {
+        var connection = new MessagingConnection("storage", "azure-storage",
+            new Dictionary<string, string> { ["connection_string"] = "secret" });
+        var error = Assert.Throws<OrgBindingsValidationException>(() => new AzureStorageFactory().Create(connection));
+        Assert.Contains("connection_string", error.Message);
+        Assert.DoesNotContain("secret", error.Message);
+    }
+
     [Fact]
     public async Task RawModeRefusesUnsupportedFieldsBeforeSending()
     {
@@ -39,7 +85,8 @@ public class QueueTests
         using var stop = new CancellationTokenSource();
         service.Source.Next = QueuesModelFactory.QueueMessage("physical", "receipt", BinaryData.FromString(text), count);
         service.Source.Stop = stop;
-        await using var provider = new AzureStorageProvider(service);
+        var warnings = new List<string>();
+        await using var provider = new AzureStorageProvider(service, warnings.Add);
         int calls = 0;
         await Assert.ThrowsAnyAsync<OperationCanceledException>(() => provider.RunAsync(
             Input(new() { ["queue"] = "source" }), (_, _) =>
@@ -49,7 +96,31 @@ public class QueueTests
             }, stop.Token));
         Assert.Equal(text == "{}" && count <= 5 ? 1 : 0, calls);
         Assert.Equal(deleted, service.Source.Deleted);
+        if (poisoned)
+        {
+            var warning = Assert.Single(warnings);
+            Assert.Contains("physical", warning);
+            Assert.Contains("from 'source' to poison queue 'source-poison'", warning);
+            Assert.Contains(count >= 5 ? "max_dequeue_count" : text == "{}" ? "admission rejected" : "invalid JSON", warning);
+        }
+        else Assert.DoesNotContain(warnings, w => w.Contains("poison queue"));
         Assert.Equal(poisoned ? new[] { text } : Array.Empty<string>(), service.Poison.Sent);
+    }
+
+    [Fact]
+    public async Task ConsumerReportsStatusAndCodeWithoutResponseContent()
+    {
+        var service = new Service();
+        var failure = new RequestFailedException(404, "private response\nheaders", "QueueNotFound", null);
+        service.Source.ReceiveError = failure;
+        await using var provider = new AzureStorageProvider(service);
+        var error = await Assert.ThrowsAsync<InvalidOperationException>(() => provider.RunAsync(
+            Input(new() { ["queue"] = "source" }), (_, _) => throw new InvalidOperationException(), default));
+        Assert.Contains("404", error.Message);
+        Assert.Contains("QueueNotFound", error.Message);
+        Assert.DoesNotContain("private", error.Message);
+        Assert.DoesNotContain("headers", error.Message);
+        Assert.Same(failure, error.InnerException);
     }
 
     [Fact]
@@ -73,6 +144,7 @@ public class QueueTests
 
     private sealed class FakeQueue : QueueClient
     {
+        public RequestFailedException? ReceiveError;
         public QueueMessage? Next;
         public CancellationTokenSource? Stop;
         public bool Deleted;
@@ -81,6 +153,7 @@ public class QueueTests
 
         public override Task<Response<QueueMessage>> ReceiveMessageAsync(TimeSpan? visibilityTimeout, CancellationToken cancellationToken)
         {
+            if (ReceiveError != null) throw ReceiveError;
             if (Next is null)
             {
                 Stop!.Cancel();
