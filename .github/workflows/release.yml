@@ -54,6 +54,8 @@ jobs:
           python -c "import opentelemetry.metrics"
           (cd src/python/autoorg-core && pytest -v)
           (cd src/langgraph && pytest -v)
+          python -m pip install src/python/autoorg-messaging-*/
+          python -m pytest -v src/python/autoorg-messaging-*/tests
 
   publish-nuget:
     needs: verify
@@ -107,6 +109,10 @@ jobs:
             src/maf/AutoOrg.Persistence.AzureStorage/AutoOrg.Persistence.AzureStorage.csproj \
             src/maf/AutoOrg.Persistence.Postgres/AutoOrg.Persistence.Postgres.csproj \
             src/maf/AutoOrg.Persistence.Cosmos/AutoOrg.Persistence.Cosmos.csproj \
+            src/messaging/AutoOrg.Messaging.Amqp/AutoOrg.Messaging.Amqp.csproj \
+            src/messaging/AutoOrg.Messaging.Aws/AutoOrg.Messaging.Aws.csproj \
+            src/messaging/AutoOrg.Messaging.AzureStorage/AutoOrg.Messaging.AzureStorage.csproj \
+            src/messaging/AutoOrg.Messaging.Kafka/AutoOrg.Messaging.Kafka.csproj \
             src/maf/AutoOrg.Sandbox.Daytona/AutoOrg.Sandbox.Daytona.csproj \
             src/maf/AutoOrg.Sandbox.Docker/AutoOrg.Sandbox.Docker.csproj \
             src/maf/AutoOrg.Sandbox.E2B/AutoOrg.Sandbox.E2B.csproj \
@@ -157,7 +163,13 @@ jobs:
             echo "Invalid release version: $RAW_VER" >&2
             exit 1
           fi
-          python3 - "$RAW_VER" <<'PY'
+          providers=(
+            src/python/autoorg-messaging-amqp
+            src/python/autoorg-messaging-aws
+            src/python/autoorg-messaging-azure-storage
+            src/python/autoorg-messaging-kafka
+          )
+          python3 - "$RAW_VER" src/python/autoorg-core src/langgraph "${providers[@]}" <<'PY'
           import re, sys
           from pathlib import Path
 
@@ -167,19 +179,25 @@ jobs:
           pep = re.sub(r"-alpha\.?(\d+)$", r"a\1", pep)
           pep = re.sub(r"-beta\.?(\d+)$", r"b\1", pep)
           pep = re.sub(r"-rc\.?(\d+)$", r"rc\1", pep)
-          for rel in ("src/python/autoorg-core/pyproject.toml", "src/langgraph/pyproject.toml"):
-              p = Path(rel)
+          for rel in sys.argv[2:]:
+              p = Path(rel) / "pyproject.toml"
               txt = p.read_text(encoding="utf-8")
               new_txt, n = re.subn(r'(?m)^version\s*=\s*"[^"]+"', f'version = "{pep}"', txt, count=1)
               assert n == 1, f"Failed to update version in {rel}"
-              new_txt = re.sub(r'"autoorg-core>=[^"]+"', f'"autoorg-core>={pep}"', new_txt)
+              if rel != "src/python/autoorg-core":
+                  new_txt, n = re.subn(r'"autoorg-core>=[^"]+"', f'"autoorg-core>={pep}"', new_txt)
+                  if n != 1:
+                      sys.exit(f"Expected one autoorg-core dependency in {p}")
               p.write_text(new_txt, encoding="utf-8")
               print(f"Prepared {rel} version: {raw} -> {pep}")
           PY
           python -m pip install --upgrade pip build twine
           python -m build --outdir dist-py-core src/python/autoorg-core
           python -m build --outdir dist-py-langgraph src/langgraph
-          twine check dist-py-core/* dist-py-langgraph/*
+          for provider in "${providers[@]}"; do
+            python -m build --outdir dist-py-messaging "$provider"
+          done
+          twine check dist-py-core/* dist-py-langgraph/* dist-py-messaging/*
 
       - name: Publish autoorg-core to PyPI via OIDC Trusted Publishing
         if: ${{ github.event_name != 'workflow_dispatch' || !inputs.dry_run }}
@@ -193,6 +211,13 @@ jobs:
         uses: pypa/gh-action-pypi-publish@release/v1
         with:
           packages-dir: dist-py-langgraph/
+          skip-existing: true
+
+      - name: Publish messaging providers to PyPI via OIDC Trusted Publishing
+        if: ${{ github.event_name != 'workflow_dispatch' || !inputs.dry_run }}
+        uses: pypa/gh-action-pypi-publish@release/v1
+        with:
+          packages-dir: dist-py-messaging/
           skip-existing: true
 
   build-binaries:
@@ -458,6 +483,14 @@ jobs:
           pattern: binaries-*
           path: dist-release
           merge-multiple: true
+
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: "10.0.x"
+      - name: Package portable messaging providers
+        env:
+          VERSION: ${{ steps.ver.outputs.version }}
+        run: bash scripts/package_server_plugins.sh "$VERSION"
 
       - name: Generate SHA256SUMS.txt
         shell: bash

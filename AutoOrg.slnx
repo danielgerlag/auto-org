@@ -45,7 +45,17 @@
     <Project Path="src/maf/AutoOrg.Server/AutoOrg.Server.csproj" />
     <Project Path="src/maf/AutoOrg.Telemetry.Otlp/AutoOrg.Telemetry.Otlp.csproj" />
   </Folder>
+  <Folder Name="/src/messaging/">
+    <Project Path="src/messaging/AutoOrg.Messaging.Amqp/AutoOrg.Messaging.Amqp.csproj" />
+    <Project Path="src/messaging/AutoOrg.Messaging.Aws/AutoOrg.Messaging.Aws.csproj" />
+    <Project Path="src/messaging/AutoOrg.Messaging.AzureStorage/AutoOrg.Messaging.AzureStorage.csproj" />
+    <Project Path="src/messaging/AutoOrg.Messaging.Kafka/AutoOrg.Messaging.Kafka.csproj" />
+  </Folder>
   <Folder Name="/tests/">
+    <Project Path="tests/AutoOrg.Messaging.Amqp.Tests/AutoOrg.Messaging.Amqp.Tests.csproj" />
+    <Project Path="tests/AutoOrg.Messaging.Aws.Tests/AutoOrg.Messaging.Aws.Tests.csproj" />
+    <Project Path="tests/AutoOrg.Messaging.AzureStorage.Tests/AutoOrg.Messaging.AzureStorage.Tests.csproj" />
+    <Project Path="tests/AutoOrg.Messaging.Kafka.Tests/AutoOrg.Messaging.Kafka.Tests.csproj" />
     <Project Path="tests/AutoOrg.Tests/AutoOrg.Tests.csproj" />
   </Folder>
 </Solution>
