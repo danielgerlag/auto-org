@@ -30,11 +30,13 @@ public class AwsTests
         public int Polls;
         public int? BatchSize;
         public int Lookups;
+        public TaskCompletionSource<GetQueueUrlResponse>? SlowQueue;
         public AmazonSQSException? SendError;
         public SendMessageRequest? Sent;
         public override Task<GetQueueUrlResponse> GetQueueUrlAsync(string queueName, CancellationToken token)
         {
-            Lookups++;
+            Interlocked.Increment(ref Lookups);
+            if (queueName == "slow" && SlowQueue != null) return SlowQueue.Task.WaitAsync(token);
             return Task.FromResult(new GetQueueUrlResponse { QueueUrl = Local + "/" + queueName });
         }
         public override Task<GetQueueAttributesResponse> GetQueueAttributesAsync(string url, List<string> names, CancellationToken token) =>
@@ -264,6 +266,53 @@ public class AwsTests
         factory.Validate(connection, [], [output with { Key = new MessageValue(null, valid) }]);
         await provider.SendAsync(output, Outbound with { Key = valid }, stop.Token);
         Assert.Equal(valid, sqs.Sent?.MessageGroupId ?? sns.Sent?.MessageGroupId);
+    }
+
+    [Fact]
+    public async Task OnlySendsToTheSameQueueWaitForItsLookup()
+    {
+        using var stop = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+        var sqs = new Stub(stop) { ConfirmTransfer = true, SlowQueue = new(TaskCreationOptions.RunContinuationsAsynchronously) };
+        await using var provider = new AwsProvider(sqs, TopicClient());
+        Task Send(string queue) => provider.SendAsync(Destination(queue), Outbound, stop.Token);
+        var first = Send("slow");
+        var second = Send("slow");
+        await Send("fast");
+        Assert.Equal(Local + "/fast", sqs.Sent!.QueueUrl);
+        Assert.False(first.IsCompleted);
+        Assert.False(second.IsCompleted);
+        sqs.SlowQueue.SetResult(new GetQueueUrlResponse { QueueUrl = Local + "/slow" });
+        await Task.WhenAll(first, second);
+        Assert.Equal(2, sqs.Lookups);
+    }
+
+    [Theory]
+    [InlineData("queue")]
+    [InlineData("topic_arn")]
+    public async Task ValidateAwsAttributeNamesAtStartupAndBeforePublishing(string type)
+    {
+        using var stop = new CancellationTokenSource();
+        var sqs = new Stub(stop) { ConfirmTransfer = true };
+        var sns = new TopicStub();
+        await using var provider = new AwsProvider(sqs, sns);
+        var factory = new AwsMessagingProviderFactory();
+        var connection = new MessagingConnection("cloud", "aws", new Dictionary<string, string> { ["region"] = "us-east-1" });
+        var output = Destination("result", type);
+        void Validate(string name) => factory.Validate(connection, [], [output with
+        {
+            Headers = new Dictionary<string, MessageValue> { [name] = new(null, "value") }
+        }]);
+        foreach (var name in new[] { "", "autoorg-id", "autoorg-key", "aws.trace", "AmAzOn.id", "résumé",
+            "tr ace", ".trace", "trace.", "tr..ace", new string('a', 257) })
+        {
+            Assert.Throws<OrgBindingsValidationException>(() => Validate(name));
+            var message = Outbound with { Headers = new Dictionary<string, string> { [name] = "value" } };
+            await Assert.ThrowsAsync<ArgumentException>(() => provider.SendAsync(output, message, stop.Token));
+        }
+        Assert.Equal(0, sqs.Lookups);
+        Assert.Null(sns.Sent);
+        Validate("aws-trace.id_1");
+        Validate(new string('a', 256));
     }
 
     private sealed class MotoFactAttribute : FactAttribute

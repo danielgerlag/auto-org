@@ -71,8 +71,13 @@ Don't map those names as output headers. Of the ten available attributes,
 the provider uses one for the ID and another if you set a key. A successful
 publish means AWS returned a message ID, not that a subscriber processed it.
 
-The .NET provider and `aorg-server` check the region, FIFO key mapping and
-attribute count at startup. You can configure up to nine custom headers, or
+The .NET provider and `aorg-server` check the region, FIFO key mapping,
+attribute names and attribute count at startup. Use 1 to 256 ASCII letters,
+digits, hyphens, underscores or periods per name. Avoid leading, trailing or
+consecutive periods. AWS reserves the prefixes `AWS.` and `Amazon.` regardless
+of case.
+
+You can configure up to nine custom headers, or
 eight with a key. Empty string headers are omitted when publishing to SQS or
 SNS. SQS output queue URLs are cached per connection and queue name. If SQS
 reports that a queue no longer exists, the next send looks up its URL again.

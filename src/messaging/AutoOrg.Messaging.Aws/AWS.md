@@ -64,7 +64,10 @@ SQS system attributes and `MessageId` appear in `metadata`. Only allow trusted
 publishers: reserved `autoorg-id` and `autoorg-key` carry logical identity and
 key, falling back to SQS `MessageId` and `MessageGroupId`. These count toward
 the ten-attribute limit. Configure up to nine custom headers, or eight with a
-key. Empty string headers are omitted on send. The provider caches SQS output
+key. Use 1 to 256 ASCII letters, digits, hyphens, underscores or periods
+per name. Leading, trailing and consecutive periods are invalid, as are the
+case-insensitive prefixes `AWS.` and `Amazon.`. Empty string headers are
+omitted on send. The provider caches SQS output
 URLs per queue until SQS reports the queue no longer exists. Receipt handles
 never identify messages.
 

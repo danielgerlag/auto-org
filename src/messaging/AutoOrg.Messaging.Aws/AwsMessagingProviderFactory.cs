@@ -27,14 +27,22 @@ public sealed class AwsMessagingProviderFactory : IMessagingProviderFactory
             if (destination.EndsWith(".fifo", StringComparison.Ordinal) &&
                 output.Key?.Path is null && !ValidGroupId(IngressLane.CanonicalKey(output.Key?.Literal)))
                 throw new OrgBindingsValidationException($"[outputs.{output.Name}] {GroupIdRequirement}");
-            if (output.Headers?.Keys.Any(name => name is "autoorg-id" or "autoorg-key") == true)
-                throw new OrgBindingsValidationException($"[outputs.{output.Name}] AWS reserves autoorg-id and autoorg-key.");
+            foreach (var name in output.Headers?.Keys ?? [])
+                if (!ValidHeaderName(name))
+                    throw new OrgBindingsValidationException($"[outputs.{output.Name}] Invalid or reserved AWS attribute name '{name}'.");
             var maxHeaders = output.Key is null ? 9 : 8;
             if (output.Headers?.Count > maxHeaders)
                 throw new OrgBindingsValidationException(
                     $"[outputs.{output.Name}] AWS supports at most {maxHeaders} custom headers (10 attributes including ID and optional key).");
         }
     }
+
+    internal static bool ValidHeaderName(string name) =>
+        name.Length is >= 1 and <= 256 && name is not ("autoorg-id" or "autoorg-key") &&
+        !name.StartsWith("AWS.", StringComparison.OrdinalIgnoreCase) &&
+        !name.StartsWith("Amazon.", StringComparison.OrdinalIgnoreCase) &&
+        name[0] != '.' && name[^1] != '.' && !name.Contains("..", StringComparison.Ordinal) &&
+        name.All(c => char.IsAsciiLetterOrDigit(c) || c is '_' or '-' or '.');
 
     internal const string GroupIdRequirement = "AWS FIFO requires a key of 1–128 printable ASCII characters excluding spaces.";
     internal static bool ValidGroupId(string? key) =>
@@ -77,18 +85,19 @@ internal sealed class AwsProvider(IAmazonSQS sqs, IAmazonSimpleNotificationServi
     private static readonly UTF8Encoding Utf8 = new(false, true);
 
     private readonly ConcurrentDictionary<string, string> _outputUrls = new(StringComparer.Ordinal);
-    private readonly SemaphoreSlim _lookup = new(1, 1);
+    private readonly ConcurrentDictionary<string, SemaphoreSlim> _lookups = new(StringComparer.Ordinal);
 
     private async Task<string> OutputUrlAsync(string queue, CancellationToken token)
     {
         if (_outputUrls.TryGetValue(queue, out var url)) return url;
-        await _lookup.WaitAsync(token);
+        var lookup = _lookups.GetOrAdd(queue, static _ => new SemaphoreSlim(1, 1));
+        await lookup.WaitAsync(token);
         try
         {
             if (_outputUrls.TryGetValue(queue, out url)) return url;
             return _outputUrls[queue] = (await sqs.GetQueueUrlAsync(queue, token)).QueueUrl;
         }
-        finally { _lookup.Release(); }
+        finally { lookup.Release(); }
     }
 
     private static BrokerMessage Decode(Sqs.Message item)
@@ -231,8 +240,10 @@ internal sealed class AwsProvider(IAmazonSQS sqs, IAmazonSimpleNotificationServi
     private async Task SendCoreAsync(MessagingOutput output, BrokerMessage message, CancellationToken cancellationToken)
     {
         var (isQueue, destination) = AwsMessagingProviderFactory.Destination(output);
-        if (string.IsNullOrWhiteSpace(message.Id) || message.Headers.ContainsKey(Id) || message.Headers.ContainsKey(Key))
-            throw new ArgumentException("AWS requires a message ID and reserves autoorg-id and autoorg-key.");
+        if (string.IsNullOrWhiteSpace(message.Id)) throw new ArgumentException("AWS requires a message ID.");
+        foreach (var name in message.Headers.Keys)
+            if (!AwsMessagingProviderFactory.ValidHeaderName(name))
+                throw new ArgumentException($"Invalid or reserved AWS attribute name '{name}'.");
         var headers = message.Headers.Where(h => !string.IsNullOrEmpty(h.Value)).ToDictionary();
         headers.Add(Id, message.Id);
         if (!string.IsNullOrEmpty(message.Key)) headers.Add(Key, message.Key);
@@ -279,7 +290,7 @@ internal sealed class AwsProvider(IAmazonSQS sqs, IAmazonSimpleNotificationServi
 
     public ValueTask DisposeAsync()
     {
-        _lookup.Dispose();
+        foreach (var lookup in _lookups.Values) lookup.Dispose();
         sqs.Dispose();
         sns.Dispose();
         return ValueTask.CompletedTask;
