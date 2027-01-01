@@ -20,7 +20,7 @@ public class KafkaTests
             Topic = "events", Partition = 2, Offset = 17,
             Message = new() { Value = [1], Headers = new Headers { { "autoorg-id", "spoof"u8.ToArray() } } }
         };
-        consumer.Setup(c => c.Consume(CancellationToken.None)).Returns(record);
+        consumer.Setup(c => c.Consume(It.IsAny<TimeSpan>())).Returns(record);
         consumer.Setup(c => c.Seek(record.TopicPartitionOffset));
         var seen = new List<string>();
         await Assert.ThrowsAsync<InvalidDataException>(() => KafkaProvider.ConsumeAsync(consumer.Object, (m, _) =>
@@ -28,7 +28,7 @@ public class KafkaTests
             seen.Add(m.Id);
             if (seen.Count == 1) throw new IOException();
             return Task.FromResult(AdmissionDisposition.Reject);
-        }, CancellationToken.None));
+        }, CancellationToken.None, _ => Assert.Fail(), () => Task.CompletedTask));
         consumer.Verify(c => c.Seek(record.TopicPartitionOffset), Times.Once);
         Assert.Equal(["kafka:events:2:17", "kafka:events:2:17"], seen);
     }
@@ -38,10 +38,10 @@ public class KafkaTests
     {
         using var stop = new CancellationTokenSource();
         var consumer = new Mock<IConsumer<byte[], byte[]>>(MockBehavior.Strict);
-        consumer.Setup(c => c.Consume(stop.Token)).Callback(stop.Cancel).Returns(new ConsumeResult<byte[], byte[]>());
+        consumer.Setup(c => c.Consume(It.IsAny<TimeSpan>())).Callback(stop.Cancel).Returns(new ConsumeResult<byte[], byte[]>());
         var admit = new Mock<Func<BrokerMessage, CancellationToken, Task<AdmissionDisposition>>>();
         await Assert.ThrowsAnyAsync<OperationCanceledException>(() =>
-            KafkaProvider.ConsumeAsync(consumer.Object, admit.Object, stop.Token));
+            KafkaProvider.ConsumeAsync(consumer.Object, admit.Object, stop.Token, _ => Assert.Fail(), () => Task.CompletedTask));
         admit.VerifyNoOtherCalls();
     }
 
@@ -52,6 +52,97 @@ public class KafkaTests
         await Assert.ThrowsAsync<OrgBindingsValidationException>(() => provider.RunAsync(
             new("in", "bus", "Event", "Actor", "external", new Dictionary<string, string> { ["topic"] = "events" }),
             (_, _) => Task.FromResult(AdmissionDisposition.Accept), CancellationToken.None));
+    }
+
+    private static readonly MessagingConnection Unreachable = new("bus", "kafka",
+        new Dictionary<string, string> { ["bootstrap_servers"] = "127.0.0.1:1" });
+
+    [Theory]
+    [InlineData("topic")]
+    [InlineData("group_id")]
+    public void ValidateRequiresInputOptions(string missing)
+    {
+        var options = new Dictionary<string, string> { ["topic"] = "events", ["group_id"] = "workers" };
+        options.Remove(missing);
+        var input = new MessagingInput("in", "bus", "Event", "Actor", "external", options);
+        var ex = Assert.Throws<OrgBindingsValidationException>(() =>
+            new KafkaProviderFactory().Validate(Unreachable, [input], []));
+        Assert.Contains(missing, ex.Message);
+    }
+
+    [Fact]
+    public void ValidateRequiresOutputTopic()
+    {
+        var output = new MessagingOutput("out", "bus", "Event", new Dictionary<string, string>());
+        var ex = Assert.Throws<OrgBindingsValidationException>(() =>
+            new KafkaProviderFactory().Validate(Unreachable, [], [output]));
+        Assert.Contains("topic", ex.Message);
+    }
+
+    [Fact]
+    public async Task DeletedTopicWarnsAndResumesPollingWithoutAdmission()
+    {
+        using var stop = new CancellationTokenSource();
+        var consumer = new Mock<IConsumer<byte[], byte[]>>(MockBehavior.Strict);
+        var error = new Error(ErrorCode.UnknownTopicOrPart);
+        consumer.SetupSequence(c => c.Consume(It.IsAny<TimeSpan>()))
+            .Throws(new ConsumeException(new(), error))
+            .Returns(() => { stop.Cancel(); return null!; });
+        var warnings = new List<Error>();
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() =>
+            KafkaProvider.ConsumeAsync(consumer.Object, (_, _) => throw new InvalidOperationException(),
+                stop.Token, warnings.Add, () => Task.CompletedTask));
+        Assert.Same(error, Assert.Single(warnings));
+    }
+
+    [Fact]
+    public async Task UnreachableBrokerRaisesWarningWithTopic()
+    {
+        var warning = new TaskCompletionSource<string>(TaskCreationOptions.RunContinuationsAsynchronously);
+        await using var provider = new KafkaProviderFactory().Create(Unreachable, message => warning.TrySetResult(message));
+        using var stop = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+        var run = provider.RunAsync(new("in", "bus", "Event", "Actor", "external",
+            new Dictionary<string, string> { ["topic"] = "events", ["group_id"] = "workers" }),
+            (_, _) => throw new InvalidOperationException(), stop.Token);
+        try { Assert.Contains("events", await warning.Task.WaitAsync(stop.Token)); }
+        finally
+        {
+            await stop.CancelAsync();
+            try { await run; }
+            catch (OperationCanceledException) when (stop.IsCancellationRequested) { }
+        }
+    }
+
+    [Fact]
+    public async Task ConcurrentSendsEnqueueBeforeFirstConfirmation()
+    {
+        var producer = new Mock<IProducer<byte[], byte[]>>();
+        var confirmation = new TaskCompletionSource<DeliveryResult<byte[], byte[]>>();
+        producer.Setup(p => p.ProduceAsync("events", It.IsAny<Message<byte[], byte[]>>(), It.IsAny<CancellationToken>()))
+            .Returns(confirmation.Task);
+        await using var provider = new KafkaProvider("localhost", _ => Assert.Fail(), producer.Object);
+        var output = new MessagingOutput("out", "bus", "Event", new Dictionary<string, string> { ["topic"] = "events" });
+        Task Send(string id) => provider.SendAsync(output, new(id, [1], new Dictionary<string, string>(),
+            new Dictionary<string, string>()), CancellationToken.None);
+        var sends = Task.WhenAll(Send("one"), Send("two"));
+        producer.Verify(p => p.ProduceAsync("events", It.IsAny<Message<byte[], byte[]>>(), It.IsAny<CancellationToken>()),
+            Times.Exactly(2));
+        Assert.False(sends.IsCompleted);
+        confirmation.SetResult(new() { Status = PersistenceStatus.Persisted });
+        await sends;
+    }
+
+    [Fact]
+    public async Task DisposeCancelsPendingSendAndBoundsFlush()
+    {
+        var warnings = new List<string>();
+        var provider = new KafkaProviderFactory().Create(Unreachable, warnings.Add);
+        var output = new MessagingOutput("out", "bus", "Event", new Dictionary<string, string> { ["topic"] = "missing" });
+        var send = provider.SendAsync(output, new("id", [1], new Dictionary<string, string>(),
+            new Dictionary<string, string>()), CancellationToken.None);
+        await Task.Run(async () => await provider.DisposeAsync()).WaitAsync(TimeSpan.FromSeconds(8));
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => send);
+        Assert.Contains(warnings, w => w.Contains("unconfirmed"));
     }
 
     private sealed class LocalKafkaFactAttribute : FactAttribute

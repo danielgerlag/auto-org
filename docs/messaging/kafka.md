@@ -67,3 +67,20 @@ A permanent rejection, tombstone, or invalid UTF-8 key or header stops the
 input **without committing**. Restarting reads the same record again. Fix
 the mapping if you can. If you must skip the record, stop the group and
 archive it before moving that partition's offset past it.
+
+### Diagnosing an idle input in aorg-server
+
+At startup the server checks for `bootstrap_servers` on the connection,
+`topic` on every input and output, and `group_id` on every input.
+
+If the broker becomes unreachable or a subscribed topic disappears, the
+consumer logs a warning with the topic and Kafka error. It keeps polling
+and checks the topic metadata after 15 seconds without a record. Repeated
+warnings are limited to one per input every 10 seconds. Check the broker's
+advertised addresses and confirm the topic exists.
+
+Concurrent sends share a producer and can await confirmation in parallel.
+During shutdown the server cancels pending sends. The provider allows
+one second to flush queued records, then warns if any remain unconfirmed.
+A cancelled send may still have reached Kafka. Use `autoorg-id` to recognize
+duplicates when the outbox retries.

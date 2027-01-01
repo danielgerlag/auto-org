@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using System.Globalization;
 using System.Text;
 using AutoOrg.Core;
@@ -9,16 +10,32 @@ public sealed class KafkaProviderFactory : IMessagingProviderFactory
 {
     public string Provider => "kafka";
 
+    public void Validate(MessagingConnection connection, IEnumerable<MessagingInput> inputs,
+        IEnumerable<MessagingOutput> outputs)
+    {
+        KafkaProvider.Required(connection.Options, "bootstrap_servers");
+        foreach (var input in inputs)
+        {
+            KafkaProvider.Required(input.Options, "topic");
+            KafkaProvider.Required(input.Options, "group_id");
+        }
+        foreach (var output in outputs) KafkaProvider.Required(output.Options, "topic");
+    }
+
     public IMessagingProvider Create(MessagingConnection connection) =>
-        new KafkaProvider(KafkaProvider.Required(connection.Options, "bootstrap_servers"));
+        Create(connection, message => Trace.TraceWarning(message));
+
+    public IMessagingProvider Create(MessagingConnection connection, Action<string> warn) =>
+        new KafkaProvider(KafkaProvider.Required(connection.Options, "bootstrap_servers"), warn);
 }
 
-internal sealed class KafkaProvider(string servers) : IMessagingProvider
+internal sealed class KafkaProvider(string servers, Action<string> warn,
+    IProducer<byte[], byte[]>? initialProducer = null) : IMessagingProvider
 {
     private static readonly UTF8Encoding Utf8 = new(false, true);
     private readonly CancellationTokenSource shutdown = new();
-    private readonly SemaphoreSlim sending = new(1);
-    private IProducer<byte[], byte[]>? producer;
+    private readonly Lock producerLock = new();
+    private IProducer<byte[], byte[]>? producer = initialProducer;
 
     internal static string Required(IReadOnlyDictionary<string, string> options, string name) =>
         options.TryGetValue(name, out var value) && !string.IsNullOrWhiteSpace(value)
@@ -33,27 +50,69 @@ internal sealed class KafkaProvider(string servers) : IMessagingProvider
         {
             using var linked = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, shutdown.Token);
             linked.Token.ThrowIfCancellationRequested();
+            long? lastWarning = null;
+            void Warn(Error error)
+            {
+                if (lastWarning is long last && Stopwatch.GetElapsedTime(last) < TimeSpan.FromSeconds(10)) return;
+                lastWarning = Stopwatch.GetTimestamp();
+                warn($"Kafka input '{topic}': {error.Code} ({error.Reason}).");
+            }
+
             using var consumer = new ConsumerBuilder<byte[], byte[]>(new ConsumerConfig
             {
                 BootstrapServers = servers, GroupId = group, AutoOffsetReset = AutoOffsetReset.Earliest,
                 EnableAutoCommit = false, EnableAutoOffsetStore = false
-            }).Build();
+            }).SetErrorHandler((_, error) => Warn(error)).Build();
+            using var admin = new DependentAdminClientBuilder(consumer.Handle).Build();
             try
             {
                 consumer.Subscribe(topic);
-                await ConsumeAsync(consumer, admit, linked.Token);
+                await ConsumeAsync(consumer, admit, linked.Token, Warn, async () =>
+                {
+                    // Kafka may stop reporting an unavailable topic after the first rebalance.
+                    // Describe never auto-creates a deleted topic.
+                    try
+                    {
+                        await admin.DescribeTopicsAsync(TopicCollection.OfTopicNames([topic]),
+                            new() { RequestTimeout = TimeSpan.FromSeconds(2) });
+                    }
+                    catch (Confluent.Kafka.Admin.DescribeTopicsException ex)
+                    {
+                        Warn(ex.Results.TopicDescriptions.Single().Error);
+                    }
+                    catch (KafkaException ex) { Warn(ex.Error); }
+                });
             }
             finally { consumer.Close(); }
         }, cancellationToken);
     }
 
     internal static async Task ConsumeAsync(IConsumer<byte[], byte[]> consumer,
-        Func<BrokerMessage, CancellationToken, Task<AdmissionDisposition>> admit, CancellationToken token)
+        Func<BrokerMessage, CancellationToken, Task<AdmissionDisposition>> admit, CancellationToken token,
+        Action<Error> warn, Func<Task> checkTopic)
     {
+        var lastActivity = Stopwatch.GetTimestamp();
         while (!token.IsCancellationRequested)
         {
-            var record = consumer.Consume(token);
+            ConsumeResult<byte[], byte[]>? record;
+            try { record = consumer.Consume(TimeSpan.FromMilliseconds(250)); }
+            catch (ConsumeException ex) when (!ex.Error.IsFatal && ex.Error.Code is
+                ErrorCode.UnknownTopicOrPart or ErrorCode.Local_UnknownTopic or ErrorCode.Local_AllBrokersDown
+                or ErrorCode.Local_Transport or ErrorCode.UnknownTopicId)
+            {
+                warn(ex.Error);
+                await Task.Delay(250, token);
+                continue;
+            }
             token.ThrowIfCancellationRequested();
+            if (record is null)
+            {
+                if (Stopwatch.GetElapsedTime(lastActivity) < TimeSpan.FromSeconds(15)) continue;
+                await checkTopic();
+                lastActivity = Stopwatch.GetTimestamp();
+                continue;
+            }
+            lastActivity = Stopwatch.GetTimestamp();
             var message = Decode(record);
             AdmissionDisposition result;
             try { result = await admit(message, token); }
@@ -104,36 +163,41 @@ internal sealed class KafkaProvider(string servers) : IMessagingProvider
         foreach (var (name, value) in message.Headers)
             if (name != "autoorg-id") headers.Add(name, Utf8.GetBytes(value));
         headers.Add("autoorg-id", Utf8.GetBytes(message.Id));
-        await sending.WaitAsync(cancellationToken);
-        try
+        using var linked = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, shutdown.Token);
+        linked.Token.ThrowIfCancellationRequested();
+        // Synchronize creation and enqueue with disposal. Kafka can confirm many records in flight.
+        Task<DeliveryResult<byte[], byte[]>> pending;
+        lock (producerLock)
         {
             ObjectDisposedException.ThrowIf(shutdown.IsCancellationRequested, this);
             producer ??= new ProducerBuilder<byte[], byte[]>(new ProducerConfig
             {
                 BootstrapServers = servers, EnableIdempotence = true, Acks = Acks.All, MessageTimeoutMs = 30000
             }).Build();
-            var delivery = await producer.ProduceAsync(topic, new Message<byte[], byte[]>
+            pending = producer.ProduceAsync(topic, new Message<byte[], byte[]>
             {
                 Key = message.Key == null ? null! : Utf8.GetBytes(message.Key),
                 Value = message.Body, Headers = headers
-            }, cancellationToken);
-            if (delivery.Status != PersistenceStatus.Persisted)
-                throw new IOException($"Kafka delivery of {message.Id} not confirmed.");
+            }, linked.Token);
         }
-        finally { sending.Release(); }
+        var delivery = await pending;
+        if (delivery.Status != PersistenceStatus.Persisted)
+            throw new IOException($"Kafka delivery of {message.Id} not confirmed.");
     }
 
     public async ValueTask DisposeAsync()
     {
         await shutdown.CancelAsync();
-        await sending.WaitAsync();
-        try
+        IProducer<byte[], byte[]>? current;
+        lock (producerLock)
         {
-            using var current = producer;
+            current = producer;
             producer = null;
-            if (current != null && current.Flush(TimeSpan.FromSeconds(30)) != 0)
-                throw new IOException("Kafka shutdown with unconfirmed deliveries.");
         }
-        finally { sending.Release(); }
+        using (current)
+        {
+            if (current != null && current.Flush(TimeSpan.FromSeconds(1)) != 0)
+                warn("Kafka shutdown with unconfirmed deliveries. Pending outbox messages may be retried.");
+        }
     }
 }
