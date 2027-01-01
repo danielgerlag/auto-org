@@ -20,6 +20,10 @@ if fault == "duplicate":
         original_rebase(self, fresh)
 
     TurnSession.rebase_state = rebase
+elif fault == "overtake":
+    from autoorg.outbox_leases import OutboxDeliveryLeases
+
+    OutboxDeliveryLeases._earlier_tool_batch = staticmethod(lambda pending, candidate: None)
 elif fault == "extend":
     original_policy = OutboxRetryPolicy.from_binding
     OutboxRetryPolicy.from_binding = staticmethod(lambda binding: replace(original_policy(binding), window_seconds=24 * 3600))

@@ -10,6 +10,7 @@ import unittest
 
 
 ROOT = Path(__file__).resolve().parents[1]
+GRAIN = "maf/AutoOrg.Runtime.Orleans/OrgActorGrain.cs"
 
 
 class OrleansSourceFaults(unittest.TestCase):
@@ -44,7 +45,7 @@ class OrleansSourceFaults(unittest.TestCase):
         checks = [check for suite in report["suites"] for check in suite["checks"]]
         failed = {c["id"]: c["detail"] for c in checks if not c["passed"]}
         if (run.returncode != int(bool(expected)) or report["passed"] != (not expected)
-                or len(checks) != 21 or report["notRunChecks"] or failed.keys() != expected):
+                or len(checks) != 25 or report["notRunChecks"] or failed.keys() != expected):
             raise AssertionError(run.stdout)
         return failed
 
@@ -83,6 +84,24 @@ class OrleansSourceFaults(unittest.TestCase):
                                "if (freshCommitted.ProcessedEnvelopeIds.Contains(_env.EnvelopeId))",
                                "if (false)", {"O10.1"})
         self.assertIn('"resumed":"Committed"', failures["O10.1"])
+
+    def test_overtake_waiting_tool(self):
+        failures = self.mutate(GRAIN, "toolsHeld |= hasTool;", "", {"O9.3"})
+        self.assertIn('"waiting":["first:1"]', failures["O9.3"])
+
+    def test_skip_requeue_confirmation(self):
+        failures = self.mutate(GRAIN, "if (!confirmed && turn.Any(_settings.NeedsConfirmation))",
+                               "if (false)", {"O9.4"})
+        self.assertIn('"refused":"Done"', failures["O9.4"])
+
+    def test_no_outbox_wakeup(self):
+        failures = self.mutate(GRAIN, "if (_outboxReminderRegistered) return;", "return;", {"O1.5"})
+        self.assertIn('"registered":false', failures["O1.5"])
+
+    def test_unbounded_unknown_failures(self):
+        failures = self.mutate(GRAIN, "if (kind == DeliveryFailureKind.Limited) failed.LimitedAttempts++;",
+                               "", {"O9.5"})
+        self.assertIn('"calls":9,"pending":1', failures["O9.5"])
 
 
 if __name__ == "__main__":

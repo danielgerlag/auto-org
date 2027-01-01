@@ -1565,10 +1565,12 @@ public partial class DotNetRuntimeTckAdapter : IRuntimeTckAdapter
                 var steps = new JsonArray();
                 async Task ReportAsync(string? change = null)
                 {
-                    var batch = (await store.LoadAllAsync(actorsMap, ct).ConfigureAwait(false)).SelectMany(e => e.PendingBatches).SingleOrDefault();
+                    var batches = (await store.LoadAllAsync(actorsMap, ct).ConfigureAwait(false)).SelectMany(e => e.PendingBatches).ToArray();
+                    var batch = batches.FirstOrDefault();
                     steps.Add(new JsonObject
                     {
                         ["toolCalls"] = ledger.DrainCalls(),
+                        ["pendingBatchIds"] = new JsonArray([.. batches.Select(b => (JsonNode)b.BatchId)]),
                         ["batchId"] = batch?.BatchId,
                         ["dead"] = batch?.Dead ?? false,
                         ["attempts"] = batch?.Attempts ?? 0,
@@ -1589,6 +1591,9 @@ public partial class DotNetRuntimeTckAdapter : IRuntimeTckAdapter
                         await engine.DisposeAsync().ConfigureAwait(false);
                         engine = Start();
                     }
+                    if (step["followUp"]?.GetValue<bool>() == true)
+                        await engine.SubmitExternalAsync("c-follow", "Client", "Payer", "Start",
+                            new Dictionary<string, object?> { ["id"] = "A", ["n"] = 3 }, "env-fail-2", ct).ConfigureAwait(false);
                     if (step["operator"]?.GetValue<string>() is { } operation)
                     {
                         var id = (await store.LoadAllAsync(actorsMap, ct).ConfigureAwait(false)).SelectMany(e => e.PendingBatches).Single().BatchId;

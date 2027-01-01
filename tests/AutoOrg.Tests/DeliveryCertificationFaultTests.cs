@@ -17,6 +17,7 @@ public sealed class DeliveryCertificationFaultTests
     [InlineData("extra-hop", "13.4", "DELIVERY_MAX_HOPS_EXCEEDED")]
     [InlineData("rotate", "13.11", "toolCalls[50]")]
     [InlineData("extend", "13.12", "dead")]
+    [InlineData("overtake", "13.16", "\"toolCalls\":[{\"n\":3")]
     [InlineData("duplicate", "11.14", "\"commits\":[1,2]")]
     public async Task Maf_engine_fault_breaks_the_corresponding_delivery_guarantee(string fault, string check, string evidence)
     {
@@ -32,7 +33,7 @@ public sealed class DeliveryCertificationFaultTests
         {
             ("reverse", "4.1", "matchCall=False"), ("forget", "4.2", "replayEvents"),
             ("extra-hop", "13.4", "DELIVERY_MAX_HOPS_EXCEEDED"), ("rotate", "13.11", "toolCalls[50]"), ("extend", "13.12", "dead"),
-            ("duplicate", "11.14", "\"commits\":[1,2]")
+            ("overtake", "13.16", "\"toolCalls\":[{\"n\":3"), ("duplicate", "11.14", "\"commits\":[1,2]")
         })
         {
             await using var adapter = new StdioRuntimeTckAdapter($"\"{PythonLangGraphVenvFactAttribute.PythonPath}\" \"{script}\" {fault}");
@@ -139,6 +140,7 @@ public sealed class DeliveryCertificationFaultTests
         public override async Task<ActorDeliveryBatch?> LoadToolBatchHeadAsync(
             string actorName, string key, ActorDecl actor, string batchId, CancellationToken ct = default)
         {
+            if (fault == "overtake") return await base.LoadPendingBatchAsync(actorName, key, actor, batchId, ct);
             var batch = await base.LoadToolBatchHeadAsync(actorName, key, actor, batchId, ct);
             if (batch is null) return null;
             if (fault == "reverse") return batch with { Effects = batch.Effects.Reverse().ToArray() };
