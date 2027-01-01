@@ -58,7 +58,6 @@ class ActorInstances:
         self.states: dict[str, dict[str, ActorInstanceState]] = {name: {} for name in initial.actors}
         self._admission = threading.Condition()
         self._turns: Counter[int] = Counter()
-        self._waiting_upgrades = 0
 
     @property
     def current(self) -> BundleVersion:
@@ -74,7 +73,6 @@ class ActorInstances:
         """Keep a stateful turn registered even while it yields its key lock for a pre-commit call."""
         owner = threading.get_ident()
         with self._admission:
-            self._admission.wait_for(lambda: not self._waiting_upgrades or owner in self._turns)
             version = self.version_of(actor_name, key)
             stateful = not version.actors[actor_name].get("isStateless")
             if stateful:
@@ -96,13 +94,11 @@ class ActorInstances:
         with self._admission:
             if threading.get_ident() in self._turns:
                 raise RuntimeError("Cannot upgrade the bundle from inside a stateful actor turn")
-            self._waiting_upgrades += 1
-            try:
-                self._admission.wait_for(lambda: not self._turns)
-                yield
-            finally:
-                self._waiting_upgrades -= 1
-                self._admission.notify_all()
+            # An active tool can depend on another submission from a different thread, even
+            # one with no propagated context. Keep admitting turns until the engine is idle.
+            # The condition lock then covers both the idle check and the whole migration.
+            self._admission.wait_for(lambda: not self._turns)
+            yield
 
     def pin(self, actor_name: str, key: str, version: BundleVersion) -> bool:
         """Keeps an instance on `version`. An earlier pin wins, so repeated upgrades never move it."""

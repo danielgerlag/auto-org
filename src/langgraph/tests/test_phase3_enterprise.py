@@ -189,6 +189,7 @@ def test_upgrade_waits_for_suspended_turn_before_renaming_state(tmp_path: Path, 
         source = (REPO_ROOT / "tests/fixtures/migration" / f"{name}.aorg").read_text(encoding="utf-8")
         if handler_only:
             source = source.replace("reentrant actor", "actor").replace("on w:", "reentrant on w:")
+        source += 'stateless actor Relay { on a: Init from Client { require a.id == "B" } }'
         path = tmp_path / f"{name}.aorg"
         path.write_text(source, encoding="utf-8")
         return _build_bundle(path, tmp_path / f"{name}.json")
@@ -212,17 +213,23 @@ def test_upgrade_waits_for_suspended_turn_before_renaming_state(tmp_path: Path, 
             return engine.upgrade_bundle(after)
 
         submit("Init")
-        with ThreadPoolExecutor(2) as pool:
+        with ThreadPoolExecutor(3) as pool:
             work = pool.submit(submit, "Work")
             try:
                 assert started.wait(5)
                 migration = pool.submit(upgrade)
                 assert upgrading.wait(5)
                 assert not wait([migration], timeout=0.25).done
+                # The suspended tool can depend on either kind of actor on another thread.
+                for target in ("Relay", "Desk"):
+                    pool.submit(engine.submit_external, "other", "Client", target, "Init",
+                                {"id": "B"}, f"follow-{target}").result(timeout=5)
+                assert engine.get_actor_state("Desk", "B") == {"amount": 7}
             finally:
                 release.set()
             work.result(timeout=5)
-            assert migration.result(timeout=5) == 1
+            assert migration.result(timeout=5) == 2
+        assert engine.get_actor_state("Desk", "B") == {"total": 7}
         assert engine.get_actor_state("Desk", "A") == {"total": 12}
         assert "Work" in engine.actor_store.load_one("Desk", "A").state.processed_envelope_ids
         submit("Work")
