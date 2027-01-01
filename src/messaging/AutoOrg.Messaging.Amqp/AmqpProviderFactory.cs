@@ -38,7 +38,21 @@ internal sealed class AmqpProvider(Address broker) : IMessagingProvider
         var connection = await new ConnectionFactory().CreateAsync(broker, token);
         try
         {
-            var receiver = new ReceiverLink(new Session(connection), Guid.NewGuid().ToString(), address);
+            var attached = new TaskCompletionSource<Attach>(TaskCreationOptions.RunContinuationsAsynchronously);
+            var request = new Attach
+            {
+                Source = new Source { Address = address },
+                Target = new Target(),
+                SndSettleMode = SenderSettleMode.Unsettled,
+                RcvSettleMode = ReceiverSettleMode.First
+            };
+            var receiver = new ReceiverLink(new Session(connection), Guid.NewGuid().ToString(), request,
+                (_, response) => attached.TrySetResult(response));
+            receiver.AddClosedCallback((_, _) => attached.TrySetException(new IOException("AMQP attach failed.")));
+            var peer = await attached.Task.WaitAsync(TimeSpan.FromSeconds(30), token);
+            // An omitted snd-settle-mode (attach field 3) means mixed, not unsettled.
+            if (!peer.HasField(3) || peer.SndSettleMode != SenderSettleMode.Unsettled)
+                throw new IOException("AMQP input requires unsettled deliveries.");
             receiver.SetCredit(1, true);
             while (!token.IsCancellationRequested)
             {
