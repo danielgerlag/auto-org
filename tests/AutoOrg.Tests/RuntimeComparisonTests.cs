@@ -43,7 +43,12 @@ public sealed class RuntimeComparisonTests
             var first = actors[0];
             actors.RemoveAt(0);
             actors.Add(first);
+            actors[0]!["schema_version"] = JsonNode.Parse("1.0");
+            Trace(copy).First(o => o["kind"]!.ToString() == "tool")["index"] = JsonNode.Parse("0e0");
+            Steps(copy)[0]!["actors"]![0]!["state"]!["fields"]!["c"] = JsonNode.Parse("0.0");
             Assert.Null(ScenarioEvidence.Compare(request, response, copy));
+            actors[0]!["schema_version"] = JsonNode.Parse("1.00000000000000000000000000000001");
+            Assert.Throws<InvalidDataException>(() => ScenarioEvidence.Compare(request, copy, copy));
             foreach (var field in new[] { "callerKey", "idempotencyKey" })
             {
                 copy = Copy();

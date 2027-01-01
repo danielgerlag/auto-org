@@ -61,7 +61,7 @@ internal static class ScenarioEvidence
             positions[(section, key)] = index + 1;
             var script = request[section]?[key]?.AsArray();
             var expected = script == null ? new JsonObject() : script[Math.Min(index, script.Count - 1)];
-            if (row["index"]!.GetValue<int>() != index || !JsonNode.DeepEquals(expected, row["answer"]))
+            if (!JsonNode.DeepEquals(row["index"], index) || !JsonNode.DeepEquals(expected, row["answer"]))
                 throw new InvalidDataException($"Invalid scripted answer for {section}.{key} at index {index}");
         }
 
@@ -114,7 +114,7 @@ internal static class ScenarioEvidence
             {
                 "object" => node is JsonObject,
                 "array" => node is JsonArray,
-                "int" => node is JsonValue n && (n.TryGetValue<long>(out _) || n.TryGetValue<int>(out _)),
+                "int" => node is JsonValue n && IsInteger(n),
                 "number" => node?.GetValueKind() == JsonValueKind.Number,
                 "bool" => node?.GetValueKind() is JsonValueKind.False or JsonValueKind.True,
                 "time" => node is JsonValue t && t.TryGetValue<DateTimeOffset>(out _),
@@ -122,6 +122,14 @@ internal static class ScenarioEvidence
             };
             if (!valid) throw new InvalidDataException($"Expected {field}");
         }
+    }
+
+    private static bool IsInteger(JsonValue value)
+    {
+        if (value.TryGetValue<long>(out _) || value.TryGetValue<int>(out _)) return true;
+        // Decimal parsing can round. Confirm the integer against the original JSON token.
+        return value.TryGetValue<decimal>(out var number) && number is >= long.MinValue and <= long.MaxValue
+            && JsonNode.DeepEquals(value, (long)number);
     }
 
     private static IEnumerable<JsonObject> Rows(JsonObject row, string name)
@@ -350,7 +358,7 @@ internal static class ScenarioEvidence
         foreach (var row in Rows(step, "actors"))
         {
             Require(row, "schema_version:int actor_name key state:object pending_batches:array");
-            if (row["schema_version"]!.GetValue<int>() != 1) throw new InvalidDataException("Expected actor-v1");
+            if (!JsonNode.DeepEquals(row["schema_version"], 1)) throw new InvalidDataException("Expected actor-v1");
             string actor = row["actor_name"]!.ToString();
             stored.Add((actor, row["key"]!.ToString()));
             var state = row["state"]!.AsObject();
