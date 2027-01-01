@@ -17,7 +17,7 @@ namespace AutoOrg.Cli;
 /// Built-in .NET 10 (`AutoOrg.Core` + `AutoOrg.Runtime` + `AutoOrg.Runtime.Foundry`) reference adapter
 /// for `aorg certify --builtin dotnet`.
 /// </summary>
-public sealed class DotNetRuntimeTckAdapter : IRuntimeTckAdapter
+public partial class DotNetRuntimeTckAdapter : IRuntimeTckAdapter
 {
     internal sealed class PausableTimeProvider : TimeProvider
     {
@@ -64,12 +64,12 @@ public sealed class DotNetRuntimeTckAdapter : IRuntimeTckAdapter
                 "step_turn" => HandleStepTurn(p),
                 "hot_swap" => await HandleHotSwapAsync(p, ct).ConfigureAwait(false),
                 "recover_outbox" => await HandleRecoverOutboxAsync(p, ct).ConfigureAwait(false),
-                "memory_test" => HandleMemoryTest(p),
+                "memory_test" => await HandleMemoryTestAsync(p, ct).ConfigureAwait(false),
                 "validate_bindings" => HandleValidateBindings(p),
                 "verify_crypto" => HandleVerifyCrypto(p),
                 "shadow_turn" => await HandleShadowTurnAsync(p, ct).ConfigureAwait(false),
                 "build_topology" => HandleBuildTopology(p),
-                "budget_test" => HandleBudgetTest(p),
+                "budget_test" => await HandleRuntimeEventsTestAsync(p, ct, includeBudgets: true).ConfigureAwait(false),
                 "migrate_test" => await HandleMigrateTestAsync(p, ct).ConfigureAwait(false),
                 "memory_upgrade_test" => await HandleMemoryUpgradeTestAsync(p, ct).ConfigureAwait(false),
                 "actor_features_test" => await HandleActorFeaturesTestAsync(p, ct).ConfigureAwait(false),
@@ -248,9 +248,8 @@ public sealed class DotNetRuntimeTckAdapter : IRuntimeTckAdapter
             var acq = await mgr.AcquireAsync(agentName, threadKey, profile, ct).ConfigureAwait(false);
 
             // Confirm host secret is scrubbed from sandbox process env.
-            var checkCmd = OperatingSystem.IsWindows() ? $"echo %{secretEnvName}%" : $"printf '%s' \"${{{secretEnvName}:-}}\"";
+            var checkCmd = OperatingSystem.IsWindows() ? $"if defined {secretEnvName} (exit /b 1) else (exit /b 0)" : $"test -z \"${{{secretEnvName}:-}}\"";
             var envRes = await acq.Sandbox.ExecAsync(new SandboxExecRequest(checkCmd), ct).ConfigureAwait(false);
-            bool leaked = envRes.Stdout.Contains(secretValue, StringComparison.Ordinal);
 
             // Send HTTP request through the host-side EgressProxy using the sandbox's HTTP_PROXY URL.
             var proxy = mgr.EgressProxy ?? throw new InvalidOperationException("EgressProxy not initialized.");
@@ -267,7 +266,7 @@ public sealed class DotNetRuntimeTckAdapter : IRuntimeTckAdapter
                 return new TckResponse(true, new JsonObject
                 {
                     ["statusCode"] = (int)resp.StatusCode,
-                    ["secretLeakedInEnv"] = leaked
+                    ["envExitCode"] = envRes.ExitCode
                 });
             }
             finally
@@ -480,7 +479,15 @@ public sealed class DotNetRuntimeTckAdapter : IRuntimeTckAdapter
         };
     }
 
-    private static async Task<TckResponse> HandleHotSwapAsync(JsonObject p, CancellationToken ct)
+    private static JsonNode? ToolCalls(RecordingMockToolAdapter tool) =>
+        JsonSerializer.SerializeToNode(tool.Calls.Select(c => new
+        {
+            tool = tool.ToolName, op = c.Op, args = c.Args, idempotencyKey = c.Ctx.IdempotencyKey
+        }));
+
+    internal virtual void Swap(OrgFabricEngine engine, OrgBundle next) => engine.HotSwapBundle(next);
+
+    private async Task<TckResponse> HandleHotSwapAsync(JsonObject p, CancellationToken ct)
     {
         var policy = ParsePolicy(p["proofPolicy"]?.GetValue<string>());
         var baseBundle = OrgBundle.FromManifestJson(p["baseBundle"]!.ToJsonString(), policy);
@@ -505,7 +512,8 @@ public sealed class DotNetRuntimeTckAdapter : IRuntimeTckAdapter
             pre["envelopeId"]!.GetValue<string>(),
             ct).ConfigureAwait(false);
 
-        engine.HotSwapBundle(nextBundle);
+        Swap(engine, nextBundle);
+        var state = JsonSerializer.SerializeToNode(engine.GetActorState(pre["target"]!.ToString(), corr));
 
         // Verify live actor state persisted across hot-swap: re-submitting duplicate envelopeId must dedup!
         int beforeLog = engine.FlightLog.Count;
@@ -517,12 +525,10 @@ public sealed class DotNetRuntimeTckAdapter : IRuntimeTckAdapter
             DeserializeMap(pre["payload"]?.AsObject()),
             pre["envelopeId"]!.GetValue<string>(),
             ct).ConfigureAwait(false);
-        bool statePreserved = engine.FlightLog.Skip(beforeLog).Any(f => f.EventKind == "ACTOR_DEDUP");
+        var replay = JsonSerializer.SerializeToNode(engine.FlightLog.Skip(beforeLog), JsonSerializerOptions.Web);
 
-        int postSwapCalls = 0;
         if (p["postSwapEnvelope"] is JsonObject post)
         {
-            int beforeCalls = ledgerMock.Calls.Count;
             await engine.SubmitExternalAsync(
                 post["correlationId"]!.GetValue<string>(),
                 post["sender"]!.GetValue<string>(),
@@ -531,31 +537,32 @@ public sealed class DotNetRuntimeTckAdapter : IRuntimeTckAdapter
                 DeserializeMap(post["payload"]?.AsObject()),
                 post["envelopeId"]!.GetValue<string>(),
                 ct).ConfigureAwait(false);
-            postSwapCalls = ledgerMock.Calls.Count - beforeCalls;
         }
 
         return new TckResponse(true, new JsonObject
         {
-            ["swapped"] = true,
-            ["statePreserved"] = statePreserved,
-            ["postSwapToolCalls"] = postSwapCalls
+            ["lawSha256"] = engine.ActiveBundle.LawSha256,
+            ["state"] = state,
+            ["replayEvents"] = replay,
+            ["toolCalls"] = ToolCalls(ledgerMock)
         });
     }
 
-    private static async Task<TckResponse> HandleRuntimeEventsTestAsync(JsonObject p, CancellationToken ct)
+    protected virtual OrgFabricEngine CreateEventsEngine(OrgBundle bundle, OrgRuntimeConfig cfg, IEnumerable<IOrgToolAdapter> tools)
+        => new(bundle, ProofPolicy.DevBfs, cfg, tools, new AutoRespondRoleTaskHandler(), externDispatcher: new SimpleClampExtern())
+        {
+            OnErrorLog = _ => { }
+        };
+
+    private async Task<TckResponse> HandleRuntimeEventsTestAsync(JsonObject p, CancellationToken ct, bool includeBudgets = false)
     {
         var bundle = OrgBundle.FromManifestJson(p["bundle"]!.ToJsonString(), ProofPolicy.DevBfs);
         var cfg = OrgRuntimeConfig.FromBindingsFile(p["bindingsPath"]!.GetValue<string>(), bundle.Spec);
-        await using var engine = new OrgFabricEngine(
-            bundle, ProofPolicy.DevBfs, cfg, bundle.Spec.Tools.Select(t => (IOrgToolAdapter)new RecordingMockToolAdapter(t)).ToList(),
-            new AutoRespondRoleTaskHandler(), externDispatcher: new SimpleClampExtern())
-        {
-            // The failures are the point of this test, so keep them out of the certification output.
-            OnErrorLog = _ => { }
-        };
+        var tools = bundle.Spec.Tools.Select(t => new RecordingMockToolAdapter(t)).ToList();
+        await using var engine = CreateEventsEngine(bundle, cfg, tools);
         if (p["outboxMaxAttempts"] is { } maxAttempts) engine.OutboxRetry = new() { MaxAttempts = maxAttempts.GetValue<int>(), BackoffMin = TimeSpan.Zero, BackoffMax = TimeSpan.Zero };
 
-        int thrown = 0;
+        var errors = new JsonArray();
         async Task SubmitAsync(JsonNode? envelopes)
         {
             foreach (var e in (envelopes?.AsArray() ?? []).Select(n => n!.AsObject()))
@@ -568,7 +575,7 @@ public sealed class DotNetRuntimeTckAdapter : IRuntimeTckAdapter
                 }
                 catch (Exception ex) when (ex is not OperationCanceledException || !ct.IsCancellationRequested)
                 {
-                    thrown++;
+                    errors.Add(new JsonObject { ["envelopeId"] = e["envelopeId"]!.DeepClone(), ["type"] = ex.GetType().Name });
                 }
             }
         }
@@ -579,14 +586,24 @@ public sealed class DotNetRuntimeTckAdapter : IRuntimeTckAdapter
 
         var actors = bundle.Spec.Actors.ToDictionary(a => a.Name, StringComparer.Ordinal);
         var batches = (await engine.ActorStore.LoadAllAsync(actors, ct).ConfigureAwait(false)).SelectMany(e => e.PendingBatches).ToList();
-        return new TckResponse(true, new JsonObject
+        var result = new JsonObject
         {
             ["events"] = JsonSerializer.SerializeToNode(engine.FlightLog, JsonSerializerOptions.Web),
             ["escalations"] = JsonSerializer.SerializeToNode(engine.Escalations),
-            ["pendingBatches"] = batches.Count(b => !b.Dead),
-            ["deadBatches"] = batches.Count(b => b.Dead),
-            ["thrown"] = thrown
-        });
+            ["batches"] = JsonSerializer.SerializeToNode(batches.Select(b => new
+                { b.BatchId, b.InputEnvelopeId, b.CorrelationId, b.Attempts, b.Dead, b.DeliveredThrough }), JsonSerializerOptions.Web),
+            ["errors"] = errors,
+            ["outputs"] = JsonSerializer.SerializeToNode(engine.GetExternalOutputs().Select(o => new
+                { o.EnvelopeId, o.CorrelationId, o.Sender, o.MsgType, o.Payload }), JsonSerializerOptions.Web),
+            ["toolCalls"] = JsonSerializer.SerializeToNode(tools.SelectMany(t => t.Calls.Select(c => new
+                { c.Ctx.CorrelationId, Tool = t.ToolName, c.Op, c.Args, c.Ctx.IdempotencyKey })), JsonSerializerOptions.Web)
+        };
+        if (includeBudgets)
+            result["budgets"] = JsonSerializer.SerializeToNode(p["envelopes"]!.AsArray()
+                .Select(e => e!["correlationId"]!.GetValue<string>()).Distinct().Select(engine.Budgets.GetSnapshot)
+                .Select(s => new { s.CorrelationId, s.TotalUsd, s.ReservedUsd, s.TotalTokens }),
+                JsonSerializerOptions.Web);
+        return new TckResponse(true, result);
     }
 
     /// <summary>Runs one envelope while "another replica" holds a workspace, and reports whether it waited and what it locked.</summary>
@@ -673,75 +690,58 @@ public sealed class DotNetRuntimeTckAdapter : IRuntimeTckAdapter
         }
     }
 
-    private static async Task<TckResponse> HandleRecoverOutboxAsync(JsonObject p, CancellationToken ct)
+    protected virtual IActorStateStore CreateRecoveryStore(OrgRuntimeConfig config)
+        => ActorStateStoreFactory.Create(config.ActorBinding, config.BaseDirectory);
+
+    private sealed class RecoveryTool(string name, ConcurrentQueue<JsonNode> calls) : IOrgToolAdapter
+    {
+        public string ToolName => name;
+
+        public Task<object?> InvokeAsync(string opName, OrgCallContext ctx, IReadOnlyDictionary<string, object?> args, CancellationToken ct = default)
+        {
+            calls.Enqueue(new JsonObject
+            {
+                ["tool"] = name, ["op"] = opName, ["idempotencyKey"] = ctx.IdempotencyKey,
+                ["args"] = JsonSerializer.SerializeToNode(args)
+            });
+            return Task.FromResult<object?>("ok");
+        }
+    }
+
+    private async Task<TckResponse> HandleRecoverOutboxAsync(JsonObject p, CancellationToken ct)
     {
         var bundle = OrgBundle.FromManifestJson(p["bundle"]!.ToJsonString(), ProofPolicy.DevBfs);
         var bindingsPath = p["bindingsPath"]!.GetValue<string>();
         var cfg = OrgRuntimeConfig.FromBindingsFile(bindingsPath, bundle.Spec);
 
-        var ledgerMock = new RecordingMockToolAdapter(bundle.Spec.Tools.First(t => t.Name == "LedgerApi"));
-        var otherTools = bundle.Spec.Tools.Where(t => t.Name != "LedgerApi").Select(t => (IOrgToolAdapter)new RecordingMockToolAdapter(t));
-        await using var engine = new OrgFabricEngine(
-            bundle, ProofPolicy.DevBfs, cfg, [ledgerMock, .. otherTools], new AutoRespondRoleTaskHandler(),
-            externDispatcher: new SimpleClampExtern());
-
-        int recovered = await engine.RecoverPendingOutboxesAsync(ct).ConfigureAwait(false);
-        var actorsMap = bundle.Spec.Actors.ToDictionary(a => a.Name, StringComparer.Ordinal);
-        var entriesAfter = await engine.ActorStore.LoadAllAsync(actorsMap, ct).ConfigureAwait(false);
-        int remaining = entriesAfter.Sum(e => e.PendingBatches.Sum(b => b.Effects.Count + b.ReplayEnvelopes.Count));
-
-        var callsArr = new JsonArray(ledgerMock.Calls.Select(c => (JsonNode)new JsonObject
+        OrgFabricEngine Start(ConcurrentQueue<JsonNode> calls) => new(bundle, ProofPolicy.DevBfs, cfg,
+            [.. bundle.Spec.Tools.Select(t => new RecoveryTool(t.Name, calls))], new AutoRespondRoleTaskHandler(),
+            externDispatcher: new SimpleClampExtern(), actorStateStore: CreateRecoveryStore(cfg));
+        var calls = new ConcurrentQueue<JsonNode>();
+        int recovered;
+        string[] pending;
+        await using (var engine = Start(calls))
         {
-            ["tool"] = "LedgerApi",
-            ["op"] = c.Op,
-            ["idempotencyKey"] = c.Ctx.IdempotencyKey ?? ""
-        }).ToArray());
+            recovered = await engine.RecoverPendingOutboxesAsync(ct).ConfigureAwait(false);
+            var actorsMap = bundle.Spec.Actors.ToDictionary(a => a.Name, StringComparer.Ordinal);
+            var entriesAfter = await engine.ActorStore.LoadAllAsync(actorsMap, ct).ConfigureAwait(false);
+            pending = entriesAfter.SelectMany(e => e.PendingBatches).Select(b => b.BatchId).ToArray();
+        }
+
+        var restartCalls = new ConcurrentQueue<JsonNode>();
+        await using var restarted = Start(restartCalls);
+        int again = await restarted.RecoverPendingOutboxesAsync(ct).ConfigureAwait(false);
+        await restarted.SubmitExternalAsync("REC-1", "Client", "GateActor", "ContextReady",
+            new Dictionary<string, object?> { ["req_id"] = "REC-1" }, "env-precrash-1", ct).ConfigureAwait(false);
 
         return new TckResponse(true, new JsonObject
         {
             ["recoveredCount"] = recovered,
-            ["toolCalls"] = callsArr,
-            ["remainingPendingOutboxCount"] = remaining
-        });
-    }
-
-    private static TckResponse HandleMemoryTest(JsonObject p)
-    {
-        var bundle = OrgBundle.FromManifestJson(p["bundle"]!.ToJsonString(), ProofPolicy.DevBfs);
-        var bindingsPath = p["bindingsPath"]!.GetValue<string>();
-        var cfg = OrgRuntimeConfig.FromBindingsFile(bindingsPath, bundle.Spec);
-        var broker = new ScopedMemoryBroker(bundle.Spec, cfg.MemoryBindings, cfg.BaseDirectory);
-
-        broker.SeedCanonical("SharedPlaybook", "canon-1");
-        broker.Propose("GateActor", [new MemoryGroupBinding("OpsFull", null)], "SharedPlaybook", "prop-a");
-        broker.Propose("GateActor", [new MemoryGroupBinding("OpsFull", null)], "SharedPlaybook", "prop-b");
-
-        bool proposeQuarantined = broker.PeekCanonical("SharedPlaybook").Count == 1
-                                  && broker.PeekStaged("SharedPlaybook").Count == 2;
-        bool quarantineVerified = new ScopedMemoryBroker(bundle.Spec, cfg.MemoryBindings, cfg.BaseDirectory)
-            .PeekStaged("SharedPlaybook").Count == 2;
-
-        broker.CurateStagedAtIndex("RiskLead", "SharedPlaybook", 0, promote: true);
-        bool selectiveCurateOk = broker.PeekCanonical("SharedPlaybook").Any(e => e.Contains("prop-a", StringComparison.Ordinal))
-                                 && broker.PeekStaged("SharedPlaybook").Count == 1
-                                 && broker.PeekStaged("SharedPlaybook")[0].Entry == "prop-b";
-
-        bool unauthorizedDenied = false;
-        try { broker.WriteCanonical("WorkerAgent", [new MemoryGroupBinding("OpsReadOnly", null)], "SharedPlaybook", null, "evil"); }
-        catch (MemoryAccessDeniedException) { unauthorizedDenied = true; }
-
-        bool privateIsolated = false;
-        broker.WritePrivate("WorkerAgent", "WorkerAgent", "scratch", "k", "secret");
-        try { broker.ReadPrivate("OtherAgent", "WorkerAgent", "scratch"); }
-        catch (MemoryAccessDeniedException) { privateIsolated = true; }
-
-        return new TckResponse(true, new JsonObject
-        {
-            ["proposeQuarantined"] = proposeQuarantined,
-            ["quarantineVerified"] = quarantineVerified,
-            ["selectiveCurateOk"] = selectiveCurateOk,
-            ["unauthorizedWriteDenied"] = unauthorizedDenied,
-            ["privateMemoryIsolated"] = privateIsolated
+            ["toolCalls"] = new JsonArray(calls.ToArray()),
+            ["restartRecoveredCount"] = again,
+            ["restartToolCalls"] = new JsonArray(restartCalls.ToArray()),
+            ["replayEvents"] = JsonSerializer.SerializeToNode(restarted.FlightLog, JsonSerializerOptions.Web),
+            ["pendingBatchIds"] = JsonSerializer.SerializeToNode(pending)
         });
     }
 
@@ -805,19 +805,30 @@ public sealed class DotNetRuntimeTckAdapter : IRuntimeTckAdapter
         return new TckResponse(false, null, "BAD_MODE", mode);
     }
 
-    private static async Task<TckResponse> HandleShadowTurnAsync(JsonObject p, CancellationToken ct)
+    private async Task<TckResponse> HandleShadowTurnAsync(JsonObject p, CancellationToken ct)
     {
         var bundle = OrgBundle.FromManifestJson(p["bundle"]!.ToJsonString(), ProofPolicy.DevBfs);
         var bindingsPath = p["bindingsPath"]!.GetValue<string>();
         var cfg = OrgRuntimeConfig.FromBindingsFile(bindingsPath, bundle.Spec);
 
         var ledgerMock = new RecordingMockToolAdapter(bundle.Spec.Tools.First(t => t.Name == "LedgerApi"));
-        var otherTools = bundle.Spec.Tools.Where(t => t.Name != "LedgerApi").Select(t => (IOrgToolAdapter)new RecordingMockToolAdapter(t));
+        var lookup = new RecordingMockToolAdapter(bundle.Spec.Tools.First(t => t.Name == "LookupApi"));
+        var records = await RunShadowAsync(bundle, cfg, [ledgerMock, lookup], p["envelopes"]!.AsArray(), ct);
+        return new TckResponse(true, new JsonObject
+        {
+            ["toolCalls"] = ToolCalls(ledgerMock),
+            ["lookupCalls"] = ToolCalls(lookup),
+            ["records"] = JsonSerializer.SerializeToNode(records)
+        });
+    }
+
+    internal virtual async Task<IReadOnlyList<ShadowComparisonRecord>> RunShadowAsync(
+        OrgBundle bundle, OrgRuntimeConfig cfg, IOrgToolAdapter[] tools, JsonArray envelopes, CancellationToken ct)
+    {
         await using var engine = new OrgFabricEngine(
-            bundle, ProofPolicy.DevBfs, cfg, [ledgerMock, .. otherTools], new AutoRespondRoleTaskHandler(),
+            bundle, ProofPolicy.DevBfs, cfg, tools, new AutoRespondRoleTaskHandler(),
             externDispatcher: new SimpleClampExtern());
 
-        var envelopes = p["envelopes"]!.AsArray();
         foreach (var item in envelopes)
         {
             var eo = item!.AsObject();
@@ -831,11 +842,7 @@ public sealed class DotNetRuntimeTckAdapter : IRuntimeTckAdapter
                 ct).ConfigureAwait(false);
         }
 
-        return new TckResponse(true, new JsonObject
-        {
-            ["primaryToolCalls"] = ledgerMock.Calls.Count,
-            ["divergedCount"] = engine.ShadowRunner?.Records.Count(r => r.Diverged) ?? 0
-        });
+        return engine.ShadowRunner?.Records ?? [];
     }
 
     private static TckResponse HandleBuildTopology(JsonObject p)
@@ -848,24 +855,6 @@ public sealed class DotNetRuntimeTckAdapter : IRuntimeTckAdapter
         var topo = OrgTopologyBuilder.BuildTopology(bundle.Spec, cfg, null);
         var node = JsonSerializer.SerializeToNode(topo, new JsonSerializerOptions { PropertyNamingPolicy = JsonNamingPolicy.CamelCase })!.AsObject();
         return new TckResponse(true, node);
-    }
-
-    private static TckResponse HandleBudgetTest(JsonObject p)
-    {
-        var bundle = OrgBundle.FromManifestJson(p["bundle"]!.ToJsonString(), ProofPolicy.DevBfs);
-        var cfg = OrgBindingsLoader.LoadFile(p["bindingsPath"]!.GetValue<string>());
-        var toolPricing = (cfg.Tools ?? new Dictionary<string, ToolBindingEntry>())
-            .ToDictionary(kv => kv.Key, kv => kv.Value.CostUsdPerCall, StringComparer.Ordinal);
-        var tracker = new CorrelationBudgetTracker(bundle.Spec.Budgets, tierPricing: null, toolCallPricing: toolPricing);
-        tracker.RecordToolCall("corr-budget-1", "LedgerApi");
-        var snap = tracker.GetSnapshot("corr-budget-1");
-        return new TckResponse(true, new JsonObject
-        {
-            ["breached"] = snap.Breached,
-            ["totalUsd"] = snap.TotalUsd,
-            ["onExceededAction"] = snap.OnExceededAction ?? "",
-            ["escalateRole"] = snap.EscalateRole ?? ""
-        });
     }
 
     private static async Task<TckResponse> HandleMigrateTestAsync(JsonObject p, CancellationToken ct)
@@ -891,12 +880,9 @@ public sealed class DotNetRuntimeTckAdapter : IRuntimeTckAdapter
         if (policy == UpgradePolicy.MigrateInPlace)
         {
             var st = engine.GetActorState("GateActor", "R1");
-            int amt = st is not null && st.TryGetValue("migrated_amount", out var v) && v is not null ? Convert.ToInt32(v) : -1;
-            string tier = st is not null && st.TryGetValue("tier_label", out var tv) && tv is not null ? tv.ToString()! : "";
             return new TckResponse(true, new JsonObject
             {
-                ["migratedAmount"] = amt,
-                ["tierLabel"] = tier
+                ["R1"] = JsonSerializer.SerializeToNode(st)
             });
         }
         else
@@ -908,12 +894,10 @@ public sealed class DotNetRuntimeTckAdapter : IRuntimeTckAdapter
                 new Dictionary<string, object?> { ["req_id"] = "R2", ["amount"] = 450, ["score"] = 0.75, ["flags"] = "" }, "env-r2-work", ct).ConfigureAwait(false);
             var st1 = engine.GetActorState("GateActor", "R1");
             var st2 = engine.GetActorState("GateActor", "R2");
-            bool oldV1 = st1 is not null && st1.ContainsKey("settled_amount") && !st1.ContainsKey("migrated_amount");
-            bool newV2 = st2 is not null && st2.TryGetValue("migrated_amount", out var m2) && Convert.ToInt32(m2) == 450;
             return new TckResponse(true, new JsonObject
             {
-                ["oldKeyRetainedV1Schema"] = oldV1,
-                ["newKeyUsedV2Schema"] = newV2
+                ["R1"] = JsonSerializer.SerializeToNode(st1),
+                ["R2"] = JsonSerializer.SerializeToNode(st2)
             });
         }
     }
@@ -940,34 +924,35 @@ public sealed class DotNetRuntimeTckAdapter : IRuntimeTckAdapter
         await ReadyAsync("R1").ConfigureAwait(false);
         await WorkAsync("R1").ConfigureAwait(false);
         await ReadyAsync("R2").ConfigureAwait(false);
-        var appendsBefore = memory.PeekCanonical("AuditTrail").Count;
-        var callsBefore = ledger.Calls.Count;
+        var appendsBefore = memory.PeekCanonical("AuditTrail");
+        var callsBefore = ToolCalls(ledger);
 
         await engine.UpgradeBundleAsync(next, policy, ct).ConfigureAwait(false);
 
         // R2 started before the upgrade, so a drain keeps it on the old law. R3 is new.
         await ReadyAsync("R3").ConfigureAwait(false);
+        var deniedKeys = new JsonArray();
         foreach (var key in new[] { "R2", "R3" })
         {
             try { await WorkAsync(key).ConfigureAwait(false); }
-            catch (MemoryAccessDeniedException) { }
+            catch (MemoryAccessDeniedException) { deniedKeys.Add(key); }
         }
 
-        var readDenied = false;
-        try { memory.ReadCanonical("WorkerAgent", workerGroups, "SharedPlaybook"); }
-        catch (MemoryAccessDeniedException) { readDenied = true; }
+        var revokedRead = ObserveAccess(() => memory.ReadCanonical("WorkerAgent", workerGroups, "SharedPlaybook"));
         memory.WriteCanonical("WorkerAgent", workerGroups, "FieldNotes", "k", "v");
         var entries = await engine.ActorStore.LoadAllAsync(next.Spec.Actors.ToDictionary(a => a.Name, StringComparer.Ordinal), ct).ConfigureAwait(false);
 
         return new TckResponse(true, new JsonObject
         {
-            ["appendsBefore"] = appendsBefore,
-            ["appendsAfter"] = memory.PeekCanonical("AuditTrail").Count,
-            ["deadBatches"] = entries.Sum(e => e.PendingBatches.Count(b => b.Dead)),
-            ["toolCallsAfterDenial"] = ledger.Calls.Count - callsBefore,
-            ["revokedReadDenied"] = readDenied,
-            ["retainedEntry"] = memory.PeekCanonical("SharedPlaybook").SequenceEqual(["canon-1"]),
-            ["addedStoreWritable"] = memory.ReadCanonical("WorkerAgent", workerGroups, "FieldNotes").Count == 1
+            ["appendsBefore"] = JsonSerializer.SerializeToNode(appendsBefore),
+            ["appendsAfter"] = JsonSerializer.SerializeToNode(memory.PeekCanonical("AuditTrail")),
+            ["callsBefore"] = callsBefore,
+            ["callsAfter"] = ToolCalls(ledger),
+            ["deniedKeys"] = deniedKeys,
+            ["deadKeys"] = JsonSerializer.SerializeToNode(entries.SelectMany(e => e.PendingBatches.Where(b => b.Dead).Select(_ => e.Key)).Order()),
+            ["revokedRead"] = revokedRead,
+            ["retained"] = JsonSerializer.SerializeToNode(memory.PeekCanonical("SharedPlaybook")),
+            ["fieldNotes"] = JsonSerializer.SerializeToNode(memory.ReadCanonical("WorkerAgent", workerGroups, "FieldNotes"))
         });
     }
 
@@ -1044,7 +1029,9 @@ public sealed class DotNetRuntimeTckAdapter : IRuntimeTckAdapter
         return obj;
     }
 
-    private static async Task<TckResponse> HandleActorFeaturesTestAsync(JsonObject p, CancellationToken ct)
+    internal virtual IOrgToolAdapter BindAuditTool(IOrgToolAdapter tool) => tool;
+
+    private async Task<TckResponse> HandleActorFeaturesTestAsync(JsonObject p, CancellationToken ct)
     {
         var bundle = OrgBundle.FromManifestJson(p["bundle"]!.ToJsonString(), ProofPolicy.DevBfs);
         var bindingsPath = p["bindingsPath"]!.GetValue<string>();
@@ -1058,16 +1045,14 @@ public sealed class DotNetRuntimeTckAdapter : IRuntimeTckAdapter
         int statelessOutputVal = -1;
         int timerHits, reminderHits, cancelledTimerHits, cancelledRemHits, restartedTimerHits, rescheduledTimerHits;
         JsonNode? fanInState, afterInvalid, afterOverflow;
-        int rejectedInts = 0;
-        bool overflowRaised = false;
-        string? overflowCode;
-        int reentrantCompleted = 0;
-        bool reentrantDedupPreserved = false;
+        var rejectedInts = new JsonArray();
+        string? overflowError = null;
+        JsonNode? overflowCodes, beforeReplay, afterReplay;
         string[] completionOrder;
         var clock = new PausableTimeProvider();
 
         await using (var engine = new OrgFabricEngine(
-            bundle, ProofPolicy.DevBfs, cfg, [barrierTool, auditTool], new AutoRespondRoleTaskHandler(), actorStateStore: spyStore, timeProvider: clock))
+            bundle, ProofPolicy.DevBfs, cfg, [barrierTool, BindAuditTool(auditTool)], new AutoRespondRoleTaskHandler(), actorStateStore: spyStore, timeProvider: clock))
         {
             engine.StartReminderScheduler();
 
@@ -1089,14 +1074,12 @@ public sealed class DotNetRuntimeTckAdapter : IRuntimeTckAdapter
             barrierTool.ReleaseSlow.TrySetResult();
             await slowTask.ConfigureAwait(false);
             completionOrder = barrierTool.CompletionOrder.ToArray();
-            var w1 = engine.GetActorState("ConcurrentAcc", "W1");
-            reentrantCompleted = w1 is not null && w1.TryGetValue("completed", out var c1) ? Convert.ToInt32(c1) : -1;
+            beforeReplay = JsonSerializer.SerializeToNode(engine.GetActorState("ConcurrentAcc", "W1"));
 
             // Re-submit env-w-fast -> must still be deduplicated after RebaseState!
             await engine.SubmitExternalAsync("W1-fast", "Client", "ConcurrentAcc", "CheckWork",
                 new Dictionary<string, object?> { ["work_id"] = "W1", ["tag"] = "fast" }, "env-w-fast", ct).ConfigureAwait(false);
-            var w1After = engine.GetActorState("ConcurrentAcc", "W1");
-            reentrantDedupPreserved = w1After is not null && w1After.TryGetValue("completed", out var c2) && Convert.ToInt32(c2) == 2;
+            afterReplay = JsonSerializer.SerializeToNode(engine.GetActorState("ConcurrentAcc", "W1"));
 
             JsonNode? SinkState() => JsonSerializer.SerializeToNode(engine.GetActorState("Sink", "S"));
             foreach (var item in p["fanIn"]!.AsArray())
@@ -1111,13 +1094,13 @@ public sealed class DotNetRuntimeTckAdapter : IRuntimeTckAdapter
             foreach (var value in p["invalidInts"]!.AsArray())
             {
                 try { await Increment($"invalid-{value}", value!.GetValue<long>()).ConfigureAwait(false); }
-                catch (OrgValueTypeException ex) when (ex.MsgType == "Increment" && ex.Field == "amount") { rejectedInts++; }
+                catch (OrgValueTypeException ex) when (ex.MsgType == "Increment" && ex.Field == "amount") { rejectedInts.Add(value!.DeepClone()); }
             }
             afterInvalid = SinkState();
             try { await Increment("overflow", p["overflow"]!.GetValue<int>()).ConfigureAwait(false); }
-            catch (OrgSecurityViolationException) { overflowRaised = true; }
-            overflowCode = engine.FlightLog.SingleOrDefault(e => e.CorrelationId == "overflow"
-                && e.Principal == "Sink[S]" && e.EventKind == "CONTRACT_VIOLATION")?.Detail.Split(':')[0];
+            catch (OrgSecurityViolationException) { overflowError = "CONTRACT_VIOLATION"; }
+            overflowCodes = JsonSerializer.SerializeToNode(engine.FlightLog.Where(e => e.CorrelationId == "overflow"
+                && e.Principal == "Sink[S]" && e.EventKind == "CONTRACT_VIOLATION").Select(e => e.Detail.Split(':')[0]));
             afterOverflow = SinkState();
 
             // Schedule the live control last so both cancelled deadlines pass before disposal.
@@ -1178,21 +1161,19 @@ public sealed class DotNetRuntimeTckAdapter : IRuntimeTckAdapter
             rescheduledTimerHits = Convert.ToInt32(restarted.GetActorState("WatchActor", "TK3")?["timer_hits"] ?? -1);
         }
 
-        var audit = auditTool.Calls.SingleOrDefault();
         return new TckResponse(true, new JsonObject
         {
-            ["statelessPersisted"] = spyStore.WrittenActors.Contains("StatelessEcho"),
-            ["statelessIdempotencyKey"] = audit.Ctx?.IdempotencyKey,
-            ["statelessAudit"] = JsonSerializer.SerializeToNode(audit.Args),
+            ["writtenActors"] = JsonSerializer.SerializeToNode(spyStore.WrittenActors.Distinct().Order(StringComparer.Ordinal)),
+            ["toolCalls"] = ToolCalls(auditTool),
             ["statelessOutputVal"] = statelessOutputVal,
             ["reentrantCompletionOrder"] = new JsonArray(completionOrder.Select(s => (JsonNode)JsonValue.Create(s)!).ToArray()),
-            ["reentrantCompleted"] = reentrantCompleted,
-            ["reentrantDedupPreserved"] = reentrantDedupPreserved,
+            ["beforeReplay"] = beforeReplay,
+            ["afterReplay"] = afterReplay,
             ["fanInState"] = fanInState,
             ["rejectedInts"] = rejectedInts,
             ["afterInvalid"] = afterInvalid,
-            ["overflowRaised"] = overflowRaised,
-            ["overflowCode"] = overflowCode,
+            ["overflowError"] = overflowError,
+            ["overflowCodes"] = overflowCodes,
             ["afterOverflow"] = afterOverflow,
             ["reminderHits"] = reminderHits,
             ["restartedTimerHits"] = restartedTimerHits,
@@ -1298,14 +1279,27 @@ public sealed class DotNetRuntimeTckAdapter : IRuntimeTckAdapter
     }
 
     /// <summary>Answers call n with the nth HTTP status, and the last one from then on. 200 succeeds, 0 is a refused connection and -1 an unknown error.</summary>
-    private sealed class FailingLedger(int[] answers) : IOrgToolAdapter
+    private sealed class FailingLedger(int[] answers, TimeProvider time) : IOrgToolAdapter
     {
+        private readonly DateTimeOffset _started = time.GetUtcNow();
         public string ToolName => "Ledger";
-        public List<string> Keys { get; } = [];
+        private JsonArray _calls = [];
+        private int _attempt;
+        public JsonArray DrainCalls()
+        {
+            var calls = _calls;
+            _calls = [];
+            return calls;
+        }
         public Task<object?> InvokeAsync(string opName, OrgCallContext ctx, IReadOnlyDictionary<string, object?> args, CancellationToken ct = default)
         {
-            Keys.Add(ctx.IdempotencyKey ?? "");
-            return answers[Math.Min(Keys.Count, answers.Length) - 1] switch
+            _calls.Add(new JsonObject
+            {
+                ["n"] = JsonSerializer.SerializeToNode(args.GetValueOrDefault("n")),
+                ["idempotencyKey"] = ctx.IdempotencyKey,
+                ["elapsedSec"] = (time.GetUtcNow() - _started).TotalSeconds
+            });
+            return answers[Math.Min(++_attempt, answers.Length) - 1] switch
             {
                 200 => Task.FromResult<object?>("ok"),
                 0 => throw new System.Net.Sockets.SocketException((int)System.Net.Sockets.SocketError.ConnectionRefused),
@@ -1315,11 +1309,22 @@ public sealed class DotNetRuntimeTckAdapter : IRuntimeTckAdapter
         }
     }
 
-    private static async Task<TckResponse> HandleInternalDeliveryTestAsync(JsonObject p, CancellationToken ct)
+    protected virtual OrgFabricEngine CreateRetryEngine(OrgBundle bundle, OrgRuntimeConfig cfg, IOrgToolAdapter ledger,
+        IActorStateStore store, TimeProvider time)
+        => new(bundle, ProofPolicy.UnsafeUnverified, cfg, [ledger], new AutoRespondRoleTaskHandler(),
+            actorStateStore: store, timeProvider: time) { OnErrorLog = _ => { } };
+
+    protected virtual OrgFabricEngine CreateDeliveryEngine(OrgBundle bundle, OrgRuntimeConfig cfg)
+        => new(bundle, ProofPolicy.UnsafeUnverified, cfg, [], new AutoRespondRoleTaskHandler());
+
+    private async Task<TckResponse> HandleInternalDeliveryTestAsync(JsonObject p, CancellationToken ct)
     {
         var scenario = p["scenario"]!.GetValue<string>();
         var bundle = OrgBundle.FromManifestJson(p["bundle"]!.ToJsonString(), ProofPolicy.UnsafeUnverified);
         var actorsMap = bundle.Spec.Actors.ToDictionary(a => a.Name, StringComparer.Ordinal);
+
+        async Task<JsonArray> PendingAsync(OrgFabricEngine engine) => new((await engine.ActorStore.LoadAllAsync(actorsMap, ct)
+            .ConfigureAwait(false)).SelectMany(e => e.PendingBatches).Select(b => (JsonNode)b.BatchId).ToArray());
 
         if (scenario == "fenced_cursor")
         {
@@ -1332,21 +1337,19 @@ public sealed class DotNetRuntimeTckAdapter : IRuntimeTckAdapter
                 [new AppendMemoryOutbox("AuditLog", "sent-A"), new EmitMessageOutbox("Receiver", "Hop", new Dictionary<string, object?> { ["id"] = "A", ["n"] = 1 })],
                 []);
             var serialized = ActorStateCodec.SerializeEntry(new("Sender", "A", state, [batch]));
-            bool omittedWhenZero = !serialized.Contains("delivered_through", StringComparison.Ordinal);
 
             await store.CommitAsync("Sender", "A", state, batch, ct).ConfigureAwait(false);
             AssertClaim(await store.TryClaimBatchAsync("Sender", "A", batch.BatchId, "owner-1", TimeSpan.FromSeconds(30), ct).ConfigureAwait(false));
             bool fencedWriteAccepted = await store.TryCheckpointBatchAsync("Sender", "A", batch.BatchId, "owner-1", 1, ct).ConfigureAwait(false);
-            bool staleWriteRejected = !await store.TryCheckpointBatchAsync("Sender", "A", batch.BatchId, "owner-stale", 2, ct).ConfigureAwait(false);
+            bool staleWriteAccepted = await store.TryCheckpointBatchAsync("Sender", "A", batch.BatchId, "owner-stale", 2, ct).ConfigureAwait(false);
             var reloaded = await store.LoadOneAsync("Sender", "A", sender, ct).ConfigureAwait(false);
-            int persistedCursor = reloaded?.PendingBatches.FirstOrDefault(b => b.BatchId == batch.BatchId)?.DeliveredThrough ?? -1;
 
             return new TckResponse(true, new JsonObject
             {
-                ["omittedWhenZero"] = omittedWhenZero,
+                ["initialBatch"] = JsonNode.Parse(serialized)!["pending_batches"]![0]!.DeepClone(),
                 ["fencedWriteAccepted"] = fencedWriteAccepted,
-                ["staleWriteRejected"] = staleWriteRejected,
-                ["persistedCursor"] = persistedCursor,
+                ["staleWriteAccepted"] = staleWriteAccepted,
+                ["persistedBatch"] = JsonNode.Parse(ActorStateCodec.SerializeEntry(reloaded!))!["pending_batches"]![0]!.DeepClone(),
             });
         }
 
@@ -1358,13 +1361,16 @@ public sealed class DotNetRuntimeTckAdapter : IRuntimeTckAdapter
                 RetryBackoffMaxMs: 100,
                 Targets: new Dictionary<string, DeliveryTargetEntry>(StringComparer.Ordinal) { ["Receiver"] = new(MaxConcurrency: 1) });
             var cfg = new OrgRuntimeConfig(new Dictionary<string, ModelTierBinding>(), new Dictionary<string, DecisionTierBinding>(), DeliveryBinding: delivery);
-            await using var engine = new OrgFabricEngine(bundle, ProofPolicy.UnsafeUnverified, cfg, [], new AutoRespondRoleTaskHandler());
+            await using var engine = CreateDeliveryEngine(bundle, cfg);
 
             var heldPermit = await engine.InternalDelivery.AcquireTargetPermitOrDeferAsync("Receiver", isInternal: false, isRetry: false, ct).ConfigureAwait(false);
+            int? cursor;
             try
             {
                 await engine.SubmitExternalAsync("c-defer", "Client", "Sender", "Start",
                     new Dictionary<string, object?> { ["id"] = "A", ["n"] = 1 }, "env-defer-1", ct).ConfigureAwait(false);
+                cursor = (await engine.ActorStore.LoadOneAsync("Sender", "A", actorsMap["Sender"], ct).ConfigureAwait(false))
+                    ?.PendingBatches.SingleOrDefault()?.DeliveredThrough;
             }
             finally
             {
@@ -1372,13 +1378,13 @@ public sealed class DotNetRuntimeTckAdapter : IRuntimeTckAdapter
             }
 
             await engine.InternalDelivery.WaitForDeferredDeliveriesAsync(TimeSpan.FromSeconds(5), ct).ConfigureAwait(false);
-            var remaining = (await engine.ActorStore.LoadAllAsync(actorsMap, ct).ConfigureAwait(false)).Sum(e => e.PendingBatches.Count);
             return new TckResponse(true, new JsonObject
             {
                 ["deferredCount"] = engine.InternalDelivery.DeferredCount,
-                ["memoryAppends"] = engine.Memory.PeekCanonical("AuditLog").Count,
+                ["cursorWhileBusy"] = cursor,
+                ["memoryAppends"] = JsonSerializer.SerializeToNode(engine.Memory.PeekCanonical("AuditLog")),
                 ["receiverHits"] = Convert.ToInt32(engine.GetActorState("Receiver", "A")?["hits"] ?? 0),
-                ["remainingPendingBatches"] = remaining,
+                ["pendingBatchIds"] = await PendingAsync(engine).ConfigureAwait(false),
             });
         }
 
@@ -1386,18 +1392,17 @@ public sealed class DotNetRuntimeTckAdapter : IRuntimeTckAdapter
         {
             var delivery = new DeliveryBindingEntry(MaxHops: 3);
             var cfg = new OrgRuntimeConfig(new Dictionary<string, ModelTierBinding>(), new Dictionary<string, DecisionTierBinding>(), DeliveryBinding: delivery);
-            await using var engine = new OrgFabricEngine(bundle, ProofPolicy.UnsafeUnverified, cfg, [], new AutoRespondRoleTaskHandler());
+            await using var engine = CreateDeliveryEngine(bundle, cfg);
 
             await engine.SubmitExternalAsync("c-hops", "Client", "Ping", "Start",
                 new Dictionary<string, object?> { ["id"] = "A", ["n"] = 1 }, "env-hops-1", ct).ConfigureAwait(false);
             await engine.InternalDelivery.WaitForDeferredDeliveriesAsync(TimeSpan.FromSeconds(5), ct).ConfigureAwait(false);
-            var remaining = (await engine.ActorStore.LoadAllAsync(actorsMap, ct).ConfigureAwait(false)).Sum(e => e.PendingBatches.Count);
             return new TckResponse(true, new JsonObject
             {
-                ["maxHopsExceeded"] = engine.InternalDelivery.MaxHopsExceededCount,
+                ["events"] = JsonSerializer.SerializeToNode(engine.FlightLog, JsonSerializerOptions.Web),
                 ["pingHits"] = Convert.ToInt32(engine.GetActorState("Ping", "A")?["hits"] ?? 0),
                 ["pongHits"] = Convert.ToInt32(engine.GetActorState("Pong", "A")?["hits"] ?? 0),
-                ["remainingPendingBatches"] = remaining,
+                ["pendingBatchIds"] = await PendingAsync(engine).ConfigureAwait(false),
             });
         }
 
@@ -1415,18 +1420,18 @@ public sealed class DotNetRuntimeTckAdapter : IRuntimeTckAdapter
                     ["Pong"] = new(MaxConcurrency: 1),
                 });
             var cfg = new OrgRuntimeConfig(new Dictionary<string, ModelTierBinding>(), new Dictionary<string, DecisionTierBinding>(), DeliveryBinding: delivery);
-            await using var engine = new OrgFabricEngine(bundle, ProofPolicy.UnsafeUnverified, cfg, [], new AutoRespondRoleTaskHandler());
+            await using var engine = CreateDeliveryEngine(bundle, cfg);
 
             var tasks = Enumerable.Range(0, 6).Select(i =>
                 engine.SubmitExternalAsync($"c-cyc-{i}", "Client", "Ping", "Start",
                     new Dictionary<string, object?> { ["id"] = "A", ["n"] = i }, $"env-cyc-{i}", ct));
             await Task.WhenAll(tasks).ConfigureAwait(false);
             await engine.InternalDelivery.WaitForDeferredDeliveriesAsync(TimeSpan.FromSeconds(10), ct).ConfigureAwait(false);
-            var remaining = (await engine.ActorStore.LoadAllAsync(actorsMap, ct).ConfigureAwait(false)).Sum(e => e.PendingBatches.Count);
             return new TckResponse(true, new JsonObject
             {
-                ["completed"] = true,
-                ["remainingPendingBatches"] = remaining,
+                ["pingHits"] = Convert.ToInt32(engine.GetActorState("Ping", "A")?["hits"] ?? 0),
+                ["pongHits"] = Convert.ToInt32(engine.GetActorState("Pong", "A")?["hits"] ?? 0),
+                ["pendingBatchIds"] = await PendingAsync(engine).ConfigureAwait(false),
             });
         }
 
@@ -1438,7 +1443,7 @@ public sealed class DotNetRuntimeTckAdapter : IRuntimeTckAdapter
                 RetryBackoffMaxMs: 100,
                 Targets: new Dictionary<string, DeliveryTargetEntry>(StringComparer.Ordinal) { ["Receiver"] = new(MaxConcurrency: 1) });
             var cfg = new OrgRuntimeConfig(new Dictionary<string, ModelTierBinding>(), new Dictionary<string, DecisionTierBinding>(), DeliveryBinding: delivery);
-            await using var engine = new OrgFabricEngine(bundle, ProofPolicy.UnsafeUnverified, cfg, [], new AutoRespondRoleTaskHandler());
+            await using var engine = CreateDeliveryEngine(bundle, cfg);
 
             var heldPermit = await engine.InternalDelivery.AcquireTargetPermitOrDeferAsync("Receiver", isInternal: false, isRetry: false, ct).ConfigureAwait(false);
             Task submitted;
@@ -1453,13 +1458,12 @@ public sealed class DotNetRuntimeTckAdapter : IRuntimeTckAdapter
             }
             await submitted.WaitAsync(TimeSpan.FromSeconds(10), ct).ConfigureAwait(false);
             await engine.InternalDelivery.WaitForDeferredDeliveriesAsync(TimeSpan.FromSeconds(5), ct).ConfigureAwait(false);
-            var remaining = (await engine.ActorStore.LoadAllAsync(actorsMap, ct).ConfigureAwait(false)).Sum(e => e.PendingBatches.Count);
             return new TckResponse(true, new JsonObject
             {
                 ["deferredCount"] = engine.InternalDelivery.DeferredCount,
-                ["memoryAppends"] = engine.Memory.PeekCanonical("AuditLog").Count,
+                ["memoryAppends"] = JsonSerializer.SerializeToNode(engine.Memory.PeekCanonical("AuditLog")),
                 ["receiverHits"] = Convert.ToInt32(engine.GetActorState("Receiver", "A")?["hits"] ?? 0),
-                ["remainingPendingBatches"] = remaining,
+                ["pendingBatchIds"] = await PendingAsync(engine).ConfigureAwait(false),
             });
         }
 
@@ -1471,24 +1475,23 @@ public sealed class DotNetRuntimeTckAdapter : IRuntimeTckAdapter
                 RetryBackoffMaxMs: 100,
                 Targets: new Dictionary<string, DeliveryTargetEntry>(StringComparer.Ordinal) { ["Relayer"] = new(MaxConcurrency: 1) });
             var cfg = new OrgRuntimeConfig(new Dictionary<string, ModelTierBinding>(), new Dictionary<string, DecisionTierBinding>(), DeliveryBinding: delivery);
-            await using var engine = new OrgFabricEngine(bundle, ProofPolicy.UnsafeUnverified, cfg, [], new AutoRespondRoleTaskHandler());
+            await using var engine = CreateDeliveryEngine(bundle, cfg);
 
-            int appendsWhileBusy;
+            JsonNode? appendsWhileBusy;
             using (await engine.InternalDelivery.AcquireTargetPermitOrDeferAsync("Relayer", isInternal: false, isRetry: false, ct).ConfigureAwait(false))
             {
                 await engine.SubmitExternalAsync("c-busy", "Client", "Front", "Relay", new Dictionary<string, object?> { ["id"] = "A" }, "env-busy-1", ct)
                     .WaitAsync(TimeSpan.FromSeconds(10), ct).ConfigureAwait(false);
-                appendsWhileBusy = engine.Memory.PeekCanonical("AuditLog").Count;
+                appendsWhileBusy = JsonSerializer.SerializeToNode(engine.Memory.PeekCanonical("AuditLog"));
             }
             await engine.InternalDelivery.WaitForDeferredDeliveriesAsync(TimeSpan.FromSeconds(5), ct).ConfigureAwait(false);
-            var remaining = (await engine.ActorStore.LoadAllAsync(actorsMap, ct).ConfigureAwait(false)).Sum(e => e.PendingBatches.Count);
             return new TckResponse(true, new JsonObject
             {
                 ["deferredCount"] = engine.InternalDelivery.DeferredCount,
                 ["memoryAppendsWhileBusy"] = appendsWhileBusy,
-                ["memoryAppends"] = engine.Memory.PeekCanonical("AuditLog").Count,
+                ["memoryAppends"] = JsonSerializer.SerializeToNode(engine.Memory.PeekCanonical("AuditLog")),
                 ["receiverHits"] = Convert.ToInt32(engine.GetActorState("Receiver", "A")?["hits"] ?? 0),
-                ["remainingPendingBatches"] = remaining,
+                ["pendingBatchIds"] = await PendingAsync(engine).ConfigureAwait(false),
             });
         }
 
@@ -1497,13 +1500,12 @@ public sealed class DotNetRuntimeTckAdapter : IRuntimeTckAdapter
             var time = new AdjustableTime();
             var store = new InMemoryActorStateStore();
             var answers = p["answers"]!.AsArray().Select(a => a!.GetValue<int>()).ToArray();
-            var ledger = new FailingLedger(answers);
+            var ledger = new FailingLedger(answers, time);
             var cfg = new OrgRuntimeConfig(new Dictionary<string, ModelTierBinding>(), new Dictionary<string, DecisionTierBinding>());
-            OrgFabricEngine Start() => new(bundle, ProofPolicy.UnsafeUnverified, cfg, [ledger], new AutoRespondRoleTaskHandler(),
-                actorStateStore: store, timeProvider: time) { OnErrorLog = _ => { } };
+            OrgFabricEngine Start() => CreateRetryEngine(bundle, cfg, ledger, store, time);
             var engine = Start();
-            var warnings = 0;
-            void CountWarnings() => warnings += engine.FlightLog.Count(e => e.EventKind == "OUTBOX_BATCH_RETRYING");
+            var warnings = new List<FlightEvent>();
+            void RecordWarnings() => warnings.AddRange(engine.FlightLog.Where(e => e.EventKind == "OUTBOX_BATCH_RETRYING"));
             try
             {
                 try
@@ -1516,11 +1518,11 @@ public sealed class DotNetRuntimeTckAdapter : IRuntimeTckAdapter
                 var steps = new JsonArray();
                 async Task ReportAsync(string? change = null)
                 {
-                    var batch = (await store.LoadAllAsync(actorsMap, ct).ConfigureAwait(false)).SelectMany(e => e.PendingBatches).FirstOrDefault();
+                    var batch = (await store.LoadAllAsync(actorsMap, ct).ConfigureAwait(false)).SelectMany(e => e.PendingBatches).SingleOrDefault();
                     steps.Add(new JsonObject
                     {
-                        ["calls"] = ledger.Keys.Count,
-                        ["pending"] = batch is not null,
+                        ["toolCalls"] = ledger.DrainCalls(),
+                        ["batchId"] = batch?.BatchId,
                         ["dead"] = batch?.Dead ?? false,
                         ["attempts"] = batch?.Attempts ?? 0,
                         ["deliveredThrough"] = batch?.DeliveredThrough ?? 0,
@@ -1536,7 +1538,7 @@ public sealed class DotNetRuntimeTckAdapter : IRuntimeTckAdapter
                     time.Advance(step!["advanceSec"]?.GetValue<double>() ?? 0);
                     if (step["restart"]?.GetValue<bool>() == true)
                     {
-                        CountWarnings();
+                        RecordWarnings();
                         await engine.DisposeAsync().ConfigureAwait(false);
                         engine = Start();
                     }
@@ -1560,12 +1562,11 @@ public sealed class DotNetRuntimeTckAdapter : IRuntimeTckAdapter
                     }
                     await ReportAsync(change).ConfigureAwait(false);
                 }
-                CountWarnings();
+                RecordWarnings();
                 return new TckResponse(true, new JsonObject
                 {
                     ["steps"] = steps,
-                    ["distinctKeys"] = ledger.Keys.Distinct(StringComparer.Ordinal).Count(),
-                    ["warnings"] = warnings
+                    ["warnings"] = JsonSerializer.SerializeToNode(warnings, JsonSerializerOptions.Web)
                 });
             }
             finally { await engine.DisposeAsync().ConfigureAwait(false); }
@@ -1574,15 +1575,14 @@ public sealed class DotNetRuntimeTckAdapter : IRuntimeTckAdapter
         if (scenario == "hops_after_role_answer")
         {
             var cfg = new OrgRuntimeConfig(new Dictionary<string, ModelTierBinding>(), new Dictionary<string, DecisionTierBinding>(), DeliveryBinding: new DeliveryBindingEntry(MaxHops: 2));
-            await using var engine = new OrgFabricEngine(bundle, ProofPolicy.UnsafeUnverified, cfg, [], new AutoRespondRoleTaskHandler());
+            await using var engine = CreateDeliveryEngine(bundle, cfg);
 
             await engine.SubmitExternalAsync("c-answer", "Client", "Front", "Review", new Dictionary<string, object?> { ["id"] = "A" }, "env-answer-1", ct).ConfigureAwait(false);
-            var remaining = (await engine.ActorStore.LoadAllAsync(actorsMap, ct).ConfigureAwait(false)).Sum(e => e.PendingBatches.Count);
             return new TckResponse(true, new JsonObject
             {
-                ["maxHopsExceeded"] = engine.InternalDelivery.MaxHopsExceededCount,
+                ["events"] = JsonSerializer.SerializeToNode(engine.FlightLog, JsonSerializerOptions.Web),
                 ["rounds"] = Convert.ToInt32(engine.GetActorState("Front", "A")?["rounds"] ?? 0),
-                ["remainingPendingBatches"] = remaining,
+                ["pendingBatchIds"] = await PendingAsync(engine).ConfigureAwait(false),
             });
         }
 
@@ -1596,7 +1596,7 @@ public sealed class DotNetRuntimeTckAdapter : IRuntimeTckAdapter
 
     private static JsonNode SerializeOutbox(OutboxEffect eff) => eff switch
     {
-        InvokeIrreversibleToolOutbox irr => new JsonObject { ["kind"] = "irreversible_tool", ["tool"] = irr.ToolName, ["op"] = irr.OpName, ["idempotencyKey"] = irr.IdempotencyKey },
+        InvokeIrreversibleToolOutbox irr => new JsonObject { ["kind"] = "irreversible_tool", ["tool"] = irr.ToolName, ["op"] = irr.OpName, ["idempotencyKey"] = irr.IdempotencyKey, ["args"] = JsonSerializer.SerializeToNode(irr.NamedArgs) },
         EmitMessageOutbox em => new JsonObject { ["kind"] = "emit", ["target"] = em.Target, ["msgType"] = em.MsgType },
         RoleTaskOutbox rt => new JsonObject { ["kind"] = "assign_role_task", ["role"] = rt.RoleName, ["task"] = rt.TaskName, ["boundHash"] = rt.BoundHash },
         AppendMemoryOutbox am => new JsonObject { ["kind"] = "append_memory", ["memory"] = am.MemoryName, ["entry"] = am.Entry },

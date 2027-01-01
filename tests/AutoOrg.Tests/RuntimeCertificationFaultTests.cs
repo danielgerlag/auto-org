@@ -1,5 +1,8 @@
 using System.Text.Json.Nodes;
 using AutoOrg.Cli;
+using AutoOrg.Core;
+using AutoOrg.Runtime;
+using AutoOrg.Runtime.Maf;
 using AutoOrg.Verify;
 
 namespace AutoOrg.Tests;
@@ -130,17 +133,16 @@ public sealed class RuntimeCertificationFaultTests
     [InlineData("lost-key", "2.5", "Expected distinct keys")]
     [InlineData("skip-dedup", "2.6", "committed")]
     [InlineData("wrong-postcondition", "2.7", "EVAL_ERROR")]
-    [InlineData("stale-grants", "3.3", "revokedReadDenied")]
+    [InlineData("stale-grants", "3.3", "revokedRead")]
     [InlineData("lost-recovery-key", "4.1", "matchCall=False")]
-    [InlineData("allow-write", "5.3", "unauthorizedWriteDenied")]
+    [InlineData("allow-write", "5.3", "sharedWrite")]
     [InlineData("wrong-egress", "6.6", "UNKNOWN_SANDBOX_PROFILE")]
     [InlineData("unsigned-ingress", "7.1", "INVALID_SIGNATURE")]
     [InlineData("unsigned-role", "7.3", "INVALID_SIGNATURE")]
-    [InlineData("ignore-budget", "10.1", "breached")]
+    [InlineData("lost-answer", "10.1", "outputs=[]")]
+    [InlineData("extra-answer", "10.1", "unexpected-answer")]
     [InlineData("wrong-schema", "12.3", "UNKNOWN_TARGET")]
     [InlineData("wrong-backoff", "13.1", "DELIVERY_WINDOW")]
-    [InlineData("ignore-hops", "13.4", "maxHopsExceeded")]
-    [InlineData("endless-window", "13.12", "dead")]
     [InlineData("wrong-jail", "14.2", "NOT_FOUND")]
     public async Task One_fault_fails_only_the_matching_check(string fault, string check, string evidence)
     {
@@ -151,6 +153,74 @@ public sealed class RuntimeCertificationFaultTests
         var failed = Assert.Single(Assert.Single(report.Suites).Checks, c => !c.Passed);
         Assert.Equal(check, failed.Id);
         Assert.Contains(evidence, failed.Detail);
+    }
+
+    [Theory]
+    [InlineData("stale-law", "3", "3.1", "ACTOR_DEDUP")]
+    [InlineData("live-shadow", "8", "8.1", "SH-1")]
+    [InlineData("drop-tunables", "8", "8.1,8.2,8.3", "SH-1")]
+    [InlineData("drop-key", "11", "11.7", "key=")]
+    public async Task Engine_faults_change_the_observed_effects(string fault, string suite, string ids, string evidence)
+    {
+        await using var adapter = new FaultyHost(fault);
+        await CheckHostAsync(adapter, suite, ids, evidence);
+    }
+
+    [PythonLangGraphVenvFact]
+    public async Task LangGraph_host_faults_change_the_observed_effects()
+    {
+        var script = Path.GetFullPath(Path.Combine(AppContext.BaseDirectory, "..", "..", "..", "tck_host_fault.py"));
+        foreach (var (fault, suite, ids, evidence) in new[]
+        {
+            ("stale-law", "3", "3.1", "ACTOR_DEDUP"),
+            ("live-shadow", "8", "8.1", "SH-1"),
+            ("drop-tunables", "8", "8.1,8.2,8.3", "SH-1")
+        })
+        {
+            await using var adapter = new StdioRuntimeTckAdapter($"\"{PythonLangGraphVenvFactAttribute.PythonPath}\" \"{script}\" {fault}");
+            await CheckHostAsync(adapter, suite, ids, evidence);
+        }
+    }
+
+    private static async Task CheckHostAsync(IRuntimeTckAdapter adapter, string suite, string ids, string evidence)
+    {
+        var report = await RuntimeCertificationHarness.RunAsync(adapter, suite);
+        Assert.Equal(0, report.NotRunChecks);
+        var failures = Assert.Single(report.Suites).Checks.Where(c => !c.Passed).ToArray();
+        Assert.Equal(ids.Split(','), failures.Select(c => c.Id));
+        Assert.Contains(evidence, failures[0].Detail);
+    }
+
+    private sealed class FaultyHost(string fault) : DotNetRuntimeTckAdapter
+    {
+        internal override void Swap(OrgFabricEngine engine, OrgBundle next)
+        {
+            if (fault != "stale-law" || engine.ActiveBundle.ContractSha256 != next.ContractSha256)
+                base.Swap(engine, next);
+        }
+
+        internal override IOrgToolAdapter BindAuditTool(IOrgToolAdapter tool) => new WithoutKey(tool);
+
+        internal override async Task<IReadOnlyList<ShadowComparisonRecord>> RunShadowAsync(
+            OrgBundle bundle, OrgRuntimeConfig cfg, IOrgToolAdapter[] tools, JsonArray envelopes, CancellationToken ct)
+        {
+            if (fault == "drop-tunables") cfg = cfg with { TunableOverrides = null };
+            var records = await base.RunShadowAsync(bundle, cfg, tools, envelopes, ct);
+            if (fault == "live-shadow" && cfg.TunableOverrides is not null)
+            {
+                // Miswire the candidate as another live engine on the same external adapters.
+                var candidate = OrgRuntimeConfig.FromBindingsFile(cfg.ShadowBinding!.TunablesFile!, bundle.Spec);
+                await base.RunShadowAsync(bundle, candidate, tools, envelopes, ct);
+            }
+            return records;
+        }
+    }
+
+    private sealed class WithoutKey(IOrgToolAdapter inner) : IOrgToolAdapter
+    {
+        public string ToolName => inner.ToolName;
+        public Task<object?> InvokeAsync(string opName, OrgCallContext ctx, IReadOnlyDictionary<string, object?> args, CancellationToken ct = default)
+            => inner.InvokeAsync(opName, ctx with { IdempotencyKey = null }, args, ct);
     }
 
     private sealed class BrokenAdapter(string fault) : IRuntimeTckAdapter
@@ -171,13 +241,13 @@ public sealed class RuntimeCertificationFaultTests
                     result!["outbox"] = "not an array";
                     break;
                 case "malformed-remaining" when op == "recover_outbox":
-                    result!["remainingPendingOutboxCount"] = "not a number";
+                    result!["replayEvents"] = "not an array";
                     break;
                 case "malformed-quarantine" when op == "memory_test":
-                    result!["quarantineVerified"] = "not a boolean";
+                    result!["reopened"] = "not a snapshot";
                     break;
                 case "malformed-divergence" when op == "shadow_turn":
-                    result!["divergedCount"] = "not a number";
+                    result!["records"] = "not an array";
                     break;
                 case "malformed-edges" when op == "build_topology":
                     result!["edges"] = "not an array";
@@ -194,32 +264,32 @@ public sealed class RuntimeCertificationFaultTests
                     result["errorCode"] = "EVAL_ERROR";
                     break;
                 case "stale-grants" when op == "memory_upgrade_test" && p["policy"]?.ToString() == "migrate_in_place":
-                    result!["revokedReadDenied"] = false;
+                    result!["revokedRead"] = null;
                     break;
                 case "lost-recovery-key" when op == "recover_outbox":
                     result!["toolCalls"]![0]!["idempotencyKey"] = "lost";
                     break;
                 case "allow-write" when op == "memory_test":
-                    result!["unauthorizedWriteDenied"] = false;
+                    result!["sharedWrite"] = null;
                     break;
                 case "wrong-egress" when r.Rejected("SANDBOX_EGRESS"):
                     return r with { ErrorCode = "UNKNOWN_SANDBOX_PROFILE" };
                 case "unsigned-ingress" when r.Rejected("INVALID_SIGNATURE") && p["mode"]?.ToString() == "ingress":
                 case "unsigned-role" when r.Rejected("INVALID_SIGNATURE") && p["mode"]?.ToString() == "role_task":
                     return new(true, new JsonObject { ["valid"] = true });
-                case "ignore-budget" when op == "budget_test":
-                    result!["breached"] = false;
+                case "lost-answer" when op == "budget_test":
+                    result!["outputs"]!.AsArray().Clear();
+                    break;
+                case "extra-answer" when op == "budget_test":
+                    var outputs = result!["outputs"]!.AsArray();
+                    var extra = outputs[0]!.DeepClone();
+                    extra["envelopeId"] = "unexpected-answer";
+                    outputs.Add(extra);
                     break;
                 case "wrong-schema" when r.Rejected("UNKNOWN_INBOX_SCHEMA"):
                     return r with { ErrorCode = "UNKNOWN_TARGET" };
                 case "wrong-backoff" when r.Rejected("DELIVERY_BACKOFF"):
                     return r with { ErrorCode = "DELIVERY_WINDOW" };
-                case "ignore-hops" when p["scenario"]?.ToString() == "max_hops_cycle":
-                    result!["maxHopsExceeded"] = 0L;
-                    break;
-                case "endless-window" when p["answers"] is JsonArray { Count: 400 }:
-                    result!["steps"]![1]!["dead"] = false;
-                    break;
                 case "wrong-jail" when (result?["errorCode"]?.ToString() == "PATH_JAIL_VIOLATION"):
                     result["errorCode"] = "NOT_FOUND";
                     break;

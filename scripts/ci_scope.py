@@ -71,8 +71,9 @@ RULES = (
     (("src/python/autoorg-core/autoorg_core/atomic_files.py",), {"python", "persistence", "dotnet", "snippets", "desktop"}),
     (("tests/AutoOrg.Tests/FileInUseTests.cs",), {"dotnet", "desktop"}),
     (("src/python/autoorg-core/tests/*", "src/langgraph/tests/*"), {"python"}),
-    (("src/python/autoorg-core/*",), {"python", "persistence", "dotnet", "snippets"}),
-    (("src/langgraph/*",), {"python", "persistence", "snippets"}),
+    # The .NET certification fault suite also drives the Python engine over stdio.
+    (("src/python/autoorg-core/*", "src/langgraph/*"), {"python", "persistence", "dotnet", "snippets"}),
+    (("tests/AutoOrg.Tests/tck_*fault.py",), {"dotnet"}),
     (("tests/AutoOrg.Tests/OrleansProviderTests.cs",), {"dotnet", "orleans"}),
     (("tests/AutoOrg.Tests/Persistence*Tests.cs",), {"dotnet", "persistence"}),
     (("tests/AutoOrg.Tests/IngressInboxTests*.cs",),

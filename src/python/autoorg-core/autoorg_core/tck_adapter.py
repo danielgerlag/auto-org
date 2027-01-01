@@ -1,5 +1,5 @@
 """
-Reusable Python JSON-lines stdio TCK adapter (`aorg-tck/2.0`) for `aorg certify --adapter "..."`.
+Reusable Python JSON-lines stdio TCK adapter (`aorg-tck/3.0`) for `aorg certify --adapter "..."`.
 
 Any Python runtime built on `autoorg-core` (LangGraph, Google ADK, CrewAI, custom) can certify itself
 in 3 lines of Python by calling `run_stdio_tck_adapter(runtime_name="my-runtime", engine_factory=...)`.
@@ -20,7 +20,7 @@ from .bundle import OrgBundleIntegrityError, ProofPolicy, verify_bundle_integrit
 from .effects import decode_effect_ledger
 from .ingress import SignedRoleTaskVerifier
 from .kernel import ActorInstanceState, OrgAclDeniedError, OrgEnvelope, PythonOrgStepKernel
-from .memory_backends import MemoryAccessDeniedError, ScopedMemoryBroker
+from .memory_backends import MemoryAccessDeniedError
 from .visualizer import build_topology
 
 
@@ -89,6 +89,10 @@ def _serialize_envelope(e: OrgEnvelope) -> dict[str, Any]:
     return out
 
 
+def _fields(fields: dict[str, Any]) -> dict[str, Any]:
+    return {k: sorted(v) if isinstance(v, set) else v for k, v in fields.items()}
+
+
 def _serialize_state(st: ActorInstanceState) -> dict[str, Any]:
     return {
         "fields": {k: ({"__set__": sorted(v)} if isinstance(v, set) else v) for k, v in st.fields.items()},
@@ -126,7 +130,7 @@ def _deserialize_state(raw: dict[str, Any]) -> ActorInstanceState:
 def _format_outbox_item(ob: dict[str, Any]) -> dict[str, Any]:
     k = ob["kind"]
     if k == "irreversible_tool":
-        return {"kind": k, "tool": ob["tool"], "op": ob["op"], "idempotencyKey": ob["idempotency_key"]}
+        return {"kind": k, "tool": ob["tool"], "op": ob["op"], "idempotencyKey": ob["idempotency_key"], "args": ob["args"]}
     if k == "emit":
         return {"kind": k, "target": ob["target"], "msgType": ob["msg_type"]}
     if k == "assign_role_task":
@@ -158,7 +162,7 @@ def handle_tck_request(
     if op == "hello":
         return {
             "runtime": runtime_name,
-            "protocolVersion": "2.0",
+            "protocolVersion": "3.0",
             "capabilities": ["bundle", "kernel", "hot_swap", "crash_recovery", "memory", "bindings", "crypto", "shadow", "topology", "budget", "migration", "actor_features", "ingress_inbox", "internal_delivery", "sandboxes", "runtime_events"],
         }
 
@@ -221,7 +225,7 @@ def handle_tck_request(
         ledger_calls: list[dict[str, Any]] = []
 
         def ledger_tool(op_name: str, ctx: dict[str, Any], args: dict[str, Any]) -> str:
-            ledger_calls.append({"op": op_name, "args": args})
+            ledger_calls.append({"tool": "LedgerApi", "op": op_name, "args": args, "idempotencyKey": ctx.get("idempotency_key")})
             return "ok"
 
         with engine_factory(
@@ -242,16 +246,13 @@ def handle_tck_request(
                 envelope_id=pre["envelopeId"],
             )
             eng.hot_swap_bundle(next_bundle)
-            live_state = eng.actor_states.get(pre["target"], {}).get(pre["correlationId"])
-            state_preserved = (
-                live_state is not None
-                and bool(live_state.fields.get("ready"))
-                and pre["envelopeId"] in live_state.processed_envelope_ids
-            )
-            post_calls = 0
+            state = _fields(eng.get_actor_state(pre["target"], pre["correlationId"]) or {})
+            before = len(eng.flight_log)
+            eng.submit_external(pre["correlationId"], pre["sender"], pre["target"], pre["msgType"],
+                                pre.get("payload") or {}, envelope_id=pre["envelopeId"])
+            replay = eng.flight_log[before:]
             post = p.get("postSwapEnvelope")
             if post is not None:
-                before = len(ledger_calls)
                 eng.submit_external(
                     post["correlationId"],
                     post["sender"],
@@ -260,8 +261,7 @@ def handle_tck_request(
                     post.get("payload") or {},
                     envelope_id=post["envelopeId"],
                 )
-                post_calls = len(ledger_calls) - before
-            return {"swapped": True, "statePreserved": state_preserved, "postSwapToolCalls": post_calls}
+            return {"lawSha256": eng.bundle["lawSha256"], "state": state, "replayEvents": replay, "toolCalls": ledger_calls}
 
     if op == "recover_outbox":
         if engine_factory is None:
@@ -270,65 +270,39 @@ def handle_tck_request(
         bpath = Path(p["bindingsPath"])
         calls: list[dict[str, Any]] = []
 
-        def ledger_tool(op_name: str, ctx: dict[str, Any], args: dict[str, Any]) -> str:
-            calls.append({"tool": "LedgerApi", "op": op_name, "idempotencyKey": ctx.get("idempotency_key") or ""})
-            return "ok"
+        def start_recovery(log: list[dict[str, Any]]) -> Any:
+            def record(name: str) -> Callable[..., str]:
+                def invoke(op_name: str, ctx: dict[str, Any], args: dict[str, Any]) -> str:
+                    log.append({"tool": name, "op": op_name, "idempotencyKey": ctx.get("idempotency_key"), "args": dict(args)})
+                    return "ok"
+                return invoke
 
-        with engine_factory(
-            bundle,
-            bpath,
-            tools={"LedgerApi": ledger_tool, "LookupApi": lambda op_, ctx, args: "ok"},
-            externs={"clamp_bonus": lambda args: max(0, int(args["amount"]))},
-            role_task_handler=lambda req: {"timed_out": False, "response": {"approved": True}, "principal": "tck", "reason": "ok"},
-        ) as eng:
+            return engine_factory(
+                bundle, bpath, tools={name: record(name) for name in ("LedgerApi", "LookupApi")},
+                externs={"clamp_bonus": lambda args: max(0, int(args["amount"]))},
+                role_task_handler=lambda req: {"timed_out": False, "response": {"approved": True}, "principal": "tck", "reason": "ok"},
+            )
+
+        with start_recovery(calls) as eng:
             recovered = eng.recover_pending_outboxes()
-            remaining = sum(len(b["effects"]) + len(b["replay_envelopes"]) for e in eng.actor_store.load_all() for b in e.pending_batches)
+            pending_ids = [b["batch_id"] for e in eng.actor_store.load_all() for b in e.pending_batches]
+        restart_calls: list[dict[str, Any]] = []
+        with start_recovery(restart_calls) as eng:
+            again = eng.recover_pending_outboxes()
+            eng.submit_external("REC-1", "Client", "GateActor", "ContextReady", {"req_id": "REC-1"}, envelope_id="env-precrash-1")
             return {
                 "recoveredCount": recovered,
                 "toolCalls": calls,
-                "remainingPendingOutboxCount": remaining,
+                "restartRecoveredCount": again,
+                "restartToolCalls": restart_calls,
+                "replayEvents": list(eng.flight_log),
+                "pendingBatchIds": pending_ids,
             }
 
     if op == "memory_test":
-        bundle = p["bundle"]
-        bpath = Path(p["bindingsPath"])
-        bindings = load_bindings(bpath)
-        broker = ScopedMemoryBroker(bundle, bindings.memories, base_dir=bpath.parent)
-        broker.seed_canonical("SharedPlaybook", "canon-1")
-        broker.propose("GateActor", [{"groupName": "OpsFull", "attenuatedPerms": None}], "SharedPlaybook", "prop-a")
-        broker.propose("GateActor", [{"groupName": "OpsFull", "attenuatedPerms": None}], "SharedPlaybook", "prop-b")
-
-        propose_quarantined = len(broker.peek_canonical("SharedPlaybook")) == 1 and len(broker.peek_staged("SharedPlaybook")) == 2
-        reloaded = ScopedMemoryBroker(bundle, bindings.memories, base_dir=bpath.parent)
-        quarantine_verified = len(reloaded.peek_staged("SharedPlaybook")) == 2
-
-        broker.curate_staged_at_index("SharedPlaybook", 0, promote=True)
-        selective_ok = (
-            any("prop-a" in e for e in broker.peek_canonical("SharedPlaybook"))
-            and len(broker.peek_staged("SharedPlaybook")) == 1
-            and broker.peek_staged("SharedPlaybook")[0][1] == "prop-b"
-        )
-
-        unauth_denied = False
-        try:
-            broker.write_canonical("WorkerAgent", [{"groupName": "OpsReadOnly", "attenuatedPerms": None}], "SharedPlaybook", None, "evil")
-        except MemoryAccessDeniedError:
-            unauth_denied = True
-
-        priv_isolated = False
-        broker.write_private("WorkerAgent", "WorkerAgent", "scratch", "k", "secret")
-        try:
-            broker.read_private("OtherAgent", "WorkerAgent", "scratch")
-        except MemoryAccessDeniedError:
-            priv_isolated = True
-
-        return {
-            "proposeQuarantined": propose_quarantined,
-            "quarantineVerified": quarantine_verified,
-            "selectiveCurateOk": selective_ok,
-            "unauthorizedWriteDenied": unauth_denied,
-            "privateMemoryIsolated": priv_isolated,
-        }
+        if engine_factory is None:
+            raise RuntimeError("memory_test requires an engine_factory")
+        return _memory_test(p, engine_factory)
 
     if op == "validate_bindings":
         bundle = p["bundle"]
@@ -390,14 +364,18 @@ def handle_tck_request(
         bpath = Path(p["bindingsPath"])
         calls: list[dict[str, Any]] = []
 
-        def ledger_tool(op_name: str, ctx: dict[str, Any], args: dict[str, Any]) -> str:
-            calls.append({"op": op_name, "args": args})
-            return "ok"
+        lookups: list[dict[str, Any]] = []
+
+        def capture(name, sink):
+            def invoke(op_name, ctx, args):
+                sink.append({"tool": name, "op": op_name, "args": args, "idempotencyKey": ctx.get("idempotency_key")})
+                return "ok"
+            return invoke
 
         with engine_factory(
             bundle,
             bpath,
-            tools={"LedgerApi": ledger_tool, "LookupApi": lambda op_, ctx, args: "ok"},
+            tools={"LedgerApi": capture("LedgerApi", calls), "LookupApi": capture("LookupApi", lookups)},
             externs={"clamp_bonus": lambda args: max(0, int(args["amount"]))},
             role_task_handler=lambda req: {"timed_out": False, "response": {"approved": True}, "principal": "tck", "reason": "ok"},
         ) as eng:
@@ -410,25 +388,11 @@ def handle_tck_request(
                     eo.get("payload") or {},
                     envelope_id=eo["envelopeId"],
                 )
-            diverged = sum(1 for r in (eng.shadow_runner.records if eng.shadow_runner else []) if r["Diverged"])
-            return {"primaryToolCalls": len(calls), "divergedCount": diverged}
+            return {"toolCalls": calls, "lookupCalls": lookups,
+                    "records": eng.shadow_runner.records if eng.shadow_runner else []}
 
     if op == "build_topology":
         return build_topology(p["bundle"])
-
-    if op == "budget_test":
-        from .budget import CorrelationBudgetTracker
-        bundle = p["bundle"]
-        bindings = load_bindings(Path(p["bindingsPath"]))
-        tracker = CorrelationBudgetTracker((bundle.get("ir") or {}).get("budgetDecls"), bindings)
-        tracker.record_tool_call("corr-budget-1", "LedgerApi")
-        snap = tracker.get_snapshot("corr-budget-1")
-        return {
-            "breached": snap.breached,
-            "totalUsd": snap.total_usd,
-            "onExceededAction": snap.on_exceeded_action or "",
-            "escalateRole": snap.escalate_role or "",
-        }
 
     if op == "migrate_test":
         if engine_factory is None:
@@ -449,19 +413,13 @@ def handle_tck_request(
             eng.upgrade_bundle(b2, policy=policy)
             if policy == "migrate_in_place":
                 st = eng.actor_states["GateActor"]["R1"].fields
-                return {
-                    "migratedAmount": int(st.get("migrated_amount", -1)),
-                    "tierLabel": str(st.get("tier_label", "")),
-                }
+                return {"R1": _fields(st)}
             else:
                 eng.submit_external("R2", "Client", "GateActor", "ContextReady", {"req_id": "R2"}, envelope_id="env-r2-ctx")
                 eng.submit_external("R2", "Client", "GateActor", "WorkItem", {"req_id": "R2", "amount": 450, "score": 0.75, "flags": ""}, envelope_id="env-r2-work")
                 st1 = eng.actor_states["GateActor"]["R1"].fields
                 st2 = eng.actor_states["GateActor"]["R2"].fields
-                return {
-                    "oldKeyRetainedV1Schema": "settled_amount" in st1 and "migrated_amount" not in st1,
-                    "newKeyUsedV2Schema": int(st2.get("migrated_amount", -1)) == 450,
-                }
+                return {"R1": _fields(st1), "R2": _fields(st2)}
 
     if op == "memory_upgrade_test":
         if engine_factory is None:
@@ -471,7 +429,9 @@ def handle_tck_request(
         with engine_factory(
             p["bundle"],
             Path(p["bindingsPath"]),
-            tools={"LedgerApi": lambda op_, ctx, args: calls.append(op_) or "ok", "LookupApi": lambda op_, ctx, args: "ok"},
+            tools={"LedgerApi": lambda op_, ctx, args: calls.append({
+                "tool": "LedgerApi", "op": op_, "args": args, "idempotencyKey": ctx.get("idempotency_key")
+            }) or "ok", "LookupApi": lambda op_, ctx, args: "ok"},
             externs={"clamp_bonus": lambda args: max(0, int(args["amount"]))},
         ) as eng:
             def ready(key: str) -> None:
@@ -486,32 +446,31 @@ def handle_tck_request(
             ready("R1")
             work("R1")
             ready("R2")
-            appends_before, calls_before = len(memory.peek_canonical("AuditTrail")), len(calls)
+            appends_before, calls_before = memory.peek_canonical("AuditTrail"), list(calls)
 
             eng.upgrade_bundle(p["nextBundle"], policy=p["policy"])
 
             # R2 started before the upgrade, so a drain keeps it on the old law. R3 is new.
             ready("R3")
+            denied_keys = []
             for key in ("R2", "R3"):
                 try:
                     work(key)
                 except MemoryAccessDeniedError:
-                    pass
+                    denied_keys.append(key)
 
-            read_denied = False
-            try:
-                memory.read_canonical("WorkerAgent", worker_groups, "SharedPlaybook")
-            except MemoryAccessDeniedError:
-                read_denied = True
+            revoked_read = _observe_access(lambda: memory.read_canonical("WorkerAgent", worker_groups, "SharedPlaybook"))
             memory.write_canonical("WorkerAgent", worker_groups, "FieldNotes", "k", "v")
             return {
                 "appendsBefore": appends_before,
-                "appendsAfter": len(memory.peek_canonical("AuditTrail")),
-                "deadBatches": sum(bool(b.get("dead")) for e in eng.actor_store.load_all() for b in e.pending_batches),
-                "toolCallsAfterDenial": len(calls) - calls_before,
-                "revokedReadDenied": read_denied,
-                "retainedEntry": memory.peek_canonical("SharedPlaybook") == ["canon-1"],
-                "addedStoreWritable": len(memory.read_canonical("WorkerAgent", worker_groups, "FieldNotes")) == 1,
+                "appendsAfter": memory.peek_canonical("AuditTrail"),
+                "callsBefore": calls_before,
+                "callsAfter": calls,
+                "deniedKeys": denied_keys,
+                "deadKeys": sorted(e.key for e in eng.actor_store.load_all() for b in e.pending_batches if b.get("dead")),
+                "revokedRead": revoked_read,
+                "retained": memory.peek_canonical("SharedPlaybook"),
+                "fieldNotes": memory.read_canonical("WorkerAgent", worker_groups, "FieldNotes"),
             }
 
     if op == "actor_features_test":
@@ -566,16 +525,14 @@ def handle_tck_request(
                 completion_order.append(tag)
             return f"ok:{tag}"
 
-        audit_calls: list[tuple[str, dict[str, Any]]] = []
+        audit_calls: list[dict[str, Any]] = []
 
         def echo_audit(op_name: str, ctx: dict[str, Any], args: dict[str, Any]) -> str:
-            audit_calls.append((ctx["idempotency_key"], args))
+            audit_calls.append({"tool": "EchoAudit", "op": op_name, "idempotencyKey": ctx.get("idempotency_key"), "args": args})
             return "ok"
 
         tools = {"SlowApi": slow_api, "EchoAudit": echo_audit}
         stateless_val = -1
-        reentrant_completed = -1
-        reentrant_dedup = False
         paused_at = time.time()
 
         def clock() -> float:
@@ -614,10 +571,8 @@ def handle_tck_request(
                 raise slow_exc[0]
 
             w1 = eng.get_actor_state("ConcurrentAcc", "W1") or {}
-            reentrant_completed = int(w1.get("completed", -1))
             eng.submit_external("W1-fast", "Client", "ConcurrentAcc", "CheckWork", {"work_id": "W1", "tag": "fast"}, envelope_id="env-w-fast")
             w1_after = eng.get_actor_state("ConcurrentAcc", "W1") or {}
-            reentrant_dedup = int(w1_after.get("completed", -1)) == 2
 
             for payload in p["fanIn"]:
                 eng.submit_external(f"forward-{payload['src']}", "Client", "Producer", "Forward", payload, envelope_id="first")
@@ -626,20 +581,20 @@ def handle_tck_request(
             def increment(eid: str, amount: int) -> None:
                 eng.submit_external(eid, "Client", "Sink", "Increment", {"sink": "S", "amount": amount}, envelope_id=eid)
 
-            rejected_ints = 0
+            rejected_ints = []
             for amount in p["invalidInts"]:
                 try:
                     increment(f"invalid-{amount}", amount)
                 except OrgValueTypeError as exc:
                     if (exc.msg_type, exc.field) != ("Increment", "amount"):
                         raise
-                    rejected_ints += 1
+                    rejected_ints.append(amount)
             after_invalid = eng.get_actor_state("Sink", "S")
-            overflow_raised = False
+            overflow_error = None
             try:
                 increment("overflow", p["overflow"])
             except OrgContractViolationError:
-                overflow_raised = True
+                overflow_error = "CONTRACT_VIOLATION"
             overflow_codes = [
                 e["detail"].partition(":")[0] for e in eng.flight_log
                 if e["correlationId"] == "overflow" and e["principal"] == "Sink[S]"
@@ -690,18 +645,17 @@ def handle_tck_request(
             rescheduled_timer_hits = restarted.get_actor_state("WatchActor", "TK3")["timer_hits"]
 
         return {
-            "statelessPersisted": "StatelessEcho" in written_actors,
+            "writtenActors": sorted(written_actors),
             "statelessOutputVal": stateless_val,
-            "statelessIdempotencyKey": audit_calls[0][0] if len(audit_calls) == 1 else None,
-            "statelessAudit": audit_calls[0][1] if len(audit_calls) == 1 else None,
+            "toolCalls": audit_calls,
             "reentrantCompletionOrder": list(completion_order),
-            "reentrantCompleted": reentrant_completed,
-            "reentrantDedupPreserved": reentrant_dedup,
+            "beforeReplay": w1,
+            "afterReplay": w1_after,
             "fanInState": fan_in_state,
             "rejectedInts": rejected_ints,
             "afterInvalid": after_invalid,
-            "overflowRaised": overflow_raised,
-            "overflowCode": overflow_codes[0] if len(overflow_codes) == 1 else None,
+            "overflowError": overflow_error,
+            "overflowCodes": overflow_codes,
             "afterOverflow": after_overflow,
             "timerHits": live["timer_hits"],
             "reminderHits": live["reminder_hits"],
@@ -717,8 +671,8 @@ def handle_tck_request(
     if inbox_result is not None:
         return inbox_result
 
-    if op == "runtime_events_test":
-        return _handle_runtime_events_test(p, engine_factory)
+    if op in ("runtime_events_test", "budget_test"):
+        return _handle_runtime_events_test(p, engine_factory, include_budgets=op == "budget_test")
 
     if op == "workspace_lock_test":
         return _handle_workspace_lock_test(p, engine_factory)
@@ -736,41 +690,153 @@ def handle_tck_request(
     raise _Refusal("UNSUPPORTED_OP", f"Unsupported TCK op '{op}'")
 
 
-def _handle_runtime_events_test(p: dict[str, Any], engine_factory: Callable[..., Any] | None) -> dict[str, Any]:
+def _observe_access(attempt: Callable[[], Any]) -> str:
+    try:
+        attempt()
+        return "allowed"
+    except MemoryAccessDeniedError:
+        return "MEMORY_ACCESS_DENIED"
+
+
+class _MemoryDriver:
+    """Offline agent harness. The engine supplies the prompt and scoped tool handlers."""
+    name = "scripted"
+    ready = True
+
+    def __init__(self) -> None:
+        self.prompts: dict[str, str] = {}
+        self.other_tools: list[str] = []
+
+    def validate(self, bindings: OrgBindingsConfig) -> None:
+        pass
+
+    def embedding_rank(self) -> None:
+        return None
+
+    def close(self) -> None:
+        pass
+
+    def run_agent(self, request: Any) -> Any:
+        from types import SimpleNamespace
+
+        name = request.agent_name
+        tools = request.tool_handlers
+        if name == "OtherAgent":
+            self.other_tools = list(tools)
+        if name not in self.prompts:
+            tools["private_write_scratch"]({"key": "k", "value": "worker-secret" if name == "WorkerAgent" else "other-secret"})
+            if name == "WorkerAgent":
+                for entry in ("prop-a", "prop-b"):
+                    tools["propose_memory_SharedPlaybook"]({"lesson": entry})
+        self.prompts[name] = request.instructions
+        return SimpleNamespace(text="done", escalation_reason=None)
+
+
+def _memory_test(p: dict[str, Any], engine_factory: Callable[..., Any]) -> dict[str, Any]:
+    bundle, path = p["bundle"], Path(p["bindingsPath"])
+
+    def submit(engine: Any, target: str, note: str) -> None:
+        key = f"{target}-{note}"
+        engine.submit_external(key, "Client", target, "RecordNote", {"id": target, "note": note}, envelope_id=key)
+
+    def playbook(memory: Any) -> dict[str, Any]:
+        return {
+            "canonical": memory.peek_canonical("SharedPlaybook"),
+            "staged": [{"proposedBy": author, "entry": entry} for author, entry in memory.peek_staged("SharedPlaybook")],
+        }
+
+    model = _MemoryDriver()
+    with engine_factory(bundle, path, model_drivers=[model]) as first:
+        memory = first.memory
+        memory.seed_kv("SharedPlaybook", "seed", "canon-1")
+        submit(first, "WorkerAgent", "write")
+        evidence = {"proposed": playbook(memory)}
+        submit(first, "OtherAgent", "write")
+        submit(first, "WorkerAgent", "read")
+        submit(first, "OtherAgent", "read")
+        evidence["workerPrompt"] = model.prompts["WorkerAgent"]
+        evidence["otherPrompt"] = model.prompts["OtherAgent"]
+        evidence["otherTools"] = model.other_tools
+        evidence["crossRead"] = _observe_access(lambda: memory.read_private("OtherAgent", "WorkerAgent", "scratch"))
+        evidence["crossWrite"] = _observe_access(lambda: memory.write_private("OtherAgent", "WorkerAgent", "scratch", "k", "evil"))
+        evidence["workerPrivate"] = memory.read_private("WorkerAgent", "WorkerAgent", "scratch")
+        evidence["otherPrivate"] = memory.read_private("OtherAgent", "OtherAgent", "scratch")
+        reader = next(a for a in bundle["ir"]["agents"] if a["name"] == "OtherAgent")
+        evidence["sharedWrite"] = _observe_access(
+            lambda: memory.write_canonical(reader["name"], reader["memoryGroups"], "SharedPlaybook", "seed", "evil"))
+
+    with engine_factory(bundle, path, model_drivers=[_MemoryDriver()]) as second:
+        evidence["reopened"] = playbook(second.memory)
+        submit(second, "Editor", "prop-b")
+        evidence["curated"] = playbook(second.memory)
+        evidence["audit"] = second.memory.peek_canonical("AuditTrail")
+        try:
+            submit(second, "Reader", "evil")
+            evidence["deniedAppend"] = "delivered"
+        except MemoryAccessDeniedError:
+            evidence["deniedAppend"] = "MEMORY_ACCESS_DENIED"
+        evidence["auditAfter"] = second.memory.peek_canonical("AuditTrail")
+    return evidence
+
+
+def _handle_runtime_events_test(
+    p: dict[str, Any], engine_factory: Callable[..., Any] | None, *, include_budgets: bool,
+) -> dict[str, Any]:
     if engine_factory is None:
         raise RuntimeError("runtime_events_test requires an engine_factory")
     bundle = p["bundle"]
+    calls: list[dict[str, Any]] = []
+    errors: list[dict[str, str]] = []
+
+    def recorder(tool: str):
+        def invoke(op: str, ctx: dict[str, Any], args: dict[str, Any]) -> str:
+            calls.append({"correlationId": ctx["correlation_id"], "tool": tool, "op": op, "args": args,
+                          "idempotencyKey": ctx["idempotency_key"]})
+            return "ok"
+        return invoke
+
     with engine_factory(
         bundle,
         Path(p["bindingsPath"]),
-        tools={t["name"]: lambda op_name, ctx, args: "ok" for t in bundle["ir"]["tools"]},
+        tools={t["name"]: recorder(t["name"]) for t in bundle["ir"]["tools"]},
         externs={"clamp_bonus": lambda args: max(0, int(args["amount"]))},
     ) as eng:
         if p.get("outboxMaxAttempts") is not None:
             eng.outbox_retry = OutboxRetryPolicy(0.0, 0.0, max_attempts=int(p["outboxMaxAttempts"]))
 
-        def submit(envelopes: list[dict[str, Any]]) -> int:
-            thrown = 0
+        def submit(envelopes: list[dict[str, Any]]) -> None:
             for e in envelopes:
                 try:
                     eng.submit_external(e["correlationId"], e["sender"], e["target"], e["msgType"], e["payload"], envelope_id=e["envelopeId"])
-                except Exception:
-                    thrown += 1
-            return thrown
+                except Exception as exc:
+                    errors.append({"envelopeId": e["envelopeId"], "type": type(exc).__name__})
 
-        thrown = submit(p["envelopes"])
+        submit(p["envelopes"])
         if p.get("hotSwap"):
             eng.hot_swap_bundle(p.get("hotSwapBundle") or bundle)
-        thrown += submit(p.get("envelopesAfterHotSwap") or [])
+        submit(p.get("envelopesAfterHotSwap") or [])
         batches = [b for entry in eng.actor_store.load_all() for b in entry.pending_batches]
-        dead = sum(1 for b in batches if b.get("dead"))
-        return {
+        result = {
             "events": list(eng.flight_log),
             "escalations": list(eng.escalations),
-            "pendingBatches": len(batches) - dead,
-            "deadBatches": dead,
-            "thrown": thrown,
+            "batches": [{
+                "batchId": b["batch_id"], "inputEnvelopeId": b["input_envelope_id"], "correlationId": b["correlation_id"],
+                "attempts": b.get("attempts", 0), "dead": b.get("dead", False), "deliveredThrough": b.get("delivered_through", 0),
+            } for b in batches],
+            "errors": errors,
+            "outputs": [{
+                "envelopeId": o["envelope_id"], "correlationId": o["correlation_id"], "sender": o["sender"],
+                "msgType": o["msg_type"], "payload": o["payload"],
+            } for o in eng.get_external_outputs()],
+            "toolCalls": calls,
         }
+        if include_budgets:
+            snapshots = (eng.budgets.get_snapshot(c) for c in dict.fromkeys(e["correlationId"] for e in p["envelopes"]))
+            result["budgets"] = [{
+                "correlationId": s.correlation_id, "totalUsd": s.total_usd, "reservedUsd": s.reserved_usd,
+                "totalTokens": s.total_tokens,
+            } for s in snapshots]
+        return result
 
 
 def _handle_workspace_lock_test(p: dict[str, Any], engine_factory: Callable[..., Any] | None) -> dict[str, Any]:
@@ -824,13 +890,15 @@ def _failed_deliveries(p: dict[str, Any], engine_factory: Callable[..., Any], bi
     from .actor_store import InMemoryActorStateStore
 
     bindings.write_text("", encoding="utf-8")
-    store, answers, keys = InMemoryActorStateStore(), list(p["answers"]), []
+    store, answers, calls = InMemoryActorStateStore(), list(p["answers"]), []
     now = [time.time()]
-    warnings = 0
+    started = now[0]
+    warnings: list[dict[str, Any]] = []
+    reported = 0
 
     def charge(op_name: str, ctx: dict[str, Any], args: dict[str, Any]) -> str:
-        keys.append(ctx["idempotency_key"])
-        status = answers[min(len(keys), len(answers)) - 1]
+        calls.append({"n": args.get("n"), "idempotencyKey": ctx.get("idempotency_key"), "elapsedSec": now[0] - started})
+        status = answers[min(len(calls), len(answers)) - 1]
         if status == 200:
             return "ok"
         raise ConnectionRefusedError("refused") if status == 0 else ValueError("unknown") if status == -1 else _ToolError(status)
@@ -842,10 +910,13 @@ def _failed_deliveries(p: dict[str, Any], engine_factory: Callable[..., Any], bi
         return next((b for entry in store.load_all() for b in entry.pending_batches), None)
 
     def report(change: str | None = None) -> dict[str, Any]:
+        nonlocal reported
+        new_calls = calls[reported:]
+        reported = len(calls)
         batch = pending() or {}
         following = batch.get("next_attempt_at_utc")
         return {
-            "calls": len(keys), "pending": bool(batch), "dead": bool(batch.get("dead")), "attempts": batch.get("attempts", 0),
+            "toolCalls": new_calls, "batchId": batch.get("batch_id"), "dead": bool(batch.get("dead")), "attempts": batch.get("attempts", 0),
             "deliveredThrough": batch.get("delivered_through", 0),
             "nextInSec": parse_utc(following).timestamp() - now[0] if following else None, "change": change,
         }
@@ -856,8 +927,8 @@ def _failed_deliveries(p: dict[str, Any], engine_factory: Callable[..., Any], bi
         except Exception:
             pass  # The attempt was recorded on the batch.
 
-    def count_warnings() -> int:
-        return sum(e["eventKind"] == "OUTBOX_BATCH_RETRYING" for e in engine.flight_log)
+    def record_warnings() -> None:
+        warnings.extend(e for e in engine.flight_log if e["eventKind"] == "OUTBOX_BATCH_RETRYING")
 
     engine = start()
     try:
@@ -867,7 +938,7 @@ def _failed_deliveries(p: dict[str, Any], engine_factory: Callable[..., Any], bi
             change = None
             now[0] += float(step.get("advanceSec") or 0)
             if step.get("restart"):
-                warnings += count_warnings()
+                record_warnings()
                 engine.close()
                 engine = start()
             if step.get("operator"):
@@ -883,7 +954,8 @@ def _failed_deliveries(p: dict[str, Any], engine_factory: Callable[..., Any], bi
                     now[0] += float(step["everySec"])
                 attempt(engine.recover_pending_outboxes)
             steps.append(report(change))
-        return {"steps": steps, "distinctKeys": len(set(keys)), "warnings": warnings + count_warnings()}
+        record_warnings()
+        return {"steps": steps, "warnings": warnings}
     finally:
         engine.close()
 
@@ -929,28 +1001,25 @@ def _handle_internal_delivery_test(p: dict[str, Any], engine_factory: Callable[.
             [], bundle["lawSha256"], ["Ops"], "id",
         )
         assert batch is not None
-        serialized = json.dumps(serialize_actor_entry(PersistedActorEntry("Sender", "A", state, [batch])))
-        omitted_when_zero = "delivered_through" not in serialized
+        initial = serialize_actor_entry(PersistedActorEntry("Sender", "A", state, [batch]))
 
         store.commit("Sender", "A", state, batch)
         assert store.try_claim_batch("Sender", "A", batch["batch_id"], "owner-1", 30.0)
         fenced_ok = store.try_checkpoint_batch("Sender", "A", batch["batch_id"], "owner-1", 1)
-        stale_rejected = not store.try_checkpoint_batch("Sender", "A", batch["batch_id"], "owner-stale", 2)
+        stale_ok = store.try_checkpoint_batch("Sender", "A", batch["batch_id"], "owner-stale", 2)
         reloaded = store.load_one("Sender", "A")
-        persisted_cursor = -1
-        if reloaded is not None:
-            for b in reloaded.pending_batches:
-                if b["batch_id"] == batch["batch_id"]:
-                    persisted_cursor = int(b.get("delivered_through", 0) or 0)
         return {
-            "omittedWhenZero": omitted_when_zero,
+            "initialBatch": initial["pending_batches"][0],
             "fencedWriteAccepted": fenced_ok,
-            "staleWriteRejected": stale_rejected,
-            "persistedCursor": persisted_cursor,
+            "staleWriteAccepted": stale_ok,
+            "persistedBatch": serialize_actor_entry(reloaded)["pending_batches"][0] if reloaded else None,
         }
 
     if engine_factory is None:
         raise RuntimeError(f"internal_delivery_test scenario '{scenario}' requires an engine_factory")
+
+    def pending_ids(engine: Any) -> list[str]:
+        return [batch["batch_id"] for entry in engine.actor_store.load_all() for batch in entry.pending_batches]
 
     with tempfile.TemporaryDirectory(prefix="aorg-tck-deliv-") as td:
         bpath = Path(td) / "delivery.toml"
@@ -964,16 +1033,18 @@ def _handle_internal_delivery_test(p: dict[str, Any], engine_factory: Callable[.
                 permit = eng.internal_delivery.acquire_target_permit_or_defer("Receiver", False, False)
                 try:
                     eng.submit_external("c-defer", "Client", "Sender", "Start", {"id": "A", "n": 1}, envelope_id="env-defer-1")
+                    sender = eng.actor_store.load_one("Sender", "A")
+                    cursor = sender.pending_batches[0].get("delivered_through") if sender and sender.pending_batches else None
                 finally:
                     if permit is not None:
                         permit.release()
                 eng.internal_delivery.wait_for_deferred_deliveries(timeout_sec=5.0)
-                remaining = sum(len(e.pending_batches) for e in eng.actor_store.load_all())
                 return {
                     "deferredCount": eng.internal_delivery.deferred_count,
-                    "memoryAppends": len(eng.memory.peek_canonical("AuditLog")),
+                    "cursorWhileBusy": cursor,
+                    "memoryAppends": eng.memory.peek_canonical("AuditLog"),
                     "receiverHits": int((eng.get_actor_state("Receiver", "A") or {}).get("hits", 0)),
-                    "remainingPendingBatches": remaining,
+                    "pendingBatchIds": pending_ids(eng),
                 }
 
         if scenario == "max_hops_cycle":
@@ -981,12 +1052,11 @@ def _handle_internal_delivery_test(p: dict[str, Any], engine_factory: Callable[.
             with engine_factory(bundle, bpath) as eng:
                 eng.submit_external("c-hops", "Client", "Ping", "Start", {"id": "A", "n": 1}, envelope_id="env-hops-1")
                 eng.internal_delivery.wait_for_deferred_deliveries(timeout_sec=5.0)
-                remaining = sum(len(e.pending_batches) for e in eng.actor_store.load_all())
                 return {
-                    "maxHopsExceeded": eng.internal_delivery.max_hops_exceeded_count,
+                    "events": list(eng.flight_log),
                     "pingHits": int((eng.get_actor_state("Ping", "A") or {}).get("hits", 0)),
                     "pongHits": int((eng.get_actor_state("Pong", "A") or {}).get("hits", 0)),
-                    "remainingPendingBatches": remaining,
+                    "pendingBatchIds": pending_ids(eng),
                 }
 
         if scenario == "contended_cycle_no_deadlock":
@@ -1005,10 +1075,10 @@ def _handle_internal_delivery_test(p: dict[str, Any], engine_factory: Callable[.
                     for f in futs:
                         f.result(timeout=10.0)
                 eng.internal_delivery.wait_for_deferred_deliveries(timeout_sec=10.0)
-                remaining = sum(len(e.pending_batches) for e in eng.actor_store.load_all())
                 return {
-                    "completed": True,
-                    "remainingPendingBatches": remaining,
+                    "pingHits": int((eng.get_actor_state("Ping", "A") or {}).get("hits", 0)),
+                    "pongHits": int((eng.get_actor_state("Pong", "A") or {}).get("hits", 0)),
+                    "pendingBatchIds": pending_ids(eng),
                 }
 
         if scenario == "stateless_busy_receiver":
@@ -1028,9 +1098,9 @@ def _handle_internal_delivery_test(p: dict[str, Any], engine_factory: Callable[.
                 eng.internal_delivery.wait_for_deferred_deliveries(timeout_sec=5.0)
                 return {
                     "deferredCount": eng.internal_delivery.deferred_count,
-                    "memoryAppends": len(eng.memory.peek_canonical("AuditLog")),
+                    "memoryAppends": eng.memory.peek_canonical("AuditLog"),
                     "receiverHits": int((eng.get_actor_state("Receiver", "A") or {}).get("hits", 0)),
-                    "remainingPendingBatches": sum(len(e.pending_batches) for e in eng.actor_store.load_all()),
+                    "pendingBatchIds": pending_ids(eng),
                 }
 
         if scenario == "busy_stateless_actor":
@@ -1043,16 +1113,16 @@ def _handle_internal_delivery_test(p: dict[str, Any], engine_factory: Callable[.
                 permit = eng.internal_delivery.acquire_target_permit_or_defer("Relayer", False, False)
                 try:
                     eng.submit_external("c-busy", "Client", "Front", "Relay", {"id": "A"}, "env-busy-1")
-                    appends_while_busy = len(eng.memory.peek_canonical("AuditLog"))
+                    appends_while_busy = list(eng.memory.peek_canonical("AuditLog"))
                 finally:
                     permit.release()
                 eng.internal_delivery.wait_for_deferred_deliveries(timeout_sec=5.0)
                 return {
                     "deferredCount": eng.internal_delivery.deferred_count,
                     "memoryAppendsWhileBusy": appends_while_busy,
-                    "memoryAppends": len(eng.memory.peek_canonical("AuditLog")),
+                    "memoryAppends": eng.memory.peek_canonical("AuditLog"),
                     "receiverHits": int((eng.get_actor_state("Receiver", "A") or {}).get("hits", 0)),
-                    "remainingPendingBatches": sum(len(e.pending_batches) for e in eng.actor_store.load_all()),
+                    "pendingBatchIds": pending_ids(eng),
                 }
 
         if scenario == "failed_deliveries":
@@ -1065,9 +1135,9 @@ def _handle_internal_delivery_test(p: dict[str, Any], engine_factory: Callable[.
             ) as eng:
                 eng.submit_external("c-answer", "Client", "Front", "Review", {"id": "A"}, "env-answer-1")
                 return {
-                    "maxHopsExceeded": eng.internal_delivery.max_hops_exceeded_count,
+                    "events": list(eng.flight_log),
                     "rounds": int((eng.get_actor_state("Front", "A") or {}).get("rounds", 0)),
-                    "remainingPendingBatches": sum(len(e.pending_batches) for e in eng.actor_store.load_all()),
+                    "pendingBatchIds": pending_ids(eng),
                 }
 
     raise ValueError(f"Unknown internal_delivery_test scenario {scenario!r}")
@@ -1222,9 +1292,8 @@ def _handle_sandbox_op(op: str, p: dict[str, Any]) -> dict[str, Any] | None:
         os.environ[secret_env] = secret_val
         try:
             sbx, _, _, _ = mgr.acquire(ag, tk, profile.name, profile)
-            cmd = f"echo %{secret_env}%" if os.name == "nt" else f'printf "%s" "${{{secret_env}:-}}"'
+            cmd = f"if defined {secret_env} (exit /b 1) else (exit /b 0)" if os.name == "nt" else f'test -z "${{{secret_env}:-}}"'
             env_res = sbx.exec(cmd)
-            leaked = secret_val in env_res.stdout
             proxy = mgr.egress_proxy
             assert proxy is not None
             tok = proxy.register_lease(ag, tk, profile)
@@ -1238,7 +1307,7 @@ def _handle_sandbox_op(op: str, p: dict[str, Any]) -> dict[str, Any] | None:
                 try:
                     client.request("GET", target_url, headers={"Proxy-Authorization": f"Basic {auth}"})
                     with client.getresponse() as response:
-                        return {"statusCode": response.status, "secretLeakedInEnv": leaked}
+                        return {"statusCode": response.status, "envExitCode": env_res.exit_code}
                 finally:
                     client.close()
             finally:
@@ -1261,7 +1330,7 @@ def run_stdio_tck_adapter(
     runtime_name: str = "autoorg-core/python",
     engine_factory: Callable[..., Any] | None = None,
 ) -> None:
-    """Serve `aorg-tck/2.0` JSON-lines requests over stdin/stdout until EOF."""
+    """Serve `aorg-tck/3.0` JSON-lines requests over stdin/stdout until EOF."""
     for raw_line in sys.stdin:
         line = raw_line.strip()
         if not line:
