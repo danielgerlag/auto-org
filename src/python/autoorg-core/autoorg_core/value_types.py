@@ -35,14 +35,29 @@ class MixedSet(tuple):
 
 def literal_set(values: Iterable[Any]) -> set[Any] | MixedSet:
     # Validate each distinct runtime type before narrowing to the target element type.
-    members = {(type(x), x): x for x in map(set_member, values)}
+    members = {(type(x), member_text(x)): x for x in map(set_member, values)}
     native = set(members.values())
     return native if len(native) == len(members) else MixedSet(members.values())
 
 
+def _json_text(value: Any, *, sort_keys: bool) -> str:
+    """Render JSON numbers as System.Text.Json does, without changing the stored values."""
+    if isinstance(value, float):
+        if not math.isfinite(value):
+            raise ValueError("Expected a finite JSON number.")
+        return net_str(value)
+    if isinstance(value, list):
+        return "[" + ",".join(_json_text(x, sort_keys=sort_keys) for x in value) + "]"
+    if isinstance(value, dict):
+        keys = sorted(value, key=lambda k: k.encode("utf-16-be", "surrogatepass")) if sort_keys else value
+        return "{" + ",".join(json.dumps(k, ensure_ascii=False) + ":" + _json_text(value[k], sort_keys=sort_keys)
+                              for k in keys) + "}"
+    return json.dumps(value, ensure_ascii=False, allow_nan=False)
+
+
 def member_text(value: Any) -> str:
     if isinstance(value, (list, tuple, dict, set, frozenset, _RecordMember, OrgFile)):
-        return json.dumps(to_json_value(value), sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+        return _json_text(to_json_value(value), sort_keys=True)
     return net_str(value)
 
 
@@ -77,6 +92,8 @@ def _coerce_float(v: Any) -> Any:
 
 def set_member(value: Any) -> Any:
     """Nested collections must be immutable while they are members of a Python set."""
+    if isinstance(value, MixedSet):
+        return value
     if isinstance(value, (list, tuple)):
         return tuple(set_member(x) for x in value)
     if isinstance(value, (set, frozenset)):
@@ -132,7 +149,9 @@ def coerce(value: Any, type_name: str | None, *, state: bool = False) -> Any:
         if state and isinstance(value, (int, float, bool)):
             return net_str(value)
         if isinstance(value, (dict, list, tuple, set, frozenset)):
-            return json.dumps(to_json_value(value), separators=(",", ":"), ensure_ascii=False, allow_nan=not state)
+            if state:
+                return _json_text(to_json_value(value), sort_keys=False)
+            return json.dumps(to_json_value(value), separators=(",", ":"), ensure_ascii=False)
         if state and not isinstance(value, str):
             raise ValueError(f"Expected a string for {type_name}.")
     return value

@@ -181,6 +181,8 @@ public static partial class TlaEmitter
 
     private static string RenderStateString(Expr e, VType type, ExprRenderContext ctx, string what)
     {
+        if (type.Kind is VKind.Set or VKind.Seq or VKind.Record)
+            throw new TlaEmitException($"{what} requires structured JSON conversion; use the BFS checker.");
         if (e is LiteralExpr literal)
             return literal.Value is null ? NullValue : Quote(Convert.ToString(literal.Value, CultureInfo.InvariantCulture)!);
         var rendered = RenderExpr(e, ctx);

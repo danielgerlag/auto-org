@@ -58,6 +58,27 @@ public sealed class RuntimeValueTypeFidelityTests
         Assert.Equal("EVAL_ERROR", response.Result?["errorCode"]?.ToString());
     }
 
+    [Theory]
+    [InlineData("{m.n + m.n}")]
+    [InlineData("{{m.n + m.n}}")]
+    public void NonFiniteStructuredText_RollsBack(string expression)
+    {
+        var spec = AorgParser.Parse(Numbers.Replace("label = m.n", $"label = {expression}")
+            .Replace("ints += m.n", "ints += 1").Replace("count = m.n", "count = 1"));
+        var actor = spec.Actors.Single();
+        var initial = ActorInstanceState.CreateInitial(actor);
+        var turn = new OrgStepKernel(spec).BeginTurn(actor, "k", initial, Put(1.7e308));
+        Assert.Equal("EVAL_ERROR", Assert.IsType<ContractViolation>(turn.Advance()).Code);
+        Assert.Equal(1.0, initial.Fields["amount"]);
+    }
+
+    [Fact]
+    public void JsonProjection_OrdersNestedSetsButNotLists()
+    {
+        var value = OrgValueTypes.CoerceState(new[] { new[] { 3, 2 }, new[] { 1 } }, "List<Set<Int>>");
+        Assert.Equal("[[2,3],[1]]", JsonSerializer.Serialize(OrgValueTypes.JsonProjection(value)));
+    }
+
     [Fact]
     public void CollectAndRepeatedStructuredAdds_PreserveSetMembership()
     {

@@ -363,6 +363,21 @@ def test_structured_members_are_coerced_only_at_the_destination() -> None:
     assert to_json_value(coerce([[2], [1], [2]], "Set<List<Int>>", state=True)) == [[1], [2]]
 
 
+def test_nested_members_preserve_boolean_and_use_dotnet_number_text() -> None:
+    from autoorg_core.value_types import coerce, literal_set, member_text, to_json_value
+
+    values = literal_set([[1], [True]])
+    assert coerce(values, "Set<Str>", state=True) == {"[1]", "[true]"}
+    with pytest.raises(ValueError, match="32-bit"):
+        coerce(values, "Set<List<Int>>", state=True)
+    groups = coerce([[2], [20]], "Set<List<Float>>", state=True)
+    assert member_text([1]) == member_text([1.0])
+    assert to_json_value(groups) == [[20], [2]]
+    assert all(type(x[0]) is float for x in groups)
+    with pytest.raises(ValueError, match="finite"):
+        literal_set([[float("inf")]])
+
+
 def test_local_set_does_not_collapse_bool_and_int_before_state_validation() -> None:
     fields = [{"name": "seen", "typeName": "Set<Str>", "defaultValue": _lit([])}]
     body = [{"$type": "assign", "targetField": "local", "value": {"$type": "set", "elements": [_lit(1), _lit(True)]}},

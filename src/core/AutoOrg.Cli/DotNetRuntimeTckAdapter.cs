@@ -976,9 +976,10 @@ public partial class DotNetRuntimeTckAdapter : IRuntimeTckAdapter
     {
         var fields = new JsonObject();
         foreach (var (k, v) in st.Fields)
-            fields[k] = v is HashSet<string> or HashSet<object?>
-                ? new JsonObject { ["__set__"] = JsonSerializer.SerializeToNode(OrgValueTypes.OrderedMembers((IEnumerable<object?>)v)) }
-                : JsonSerializer.SerializeToNode(v);
+        {
+            var node = JsonSerializer.SerializeToNode(OrgValueTypes.JsonProjection(v));
+            fields[k] = v is HashSet<string> or HashSet<object?> ? new JsonObject { ["__set__"] = node } : node;
+        }
         var state = new JsonObject
         {
             ["fields"] = fields,

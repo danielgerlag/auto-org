@@ -50,16 +50,28 @@ public static class OrgValueTypes
     internal static string? MemberText(object? member) => member switch
     {
         null => null,
-        IEnumerable and not string => JsonSerializer.Serialize(CanonicalMember(member), CompactJson),
+        IEnumerable and not string => StructuredText(member, sortKeys: true),
         _ => Convert.ToString(member, CultureInfo.InvariantCulture)
     };
 
-    private static object? CanonicalMember(object? value) => value switch
+    private static string StructuredText(object value, bool sortKeys)
     {
-        IReadOnlyDictionary<string, object?> map => map.OrderBy(p => p.Key, StringComparer.Ordinal)
-            .ToDictionary(p => p.Key, p => CanonicalMember(p.Value), StringComparer.Ordinal),
-        ISet<string> or ISet<object?> => OrderedMembers((IEnumerable<object?>)value).Select(CanonicalMember).ToArray(),
-        IEnumerable items and not string => items.Cast<object?>().Select(CanonicalMember).ToArray(),
+        try
+        {
+            return JsonSerializer.Serialize(JsonProjection(value, sortKeys), CompactJson);
+        }
+        catch (Exception ex) when (ex is ArgumentException or JsonException or NotSupportedException)
+        {
+            throw new InvalidOperationException("Cannot represent structured value as JSON.", ex);
+        }
+    }
+
+    public static object? JsonProjection(object? value, bool sortKeys = false) => value switch
+    {
+        IReadOnlyDictionary<string, object?> map => (sortKeys ? map.OrderBy(p => p.Key, StringComparer.Ordinal) : map.AsEnumerable())
+            .ToDictionary(p => p.Key, p => JsonProjection(p.Value, sortKeys), StringComparer.Ordinal),
+        ISet<string> or ISet<object?> => OrderedMembers((IEnumerable<object?>)value).Select(x => JsonProjection(x, sortKeys)).ToArray(),
+        IEnumerable items and not string => items.Cast<object?>().Select(x => JsonProjection(x, sortKeys)).ToArray(),
         _ => value
     };
 
@@ -116,7 +128,7 @@ public static class OrgValueTypes
             "File" => OrgFile.TryFromObject(value, out var file, out _) && file is not null ? file.ToDictionary() : value,
             "Str" or "Id" or "Hash" when state && (ExprEvaluator.IsNumeric(value) || value is bool)
                 => Convert.ToString(value, CultureInfo.InvariantCulture),
-            "Str" or "Id" or "Hash" when value is IEnumerable and not string => JsonSerializer.Serialize(value, CompactJson),
+            "Str" or "Id" or "Hash" when value is IEnumerable and not string => StructuredText(value, sortKeys: false),
             _ => value
         };
         if (!state) return result;

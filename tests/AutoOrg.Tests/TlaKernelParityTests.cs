@@ -14,6 +14,25 @@ public sealed class TlaKernelParityTests
         => TlaVerificationTests.AssertTlcAgreesWithBfs(src, expectedPass, property);
 
     [Fact]
+    public void StructuredSetElements_RequireJsonConversion()
+    {
+        var spec = AorgParser.Parse("""
+            org Nested
+              msg Go(id: Id)
+              actor A[id: Id] {
+                state { seen: Set<Str> = {} }
+                on m: Go from Client { seen = {{1}} }
+              }
+              verify V {
+                input Client: Go -> A
+                invariant Correct: forall a in A: len(a.seen) <= 1
+              }
+            """);
+        var ex = Assert.Throws<TlaEmitException>(() => TlaEmitter.EmitTlaModule(spec, spec.Verifications.Single()));
+        Assert.Contains("structured JSON", ex.Message);
+    }
+
+    [Fact]
     public void NumericStateDefaultsAndWrites_UseTheDeclaredRepresentation()
     {
         var spec = AorgParser.Parse("""
