@@ -49,6 +49,26 @@ npm run docs:dev     # live reload at http://localhost:5173
 npm run docs:build   # production build check
 ```
 
+### Test and release messaging plugins
+
+Run `bash scripts/package_server_plugins.sh 1.2.3` from the repository root
+to build the four plugin ZIPs in `dist-release/`. Substitute the release version
+without the leading `v`. The release workflow stages the ZIPs alongside the
+server binaries before generating `SHA256SUMS.txt` and publishes both.
+
+Run **Test installers** to check Homebrew, Chocolatey, and Scoop. It downloads
+the plugins for the installed server, checks that a wrong digest fails, then
+installs, lists, and removes all four plugins in a temporary directory. To test
+a trusted PR from this repository, supply the `pr_run_id` of a CI run that
+produced both `binaries-*` and `server-plugins` artifacts.
+
+Before publishing the SDK packages, configure PyPI trusted publishing for
+`autoorg-messaging-amqp`, `autoorg-messaging-aws`, `autoorg-messaging-azure-storage`,
+and `autoorg-messaging-kafka`. Use repository `danielgerlag/auto-org`, workflow
+`release.yml`, and environment `release`. Check that the NuGet policy for
+`NUGET_USER` permits all four `AutoOrg.Messaging.*` package IDs.
+A `dry_run` builds the packages without testing publisher permissions.
+
 ## Pull request guidelines
 
 1. Keep PRs focused on a single bug fix, feature, example, or documentation update.

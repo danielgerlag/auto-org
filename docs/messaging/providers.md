@@ -1,14 +1,15 @@
-# Build a custom messaging provider
+# Build a messaging provider
 
-Use a provider to connect a broker that AutoOrg doesn't support. If only the JSON
-shape differs, use [message mappings](/messaging) instead. The host handles mapping,
-inbox admission, and outbox recovery. The provider handles transport and settlement.
+The host handles [mapping](/messaging), the inbox, and outbox retries.
+Your provider receives and acknowledges messages and publishes results.
+For a working implementation, see the Kafka provider in
+[.NET](https://github.com/danielgerlag/auto-org/blob/main/src/messaging/AutoOrg.Messaging.Kafka/KafkaProvider.cs)
+or [Python](https://github.com/danielgerlag/auto-org/blob/main/src/python/autoorg-messaging-kafka/autoorg_messaging_kafka/__init__.py).
 
 ## Define the connection and route options
 
-Choose a unique, case-sensitive provider name. For example, a provider named `parcel`
-can require an `endpoint` per connection and a `queue` per route. These are options
-you implement, not settings for the built-in providers.
+This example names the provider `parcel`. Each connection has an `endpoint`
+and each input has a `queue`:
 
 ```toml
 [messaging.bus]
@@ -21,119 +22,136 @@ queue = "orders"
 target = "OrderManager"
 sender = "Client"
 message = "OrderReceived"
-
-[outputs.confirmed]
-connection = "bus"
-queue = "confirmed"
-message = "OrderConfirmed"
 ```
 
-Read scalar options as strings from `Options` in .NET or `options` in Python.
-Validate the connection in the factory and each route before using it. The host creates
-one provider per connection. Multiple input loops and sends can share that instance,
-so keep delivery handles local to each loop.
+The host passes `endpoint` to the factory and `queue` to the receive loop.
+Read them as strings from `Options` in .NET or `options` in Python. Validate
+each before use. Leave `target`, `sender`, and `message` to the host.
+
+The host creates one provider per connection. Two inputs can share `bus`,
+so don't store the current receipt or offset on the provider instance.
 
 ## Register a factory
 
-Implement the factory in the language of your host. Both examples assume you supply
-a `ParcelProvider` that accepts the parsed connection.
+Choose the language of the host. Both examples assume you've written a
+`ParcelProvider` that takes a connection. The name `parcel` must match the
+TOML value exactly.
 
 ### .NET
 
-Reference the host's `AutoOrg.Core` contract. Export a public, parameterless factory
-and implement `IMessagingProvider` on `ParcelProvider`.
+Implement `IMessagingProvider` from [AutoOrg.Core](https://github.com/danielgerlag/auto-org/blob/main/src/core/AutoOrg.Core/Messaging.cs).
+Expose a public factory with a parameterless constructor:
 
 ```csharp
 using AutoOrg.Core;
 
 public sealed class ParcelFactory : IMessagingProviderFactory
 {
-	public string Provider => "parcel";
+    public string Provider => "parcel";
 
-	public IMessagingProvider Create(MessagingConnection connection)
-		=> new ParcelProvider(connection);
+    public IMessagingProvider Create(MessagingConnection connection)
+        => new ParcelProvider(connection);
 }
 ```
 
-In an embedded host, pass `MessagingProviders.Discover([typeof(ParcelFactory).Assembly])`
-to `MessagingHost.OpenAsync` as the factory dictionary. For the appliance, target
-`net10.0` and package the project from the repository root. This example uses a local
-version and a project named `Parcel.csproj`:
-
-```sh
-python3 scripts/package_server_plugin.py Parcel/Parcel.csproj --id parcel --version 1.0.0 --output dist-release
-```
-
-Follow [trusted plugin installation](/server#distributing-trusted-messaging-plugins)
-to verify and install the archive. Start the appliance with `--plugin-dir` pointing
-at the installation root. A DLL alone is not an installed plugin.
+For an embedded host, pass `MessagingProviders.Discover([typeof(ParcelFactory).Assembly])`
+to `MessagingHost.OpenAsync`. For `aorg-server`, [package the plugin](#package-a-server-plugin).
 
 ### Python
 
-Implement the `MessagingProvider` protocol from `autoorg_core.messaging`.
-Expose a factory that takes no constructor arguments:
+Implement `MessagingProvider` from [autoorg_core.messaging](https://github.com/danielgerlag/auto-org/blob/main/src/python/autoorg-core/autoorg_core/messaging.py).
+The host constructs the factory without arguments:
 
 ```python
 class ParcelFactory:
-	provider = "parcel"
+    provider = "parcel"
 
-	def create(self, connection):
-		return ParcelProvider(connection)
+    def create(self, connection):
+        return ParcelProvider(connection)
 ```
 
-For a module named `parcel_transport`, add this entry to `pyproject.toml`:
+If the factory lives in `parcel_transport`, register it in `pyproject.toml`:
 
 ```toml
 [project.entry-points."autoorg.messaging"]
 parcel = "parcel_transport:ParcelFactory"
 ```
 
-Install your project in the LangGraph host's environment with `python -m pip install -e .`.
-Check discovery before starting the host:
+From your package directory, run these commands in the LangGraph environment:
 
 ```sh
+python -m pip install -e .
 python -c 'from autoorg_core.messaging import discover_provider; print(discover_provider("parcel").provider)'
 ```
 
-Expect `parcel`. Discovery requires exactly one matching entry point and a matching
-`provider` value.
+The command should print `parcel`. If discovery fails, check that exactly one
+installed entry point has that name and that the factory returns the same name.
 
 ## Receive and settle deliveries
 
-Implement `RunAsync(input, admit, cancellationToken)` in .NET or `run(input, admit, stop)`
-in Python. Keep the loop running until cancellation or a fatal transport error.
+In `RunAsync` (.NET) or `run` (Python), receive without acknowledging.
+Keep the receipt or offset for the broker. Build a `BrokerMessage` with
+the UTF-8 JSON bytes, string headers, string metadata, and an optional key.
+Use a stable ID, not a receipt handle that changes on redelivery.
 
-1. Receive without acknowledging. Keep the receipt or offset for settlement.
-2. Build a `BrokerMessage` with a stable, nonempty logical ID, UTF-8 JSON bytes,
-   string headers, string metadata, and an optional string key. Never use a receipt
-   that changes on redelivery as the ID.
-3. Call `await admit(message, cancellationToken)` in .NET or `admit(message)` in Python.
-   Settle according to the returned `AdmissionDisposition`:
+Call `await admit(message, cancellationToken)` in .NET or `admit(message)` in
+Python. Wait for the result before deciding what to do with the receipt.
 
-| .NET | Python | Provider action |
+| .NET | Python | What to do |
 | --- | --- | --- |
-| `Accept` | `ACCEPT` | Acknowledge after durable admission, a matching duplicate, or a filter miss. |
-| `Retry` | `RETRY` | Release or rewind for redelivery. Treat admission exceptions the same way. |
-| `Reject` | `REJECT` | Reject permanently or dead-letter. If copying to another queue, confirm the copy before deleting the original. |
+| `Accept` | `ACCEPT` | Acknowledge. The host recorded the message, recognized a duplicate, or filtered it out. |
+| `Retry` | `RETRY` | Release the message or rewind to its offset. Do the same if admission throws. |
+| `Reject` | `REJECT` | Reject permanently or send to a dead-letter queue. Confirm the copy before deleting the original. |
 
-Never commit an offset past a pending retry. If the broker cannot reject or dead-letter
-a record, stop the input with an error rather than silently skipping it.
+Never commit past a record waiting for retry. If the broker can't reject or
+dead-letter a record, stop the input with an error rather than skip it.
+Otherwise keep receiving until cancellation.
 
 ## Confirm sends and handle shutdown
 
-Implement `SendAsync(output, message, cancellationToken)` or `send(output, message)`.
-Publish the mapped bytes, headers, and key. Preserve the logical ID where the transport
-allows it. Return only after broker confirmation. Throw or raise on failure, timeout,
-or uncertain delivery so the host can retry the same logical message.
+`SendAsync` or `send` receives the mapped body, headers, and key. Include the
+output ID if the broker supports it. Return only when the broker confirms the
+send. If the connection drops before confirmation, raise an error even if
+the broker might have accepted the message. The host retries with the same ID.
 
-Use bounded network waits. Honor the .NET cancellation token or Python `threading.Event`.
-Release clients in `DisposeAsync()` or `close()`. The Python host can call `close()`
-while a send is still pending after its shutdown grace period.
+Bound network waits. Respect the .NET cancellation token or Python stop
+event. Release clients in `DisposeAsync()` or `close()`. In Python, `close()`
+can run while a send is still waiting for confirmation.
 
 ## Verify redelivery
 
-Adapt the [local example](/messaging/getting-started) to your routes. Force one admission
-to return `Retry`, then accept the redelivery. Check that the ID stays the same and that
-the broker settles only after acceptance. Repeat with a rejected payload and a lost send
-confirmation. Check the dead-letter destination and verify that a repeated output does
-not repeat the business effect. See [scaling and reliability](/messaging/scaling).
+Return `Retry` once, then `Accept`. Both attempts must have the same ID.
+Return `Reject` for another message and check the dead-letter queue.
+Drop a send confirmation and check that the downstream consumer handles
+the repeated output safely.
+
+## Package a server plugin
+
+Target `net10.0`. From the AutoOrg repository root, run the packager with
+Python 3.9+ and the .NET 10 SDK. Replace `Parcel/Parcel.csproj` with your
+project path:
+
+```sh
+python3 scripts/package_server_plugin.py Parcel/Parcel.csproj --id parcel --version 1.0.0 --output dist-release
+```
+
+The script creates `dist-release/aorg-plugin-parcel-1.0.0.zip` and prints
+its SHA-256. [Install the ZIP](/server#distributing-trusted-messaging-plugins)
+on the server. Copying the DLL alone leaves out the manifest and dependencies.
+
+::: details Package format and compatibility
+The ZIP contains `plugin.json` at its root. For an assembly named `Parcel`:
+
+```json
+{"schemaVersion":1,"contractVersion":1,"id":"parcel","version":"1.0.0","entryAssembly":"Parcel.dll"}
+```
+
+Use 1 to 64 lowercase letters, digits, or hyphens for the ID. Start with a
+letter or digit. The server accepts manifest schema 1 and messaging contract 1.
+Each plugin has a separate .NET load context but shares the host's `AutoOrg.Core`.
+
+Keep the portable publish output together: the entry DLL, its `.deps.json`,
+dependencies, and any `runtimes/<rid>/native/` files. Check that the native
+libraries support your target platform. The ZIP may contain up to 4,096
+regular files and must fit within 512 MiB both compressed and expanded.
+:::

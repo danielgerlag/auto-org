@@ -1,24 +1,17 @@
 # Apache Kafka
 
-`kafka` consumes and publishes records on Kafka topics. Both SDKs expose a plaintext
-bootstrap list, not arbitrary Kafka client settings. There are no TLS or SASL bindings.
-
 ## Prerequisites
 
-- The broker must expose reachable listeners and the input and output topics.
-- Embedded .NET hosts reference `src/messaging/AutoOrg.Messaging.Kafka` and register
-  `KafkaProviderFactory` from `AutoOrg.Messaging.Kafka`. The appliance needs the
-  [trusted `kafka` plugin](/server#distributing-trusted-messaging-plugins), including native `runtimes/` assets.
-- Python hosts discover `kafka` through `autoorg.messaging`. From the repository root:
-
-```sh
-python -m pip install -e src/python/autoorg-core -e src/python/autoorg-messaging-kafka
-```
+The [Kafka provider](/messaging/overview#install-the-provider) supports
+plaintext connections only. Neither SDK exposes TLS or SASL settings.
+Create the topics and make sure the host can reach the addresses Kafka
+advertises. For a local broker, [run the orders example](/messaging/getting-started).
 
 ## Bindings
 
-`bootstrap_servers` is a required comma-separated list of broker addresses.
-Each route requires a `topic`. Each input also requires a consumer `group_id`.
+This input reads `orders` as part of the `order-managers` group. The output
+uses the order ID as the Kafka key so confirmations for one order go to
+the same partition.
 
 ```toml
 [messaging.bus]
@@ -37,28 +30,40 @@ message = "OrderReceived"
 connection = "bus"
 topic = "confirmed"
 message = "OrderConfirmed"
-key = "envelope.correlation_id"
+key = "payload.order_id"
 ```
 
-Replicas in the same group share partitions. Independent subscriptions to the same topic
-need different groups. Without a valid committed offset, consumption starts at the earliest retained record.
+Separate multiple bootstrap addresses with commas. This snippet expects a
+body that already matches `OrderReceived`. The [full bindings](https://github.com/danielgerlag/auto-org/blob/main/examples/EventDrivenOrders/bindings/kafka.toml)
+also map nested JSON and headers.
+
+Use the **same `group_id`** for replicas that share work. A new group starts
+at the earliest retained record, as does a partition without a valid committed
+offset. Changing the group alone doesn't clear the [AutoOrg inbox](/messaging/scaling).
 
 ## Records and delivery
 
-The value carries UTF-8 JSON. `metadata.id` is `kafka:topic:partition:offset`.
-The mapper also exposes `metadata.topic`, `metadata.partition`, `metadata.offset`, and
-the optional `metadata.key`. Keys and header values use UTF-8. The last duplicate header
-wins, and null header values become empty strings.
+The value is UTF-8 JSON. Keys and headers are UTF-8 strings. For repeated
+header names, the last value wins. A null header value becomes an empty string.
 
-Only `Accept` commits the offset. `Retry` or an admission exception rewinds to the record
-and waits 250 ms. Admission must finish within Kafka's poll interval.
+| Mapping path | Kafka value |
+| --- | --- |
+| `metadata.id` | `kafka:<topic>:<partition>:<offset>` |
+| `metadata.topic`, `metadata.partition`, `metadata.offset` | The individual parts of that ID |
+| `metadata.key` | Record key, if present |
+| `headers.autoorg-id` | The producer's output ID, if present. It never overrides `metadata.id`. |
 
-`Reject`, a tombstone, or invalid UTF-8 in a key or header stops the input without committing.
-Restarting replays the record. For an irreparable record, stop the group and archive the record
-before explicitly resetting that partition to the next offset.
+The producer sets `autoorg-id` and waits for all in-sync replicas. Even with
+Kafka producer idempotence, an outbox retry can write a second record at a
+new offset. Use `autoorg-id` to recognize repeats of the same AutoOrg output.
 
-The idempotent producer waits for all in-sync replicas and replaces `autoorg-id` with the
-outbound ID. This header never sets the Kafka input ID. Retrying an uncertain send can
-produce another offset.
+### When a partition stops advancing
 
-[Mapping reference](/messaging) · [Local example](/messaging/getting-started) · [Scaling and reliability](/messaging/scaling)
+The consumer commits after the inbox accepts the record or the filter skips
+it. On a temporary failure it seeks back to the same offset and waits 250 ms.
+Keep inbox writes within Kafka's poll interval.
+
+A permanent rejection, tombstone, or invalid UTF-8 key or header stops the
+input **without committing**. Restarting reads the same record again. Fix
+the mapping if you can. If you must skip the record, stop the group and
+archive it before moving that partition's offset past it.

@@ -1,27 +1,21 @@
 # AMQP 1.0
 
-`amqp` uses AMQP 1.0, not AMQP 0-9-1. The broker must support unsettled deliveries
-so the consumer can acknowledge a message after admission.
-
 ## Prerequisites
 
-- The source and destination queues must already exist. The broker's dead-letter policy
-  determines what happens to rejected messages.
-- Embedded .NET hosts reference `src/messaging/AutoOrg.Messaging.Amqp` and register
-  `AmqpProviderFactory` from `AutoOrg.Messaging.Amqp`. The appliance needs the
-  [trusted `amqp` plugin](/server#distributing-trusted-messaging-plugins) with AMQPNetLite.
-- Python hosts discover `amqp` through `autoorg.messaging`. Building Qpid Proton from
-  source may require a C compiler and OpenSSL development headers. From the repository root:
+Use an AMQP 1.0 endpoint, not AMQP 0-9-1. The broker must let the
+receiver acknowledge each message after the inbox write. If the broker
+marks messages as settled before sending them, AutoOrg refuses the link.
 
-```sh
-python -m pip install -e src/python/autoorg-core -e src/python/autoorg-messaging-amqp
-```
+[Install `amqp`](/messaging/overview#install-the-provider) and create the
+queues. The [local Artemis example](https://github.com/danielgerlag/auto-org/blob/main/examples/EventDrivenOrders/bindings/amqp.toml)
+uses port 15672. Building Python's Qpid Proton client from source may
+require a C compiler and OpenSSL development headers.
 
 ## Bindings
 
-The connection requires a broker `url` with an `amqp://` or `amqps://` scheme.
-The loopback example uses plaintext. For production, use a trusted `amqps://` endpoint
-and keep credentials outside source control. Each route requires a link `address`.
+`url` selects the broker. Each `address` selects where to receive or send.
+This example uses the standard local port. For production, use `amqps://`
+and keep credentials out of source control.
 
 ```toml
 [messaging.bus]
@@ -39,32 +33,37 @@ message = "OrderReceived"
 connection = "bus"
 address = "confirmed"
 message = "OrderConfirmed"
-key = "envelope.correlation_id"
+key = "payload.order_id"
 
 [outputs.confirmed.headers]
 source = "envelope.sender"
 ```
 
+Here the receiver expects the `OrderReceived` fields in the JSON body.
+On the way out, the order ID becomes `group-id` and `source` becomes an
+application property.
+
 ## Message properties and delivery
 
-| AMQP input | Mapping source |
+| AMQP input | Mapping path |
 | --- | --- |
-| Stable, nonblank `message-id` | `metadata.id` as text, Base64 for binary IDs |
-| Text or binary JSON body | `body`, with consecutive Data sections joined |
-| Application properties | `headers.<name>` as strings |
+| `message-id` | `metadata.id` |
+| Text or binary JSON, including consecutive Data sections | `body` |
+| Application property | `headers.<name>` |
 | `group-id` | `metadata.key` |
 | `subject`, `correlation-id` | `metadata.subject`, `metadata.correlation_id` |
 | Source address | `metadata.address` |
 
-IDs must remain unique after conversion to text. Missing or blank IDs and unsupported
-body types cause rejection. To use the broker correlation ID instead of the message ID,
-set `correlation_id = "metadata.correlation_id"` on inputs where that property is present.
+Give each message a stable, nonblank `message-id`. Binary IDs become Base64
+strings, so IDs must remain unique after conversion. To carry the producer's
+correlation ID into AutoOrg, add `correlation_id = "metadata.correlation_id"`
+to the input. Every matching message must then supply that property.
 
-Each input admits one delivery at a time. `Accept` acknowledges it, `Retry` or an
-admission exception releases it, and `Reject` rejects it.
+The receiver handles one delivery at a time. It accepts the delivery after
+admission and releases it for retry on a temporary failure. A missing ID or
+unsupported body causes rejection. The broker's policy determines whether
+rejected messages go to a dead-letter queue.
 
-Each send opens a separate connection and waits for acceptance of a durable message.
-The outbound ID becomes `message-id`, the optional key becomes `group-id`, and mapped
-headers become application properties. A timeout or disconnect can leave delivery uncertain.
-
-[Mapping reference](/messaging) · [Local example](/messaging/getting-started) · [Scaling and reliability](/messaging/scaling)
+Each send opens a connection, sets `message-id` to the AutoOrg output ID,
+and waits for the broker to accept the durable message. If the connection
+drops before confirmation, [a retry can produce a duplicate](/messaging/scaling#understand-redelivery).

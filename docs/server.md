@@ -167,113 +167,106 @@ To opt in, enable `--ui`, configure administrator authentication, set `AORG_KUBE
 
 ---
 
-## Distributing trusted messaging plugins
+## Install a messaging plugin {#distributing-trusted-messaging-plugins}
 
-Treat a provider as **trusted native-capable server code**, not sandboxed organization data.
-The `plugin` commands manage files offline. They do not load code, resolve NuGet packages,
-download URLs, or accept installation instructions from bindings. Runtime activation requires
-a server with the corresponding messaging loader and contract. Use a dedicated administrator-owned
-directory, read-only to the running server. Stop the server and run one administrator operation at a time.
+If your bindings say `provider = "kafka"`, install the Kafka plugin on each
+`aorg-server` replica. The plugin connects to Kafka. The bindings tell it which
+topics to use. The server doesn't download plugins when it reads your bindings.
 
-The release workflow builds portable plugins for `amqp`, `aws`, `azure-storage` and `kafka`
-before generating checksums. To reproduce all four locally, run
-`bash scripts/package_server_plugins.sh 1.2.3` from a trusted checkout with Python 3.9+
-and the .NET 10 SDK. To package one provider:
+**Trying this locally?** The [Kafka walkthrough](/messaging/getting-started)
+builds and installs the plugin for you. Use it if your release has no plugin ZIPs.
+Releases through `0.1.0-preview.12` predate plugins.
 
-```sh
-python3 scripts/package_server_plugin.py "$PROJECT" --id "$PROVIDER_ID" --version "${TAG#v}" --output dist-release
-```
+### Download the ZIP
 
-`PROJECT` is the provider `.csproj`; use a lowercase alphanumeric id with optional hyphens
-(1-64 characters), and a release tag such as `v1.2.3`. The command archives a fresh portable
-`dotnet publish`, including the entry DLL, matching `.deps.json`, managed dependencies and
-`runtimes/<rid>/native/` assets. Verify that the provider supports each deployment RID.
-The archive root contains `plugin.json`, for example:
-
-```json
-{"schemaVersion":1,"contractVersion":1,"id":"example","version":"1.2.3","entryAssembly":"Example.dll"}
-```
-
-Only package schema 1, messaging contract 1 and portable .NET 10 metadata are accepted.
-The ZIP must contain regular files only (up to 4096 files, 512 MiB compressed and expanded).
-For a GitHub Release, stage `aorg-plugin-<id>-<version>.zip` alongside the binaries **before**
-generating `SHA256SUMS.txt` (`sha256sum aorg-* | sort -k2 > SHA256SUMS.txt` in `dist-release`).
-Attach both to the matching release. Packaging alone does not publish anything.
-
-Before the first public release, configure a PyPI trusted publisher (pending for a new
-project) for each of `autoorg-messaging-amqp`, `autoorg-messaging-aws`,
-`autoorg-messaging-azure-storage` and `autoorg-messaging-kafka`. Use the GitHub repository
-`danielgerlag/auto-org`, workflow `release.yml` and environment `release`. Check that the
-NuGet trusted publishing policy for `NUGET_USER` permits the four `AutoOrg.Messaging.*`
-package IDs. A manual release with `dry_run` enabled builds the packages and archives
-without exercising publisher permissions.
-
-Download the selected asset separately. Pin its expected SHA-256 from independently authenticated
-release metadata or a trusted deployment configuration, not a checksum computed from the download.
+Run `aorg-server --version` and open the matching [GitHub release](https://github.com/danielgerlag/auto-org/releases).
+Download `SHA256SUMS.txt` and the ZIP for your provider. For example, to get Kafka
+with the GitHub CLI, run this in an empty directory:
 
 ```sh
-export AORG_PLUGIN_DIR=/opt/auto-org/plugins
-aorg-server plugin install ./aorg-plugin-example-1.2.3.zip --sha256 "$TRUSTED_SHA256"
+version=$(aorg-server --version | awk '{print $2}')
+archive="aorg-plugin-kafka-$version.zip"
+gh release download "v$version" --repo danielgerlag/auto-org \
+  --pattern "$archive" --pattern SHA256SUMS.txt
+```
+
+For another broker, replace `kafka` in the filename with `amqp`, `aws`, or
+`azure-storage`. Use the ZIP from the same release as the server. The server
+checks the plugin contract, not whether the two release numbers match.
+
+### Install and check the result
+
+Plugins run with the server's permissions. Only install code you trust.
+Stop the server before changing its plugin directory. Use a directory that
+only administrators can write to and that the server can read.
+
+Before you run these commands, verify `SHA256SUMS.txt` against your trusted
+release or deployment records. The `awk` command looks up the expected hash
+by filename. The installer checks the ZIP against that hash.
+
+```sh
+export AORG_PLUGIN_DIR="$HOME/.aorg/plugins"
+checksum=$(awk -v file="$archive" '$2 == file {print $1}' SHA256SUMS.txt)
+aorg-server plugin install "$archive" --sha256 "$checksum"
 aorg-server plugin list
-aorg-server plugin remove example
 ```
 
-Alternatively append `--plugin-dir <root>` to each command. Install stages and validates the package
-before moving it into `<root>/<id>/`. Only one version per id is allowed. For upgrades or rollback,
-prepare a new root or remove the old version and install the pinned replacement. Retain the trusted
-archive and checksum: listing checks metadata, not the integrity of files after installation.
+For Kafka, look for `kafka`, the version, and `AutoOrg.Messaging.Kafka.dll`
+on one line. That confirms installation, not a connection to the broker.
+Next, [start the server with your bindings](#running-broker-bindings).
 
-For immutable deployments, build a derived image with the same digest-pinned server in both stages.
-Pass `SERVER_IMAGE=ghcr.io/danielgerlag/aorg-server@sha256:<digest>` as a build argument.
-The chiseled image has no shell; use exec form and a literal checksum supplied
-by your trusted build configuration in place of `<trusted-sha256>`:
+::: details Replace or remove a plugin
+Only one version of each plugin can be installed in a directory. To upgrade
+without losing the old version, install the replacement in a new directory
+alongside any other plugins you need. Point the server at that directory
+when you restart it. Switch back to the old directory to roll back.
+
+To remove Kafka from the current directory, stop the server and run
+`aorg-server plugin remove kafka`. Remove the corresponding bindings before
+restarting, or install a replacement. Keep the original ZIP and checksum.
+`plugin list` reads package metadata but doesn't recheck the installed files.
+:::
+
+::: details Include Kafka in a container image
+Rename the downloaded ZIP to `kafka.zip` and put it beside this Dockerfile.
+Replace `<trusted-sha256>` with the verified digest. Set the `SERVER_IMAGE`
+build argument to `ghcr.io/danielgerlag/aorg-server@sha256:<digest>` so both
+stages use the same server image.
 
 ```dockerfile
 ARG SERVER_IMAGE
 FROM ${SERVER_IMAGE} AS install
-COPY aorg-plugin-example-1.2.3.zip /tmp/provider.zip
+COPY kafka.zip /tmp/provider.zip
 RUN ["dotnet","aorg-server.dll","plugin","install","/tmp/provider.zip","--sha256","<trusted-sha256>","--plugin-dir","/tmp/plugins"]
 FROM ${SERVER_IMAGE}
 COPY --from=install --chown=0:0 /tmp/plugins /opt/auto-org/plugins
 ENV AORG_PLUGIN_DIR=/opt/auto-org/plugins
 ```
+:::
 
 ## Running broker bindings
 
-After installing the provider, point the appliance at the **dedicated** plugin directory:
+Start `aorg-server` in appliance mode. If you run it as a service, set
+`AORG_PLUGIN_DIR` in the service environment. An `export` in your terminal
+only applies to processes you start from that shell.
+
+For example, with Kafka running and the topics from the
+[orders walkthrough](https://github.com/danielgerlag/auto-org/tree/main/examples/EventDrivenOrders#send-your-own-order)
+created, run this from the repository root:
 
 ```sh
-aorg-server --bundle shop.orgir.json --bindings shop.toml --plugin-dir /opt/auto-org/plugins
+aorg-server --spec examples/EventDrivenOrders/orders.aorg \
+  --bindings examples/EventDrivenOrders/bindings/kafka.toml
 ```
 
-`--plugin-dir` overrides `AORG_PLUGIN_DIR`. Neither is set by default. The server loads each
-installed package in its own .NET load context, sharing the host's `AutoOrg.Core` contract.
-An unavailable directory, invalid package, duplicate provider or missing configured provider
-stops startup. Bindings cannot supply code paths. Restart after changing providers or routes.
+You can also append `--plugin-dir <directory>` to the server or plugin
+commands. It overrides `AORG_PLUGIN_DIR`. Point it at the parent directory
+(`$HOME/.aorg/plugins`), not the `kafka` subdirectory.
 
-For example, with a queue provider and an actor that accepts `Order` from `Client` and
-emits `Receipt` to `External`, replace `provider` and the queue options with those of your package:
-
-```toml
-[actors]
-backend = "json_dir"
-path = "data/actors"
-
-[messaging.bus]
-provider = "example"
-
-[inputs.orders]
-connection = "bus"
-queue = "orders"
-message = "Order"
-target = "Desk"
-sender = "Client"
-
-[outputs.receipts]
-connection = "bus"
-queue = "receipts"
-message = "Receipt"
-```
+The server loads every plugin in that directory at startup. It won't start
+if the directory is missing, a package is invalid, two plugins register the
+same provider, or a binding names a provider that isn't installed.
+Restart after changing plugins or routes.
 
 Use persistent storage on Fabric (`json_dir` is single-writer) or a durable Orleans
 provider. Install the same packages and routes on every replica. API mode and in-memory
