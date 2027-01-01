@@ -64,6 +64,12 @@ admission and releases it for retry on a temporary failure. A missing ID or
 unsupported body causes rejection. The broker's policy determines whether
 rejected messages go to a dead-letter queue.
 
-Each send opens a connection, sets `message-id` to the AutoOrg output ID,
+On .NET, set `credit = 16` under an input to prefetch up to 16 deliveries.
+The default is 1. Admission remains sequential. The consumer logs transient
+disconnects and reconnects with exponential backoff from 1 to 30 seconds.
+Authorization and settlement errors stop the consumer.
+
+The .NET provider reuses a connection, session and sender link per output
+address. Each send sets `message-id` to the AutoOrg output ID,
 and waits for the broker to accept the durable message. If the connection
 drops before confirmation, [a retry can produce a duplicate](/messaging/scaling#understand-redelivery).

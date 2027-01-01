@@ -12,8 +12,47 @@ public class AmqpTests
 
     [Fact]
     public void InvalidBrokerFailsBeforeOpeningConnection() =>
-        Assert.Throws<ArgumentException>(() => Factory.Create(new("bus", "amqp",
+        Assert.Throws<OrgBindingsValidationException>(() => Factory.Create(new("bus", "amqp",
             new Dictionary<string, string> { ["url"] = "http://localhost" })));
+
+    [Fact]
+    public void ValidationChecksBothEndpointsAndCreditBeforeStartup()
+    {
+        var options = new Dictionary<string, string>();
+        var connection = new MessagingConnection("bus", "amqp", options);
+        Assert.Throws<OrgBindingsValidationException>(() => Factory.Validate(connection, [], []));
+        options["url"] = "amqp://localhost";
+        var endpoint = new Dictionary<string, string>();
+        var input = new MessagingInput("in", "bus", "Event", "target", "sender", endpoint);
+        var output = new MessagingOutput("out", "bus", "Event", endpoint);
+        Assert.Throws<OrgBindingsValidationException>(() => Factory.Validate(connection, [input], []));
+        Assert.Throws<OrgBindingsValidationException>(() => Factory.Validate(connection, [], [output]));
+        endpoint["address"] = "queue";
+        endpoint["credit"] = "0";
+        Assert.Throws<OrgBindingsValidationException>(() => Factory.Validate(connection, [input], []));
+        endpoint["credit"] = "16";
+        Factory.Validate(connection, [input], [output]);
+    }
+
+    [Fact]
+    public async Task ForcedDisconnectRetriesButUnauthorizedAccessStopsConsumer()
+    {
+        var warnings = new List<string>();
+        var attempts = 0;
+        await using var provider = new AmqpProvider(_ =>
+        {
+            if (++attempts == 1) throw new AmqpException("amqp:connection:forced", "maintenance");
+            throw new AmqpException("amqp:unauthorized-access", "denied");
+        }, warnings.Add);
+        var input = new MessagingInput("in", "bus", "Event", "target", "sender",
+            new Dictionary<string, string> { ["address"] = "queue" });
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+        var error = await Assert.ThrowsAsync<AmqpException>(() =>
+            provider.RunAsync(input, (_, _) => throw new InvalidOperationException(), timeout.Token));
+        Assert.Contains("denied", error.Message);
+        Assert.Equal(2, attempts);
+        Assert.Contains("amqp:connection:forced", Assert.Single(warnings));
+    }
 
     [Fact]
     public async Task MissingIdIsRejectedWithoutAdmission()
@@ -60,10 +99,14 @@ public class AmqpTests
         var options = new Dictionary<string, string> { ["address"] = "autoorg-dotnet" };
         var input = new MessagingInput("in", "bus", "Event", "target", "sender", options);
         var output = new MessagingOutput("out", "bus", "Event", options);
-        await using var provider = Factory.Create(new("bus", "amqp", new Dictionary<string, string>
+        var broker = new Address(Environment.GetEnvironmentVariable("AUTOORG_AMQP_URL")!);
+        var connections = new List<Connection>();
+        await using var provider = new AmqpProvider(async token =>
         {
-            ["url"] = Environment.GetEnvironmentVariable("AUTOORG_AMQP_URL")!
-        }));
+            var connection = await new ConnectionFactory().CreateAsync(broker, token);
+            connections.Add(connection);
+            return connection;
+        }, Console.Error.WriteLine);
         var sent = new BrokerMessage(Guid.NewGuid().ToString(), [0, 255],
             new Dictionary<string, string> { ["kind"] = "test" },
             new Dictionary<string, string> { ["correlation_id"] = "trace", ["subject"] = "event" }, "group");
@@ -81,6 +124,11 @@ public class AmqpTests
                 return Task.FromResult(AdmissionDisposition.Accept);
             }, stop.Token);
         }
+        // Two receiver runs share one long-lived output connection.
+        Assert.Equal(3, connections.Count);
+        Assert.False(connections[0].IsClosed);
+        await provider.DisposeAsync();
+        Assert.All(connections, connection => Assert.True(connection.IsClosed));
         Assert.Equal([sent.Id, sent.Id, "marker"], seen.Select(m => m.Id));
         Assert.All(seen, m =>
         {

@@ -1,4 +1,6 @@
+using System.Collections.Concurrent;
 using System.Globalization;
+using System.Net.Sockets;
 using System.Text;
 using Amqp;
 using Amqp.Framing;
@@ -10,32 +12,123 @@ public sealed class AmqpProviderFactory : IMessagingProviderFactory
 {
     public string Provider => "amqp";
 
-    public IMessagingProvider Create(MessagingConnection connection)
+    public IMessagingProvider Create(MessagingConnection connection) => Create(connection, Console.Error.WriteLine);
+
+    public IMessagingProvider Create(MessagingConnection connection, Action<string> warn)
+    {
+        var broker = Broker(connection);
+        return new AmqpProvider(token => new ConnectionFactory().CreateAsync(broker, token), warn);
+    }
+
+    public void Validate(MessagingConnection connection, IEnumerable<MessagingInput> inputs, IEnumerable<MessagingOutput> outputs)
+    {
+        Broker(connection);
+        foreach (var input in inputs)
+        {
+            Endpoint(input.Options);
+            Credit(input.Options);
+        }
+        foreach (var output in outputs) Endpoint(output.Options);
+    }
+
+    private static Address Broker(MessagingConnection connection)
     {
         if (!connection.Options.TryGetValue("url", out var url) ||
             !Uri.TryCreate(url, UriKind.Absolute, out var uri) ||
             uri.Scheme is not ("amqp" or "amqps") || uri.Host.Length == 0)
-            throw new ArgumentException("AMQP requires an amqp:// or amqps:// broker url.");
-        return new AmqpProvider(new Address(url));
+            throw new OrgBindingsValidationException("AMQP requires an amqp:// or amqps:// broker 'url'.");
+        try { return new Address(url); }
+        catch (Exception ex) when (ex is ArgumentException or FormatException or OverflowException)
+        {
+            // AMQPNetLite parser errors can include the original URL with credentials.
+            throw new OrgBindingsValidationException("AMQP requires a valid broker 'url'.");
+        }
+    }
+
+    internal static string Endpoint(IReadOnlyDictionary<string, string> options) =>
+        options.TryGetValue("address", out var address) && !string.IsNullOrWhiteSpace(address)
+            ? address : throw new OrgBindingsValidationException("AMQP requires 'address'.");
+
+    internal static int Credit(IReadOnlyDictionary<string, string> options)
+    {
+        if (!options.TryGetValue("credit", out var value)) return 1;
+        return int.TryParse(value, NumberStyles.None, CultureInfo.InvariantCulture, out var credit) && credit > 0
+            ? credit : throw new OrgBindingsValidationException("AMQP requires a positive integer 'credit'.");
     }
 }
 
-internal sealed class AmqpProvider(Address broker) : IMessagingProvider
+internal sealed class AmqpProvider(Func<CancellationToken, Task<Connection>> connect, Action<string> warn) : IMessagingProvider
 {
     private readonly CancellationTokenSource _closed = new();
+    private readonly ConcurrentDictionary<string, Destination> _destinations = new();
 
-    private static string Endpoint(IReadOnlyDictionary<string, string> options) =>
-        options.TryGetValue("address", out var address) && !string.IsNullOrWhiteSpace(address)
-            ? address : throw new ArgumentException("AMQP requires a non-empty address.");
+    private sealed class Destination
+    {
+        internal readonly SemaphoreSlim Gate = new(1);
+        internal SenderLink? Sender;
+
+        internal async Task ResetAsync()
+        {
+            var sender = Sender;
+            Sender = null;
+            if (sender != null) await CloseAsync(sender.Session.Connection);
+        }
+
+        internal async Task CloseSenderAsync()
+        {
+            await Gate.WaitAsync();
+            try { await ResetAsync(); }
+            finally { Gate.Release(); }
+        }
+    }
+
+    private static async Task CloseAsync(Connection connection)
+    {
+        if (connection.IsClosed) return;
+        try { await connection.CloseAsync(TimeSpan.FromSeconds(2), null); }
+        catch (Exception ex) when (ex is IOException or TimeoutException or SocketException or AmqpException)
+        {
+            // Closing an already disconnected transport must not mask the original error.
+        }
+    }
+
+    private static bool IsTransient(Exception ex) => ex switch
+    {
+        IOException or TimeoutException or SocketException => true,
+        AmqpException amqp => amqp.Error.Condition.ToString() is "amqp:connection:forced"
+            or "amqp:link:detach-forced" or "amqp:internal-error" or "amqp:resource-limit-exceeded",
+        _ => false
+    };
 
     public async Task RunAsync(MessagingInput input, Func<BrokerMessage, CancellationToken, Task<AdmissionDisposition>> admit,
         CancellationToken cancellationToken)
     {
-        var address = Endpoint(input.Options);
+        var address = AmqpProviderFactory.Endpoint(input.Options);
+        var credit = AmqpProviderFactory.Credit(input.Options);
         using var lifetime = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, _closed.Token);
         var token = lifetime.Token;
-        if (token.IsCancellationRequested) return;
-        var connection = await new ConnectionFactory().CreateAsync(broker, token);
+        var delay = 1;
+        while (!token.IsCancellationRequested)
+        {
+            try
+            {
+                await ConsumeAsync(address, credit, admit, () => delay = 1, token);
+            }
+            catch (Exception ex) when (IsTransient(ex))
+            {
+                if (token.IsCancellationRequested) return;
+                var reason = ex is AmqpException amqp ? amqp.Error.Condition.ToString() : ex.Message;
+                warn($"AMQP input '{input.Name}' disconnected ({reason}). Reconnecting in {delay}s.");
+                await Task.Delay(TimeSpan.FromSeconds(delay), token);
+                delay = Math.Min(30, delay * 2);
+            }
+        }
+    }
+
+    private async Task ConsumeAsync(string address, int credit,
+        Func<BrokerMessage, CancellationToken, Task<AdmissionDisposition>> admit, Action onDelivery, CancellationToken token)
+    {
+        var connection = await connect(token);
         try
         {
             var attached = new TaskCompletionSource<Attach>(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -48,20 +141,23 @@ internal sealed class AmqpProvider(Address broker) : IMessagingProvider
             };
             var receiver = new ReceiverLink(new Session(connection), Guid.NewGuid().ToString(), request,
                 (_, response) => attached.TrySetResult(response));
-            receiver.AddClosedCallback((_, _) => attached.TrySetException(new IOException("AMQP attach failed.")));
+            receiver.AddClosedCallback((_, error) => attached.TrySetException(error == null
+                ? new IOException("AMQP attach failed.") : new AmqpException(error)));
             var peer = await attached.Task.WaitAsync(TimeSpan.FromSeconds(30), token);
             // An omitted snd-settle-mode (attach field 3) means mixed, not unsettled.
             if (!peer.HasField(3) || peer.SndSettleMode != SenderSettleMode.Unsettled)
-                throw new IOException("AMQP input requires unsettled deliveries.");
-            receiver.SetCredit(1, true);
+                throw new InvalidOperationException("AMQP input requires unsettled deliveries.");
+            receiver.SetCredit(credit, true);
             while (!token.IsCancellationRequested)
             {
                 using var delivery = await receiver.ReceiveAsync(TimeSpan.FromMilliseconds(250));
                 if (delivery is null)
                 {
+                    if (receiver.Error is { } error) throw new AmqpException(error);
                     if (receiver.IsClosed) throw new IOException("AMQP receiver closed unexpectedly.");
                     continue;
                 }
+                onDelivery();
                 switch (await AdmitAsync(delivery, address, admit, token))
                 {
                     case AdmissionDisposition.Accept: receiver.Accept(delivery); break;
@@ -72,7 +168,7 @@ internal sealed class AmqpProvider(Address broker) : IMessagingProvider
         }
         finally
         {
-            await connection.CloseAsync();
+            await CloseAsync(connection);
         }
     }
 
@@ -118,14 +214,29 @@ internal sealed class AmqpProvider(Address broker) : IMessagingProvider
 
     public async Task SendAsync(MessagingOutput output, BrokerMessage message, CancellationToken cancellationToken)
     {
-        var address = Endpoint(output.Options);
+        var address = AmqpProviderFactory.Endpoint(output.Options);
         ArgumentException.ThrowIfNullOrWhiteSpace(message.Id);
         using var lifetime = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, _closed.Token);
-        lifetime.Token.ThrowIfCancellationRequested();
-        var connection = await new ConnectionFactory().CreateAsync(broker, lifetime.Token);
+        var token = lifetime.Token;
+        var destination = _destinations.GetOrAdd(address, _ => new Destination());
+        await destination.Gate.WaitAsync(token);
         try
         {
-            var sender = new SenderLink(new Session(connection), Guid.NewGuid().ToString(), address);
+            token.ThrowIfCancellationRequested();
+            if (destination.Sender is not { IsClosed: false, Session.IsClosed: false, Session.Connection.IsClosed: false })
+            {
+                await destination.ResetAsync();
+                var connection = await connect(token);
+                try
+                {
+                    destination.Sender = new SenderLink(new Session(connection), Guid.NewGuid().ToString(), address);
+                }
+                catch
+                {
+                    await CloseAsync(connection);
+                    throw;
+                }
+            }
             using var delivery = new Message
             {
                 Header = new Header { Durable = true },
@@ -138,13 +249,23 @@ internal sealed class AmqpProvider(Address broker) : IMessagingProvider
                 delivery.Properties.CorrelationId = correlation;
             if (message.Metadata.TryGetValue("subject", out var subject)) delivery.Properties.Subject = subject;
             foreach (var (key, value) in message.Headers) delivery.ApplicationProperties[key] = value;
-            await sender.SendAsync(delivery, TimeSpan.FromSeconds(30)).WaitAsync(lifetime.Token);
+            await destination.Sender.SendAsync(delivery, TimeSpan.FromSeconds(30)).WaitAsync(token);
+        }
+        catch
+        {
+            // The result may be uncertain. Leave retry decisions to the outbox.
+            await destination.ResetAsync();
+            throw;
         }
         finally
         {
-            await connection.CloseAsync();
+            destination.Gate.Release();
         }
     }
 
-    public ValueTask DisposeAsync() => new(_closed.CancelAsync());
+    public async ValueTask DisposeAsync()
+    {
+        await _closed.CancelAsync();
+        await Task.WhenAll(_destinations.Values.Select(destination => destination.CloseSenderAsync()));
+    }
 }
