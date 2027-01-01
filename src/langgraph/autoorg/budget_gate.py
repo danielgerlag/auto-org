@@ -44,7 +44,7 @@ class BudgetGate:
 
         Raises `ToolBudgetExceededError` when the correlation can't afford the call."""
         try:
-            with self.tracker.reserve_tool_call(ctx["correlation_id"], tool_name, ctx["idempotency_key"]) as cost:
+            with self.tracker.reserve_tool_call(ctx["correlation_id"], tool_name, ctx["idempotency_key"], op_name=op_name) as cost:
                 return adapter(op_name, ctx, args), cost or None
         except ToolBudgetExceededError as exc:
             self._record_breach(exc.snapshot, str(exc))
@@ -53,7 +53,7 @@ class BudgetGate:
     def record_model_usage(
         self, correlation_id: str, tier: str, input_tokens: int, output_tokens: int, *, explicit_usd: float | None = None,
     ) -> None:
-        """Adds a model call to the correlation's spend. A resulting breach is reported when the next step is denied."""
+        """Adds a model call to the correlation's spend. The agent checks for a breach at turn completion."""
         self.tracker.record_model_usage(correlation_id, tier, input_tokens, output_tokens, explicit_usd=explicit_usd)
 
     def _record_breach(self, spent: BudgetSnapshot, reason: str) -> None:

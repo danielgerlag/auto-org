@@ -128,11 +128,14 @@ class EnvelopeRouter:
     def _route_to_agent(
         self, agent: AgentBinding, version: BundleVersion, envelope: OrgEnvelope, context: DeliveryContext, cascade: Cascade,
     ) -> None:
-        result = self._run_agent(agent, version, envelope, context, cascade)
+        hops: dict[str, int | None] = {}
+        result = self._run_agent(agent, version, envelope, context, cascade, hops)
         context.report_outcome(envelope, result.outcome)
         emitted = []
         for message in result.emitted:
-            hop_count = self._find_hop(message, envelope.correlation_id, context)
+            # A replay has no tool call. Reapply the limit to the original emits, including dropped ones.
+            key = message["envelope_id"]
+            hop_count = hops[key] if key in hops else self._find_hop(message, envelope.correlation_id, context)
             if hop_count is not None:
                 emitted.append(DeliverEnvelope(OrgEnvelope(
                     message["envelope_id"], envelope.correlation_id, message["sender"], message["target"], message["msg_type"],
@@ -159,14 +162,18 @@ class EnvelopeRouter:
 
     def _run_agent(
         self, agent: AgentBinding, version: BundleVersion, envelope: OrgEnvelope, context: DeliveryContext, cascade: Cascade,
+        hops: dict[str, int | None],
     ) -> AgentTurnResult:
         """Runs the turn within the agent's concurrency limit, which its messages no longer count against."""
         with self._flow.acquire_target_permit_or_defer(envelope.target, context.internal, context.retry) or nullcontext():
             if envelope.envelope_id and not self._agent_messages.add(f"{envelope.target}\0{envelope.envelope_id}"):
                 delivery_metrics().add_agent_rerun(version.org_name, envelope.target)
+            def on_emit(message: dict[str, Any]) -> None:
+                hops[message["envelope_id"]] = self._find_hop(message, envelope.correlation_id, context)
+
             activation = AgentActivation(
                 agent, envelope.correlation_id, envelope.envelope_id, envelope.sender, envelope.msg_type,
-                coerce_payload(agent.messages, envelope.msg_type, envelope.payload))
+                coerce_payload(agent.messages, envelope.msg_type, envelope.payload), on_emit)
             # Reserve a public request's place in the conversation's queue, so a full queue sheds it before any budget or
             # model work.
             conversation = self.agent_turns.find_conversation_lock(activation) if context.ingress_root else None

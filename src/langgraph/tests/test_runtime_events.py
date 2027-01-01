@@ -151,6 +151,13 @@ def pending(engine):
     return engine.actor_store.load_one("Desk", "A").pending_batches
 
 
+def test_no_emit_escalates_after_agent_run(tmp_path, bundle):
+    with engine_for(tmp_path, bundle, reply()) as engine:
+        submit(engine, "Question", {"body": "hi"}, target="Helper")
+        assert engine.escalations == ["Lead:run:AgentDidNotEmit"]
+        assert [e["eventKind"] for e in engine.flight_log][-2:] == ["AGENT_RUN", "MAX_TURNS_ESCALATE"]
+
+
 def test_permanent_model_failure_escalates_and_acknowledges_the_batch(tmp_path, bundle):
     with engine_for(tmp_path, bundle, status_error(400)) as engine:
         ask(engine)

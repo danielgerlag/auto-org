@@ -246,6 +246,14 @@ Every runtime records the same event names and JSON fields, so Mission Control a
 
 `AGENT_RUN`, `AGENT_ERROR` and `JUDGE_EVAL` carry latency, tokens and cost. Tool events carry latency and cost. Other actor turn events carry latency. A runtime may add fields and event names, but must not rename these.
 
+Record decisions when made. For local delivery, `ACTOR_TURN` and `AGENT_RUN` follow in-turn actions and precede consequences of the result. In particular:
+
+* Record `AGENT_EMIT` and any hop-limit drop at the emit call, before `AGENT_RUN`. Store the original emits for redelivery and apply the limit again on replay, without rerunning the model.
+* When an agent with output routes finishes normally without emitting, record `AGENT_RUN` then `MAX_TURNS_ESCALATE` with reason `AgentDidNotEmit`. This is distinct from explicit escalation and from model failure.
+* Report a correlation budget crossed by model usage at turn settlement before `AGENT_RUN` or `AGENT_ERROR`, unless already reported by that turn's tool. Record each later denial too. Include the operation in a tool refusal. Retry diagnostics retain fractional seconds for subsecond deadlines.
+
+The engine's escalation list answers **which** escalations occurred: distinct strings in first-seen order. Use the flight log for **how often**; repeated reports are not suppressed.
+
 The hosts now agree on a previously unspecified ordering: record `ACTOR_TURN` when the turn commits, **before** delivering its effects, including for a stateless actor. A later delivery failure must not erase the completed turn.
 
 ### Replay and shadow records
@@ -326,7 +334,7 @@ aorg certify --adapter "node dist/tck-adapter.js" --json
 ### Comparing generated workflows
 
 ```bash
-aorg certify --compare --builtin dotnet --adapter "python -m autoorg.tck_adapter" --seed 42 --count 32
+aorg certify --compare --builtin dotnet --adapter "python -m autoorg.tck_adapter" --seed 42 --count 128
 aorg certify --compare --builtin dotnet --builtin dotnet --seconds 30
 aorg certify --compare --builtin dotnet --adapter "python -m autoorg.tck_adapter" --seed 42 --case 7
 ```
@@ -335,13 +343,20 @@ Give two targets in left-to-right order. Each is `--builtin dotnet` or `--adapte
 
 The CLI prints the seed (random unless supplied) before starting. Use nonnegative 32-bit seeds and zero-based case numbers. The default is 100 cases. Choose one of `--count N`, `--seconds N` (positive, checked between whole workflows), or `--case N` with `--seed` for direct replay. Replay a timed run at the same revision with its printed seed and completed count. `--timeout-ms N` bounds each adapter operation (default 30000). Exit 0 means agreement, 1 means **Difference** or **Incomplete** (including malformed evidence, timeout or crash), 2 means usage error and 130 cancellation.
 
-Each case draws a program and inputs from its own SplitMix64 stream. It exercises checked Int arithmetic, Float extremes, UTF-16 string lengths, sets and ordered lists, bound decision thresholds, guards, extern contracts, duplicate deliveries, stash replay, stateless forwarding and two overlapping reentrant turns with real outbox delivery. Scripts pause calls rather than sleeping. Every request uses a fresh engine and isolated bindings directory. The first difference reports the one-based step, field, both values and replay command. The printed temporary directory holds `workflow.aorg`, `bindings.toml` and `inputs.json` (including scripts); `reduced` removes steps while preserving the same first field and values, keeping the pause transaction together. Copy it before temporary storage is cleaned.
+Each case draws a program and inputs from its own SplitMix64 stream. Cases 0–39 preserve the original actor corpus: checked Int arithmetic, Float extremes, UTF-16 string lengths, sets and ordered lists, bound decision thresholds, guards, extern contracts, duplicate deliveries, stash replay, stateless forwarding and overlapping reentrant turns with real outbox delivery.
+
+Starting at case 40, every 16 cases interleave those programs with nine more families. They vary grants, private writes, staged proposals, curation and appends; token, cost and latency limits across keys; actor/agent and agent/agent routes under `max_hops`; immediate and late role answers and timeouts; temporary, unknown and permanent tool failures, partial delivery and retry windows; scripted model calls, failures and retries; law swaps, in-place upgrades and draining; and shadow tunables. The virtual clock advances explicitly. No provider or live SLA scanner participates. The generator uses finite templates and compatible state schemas, not arbitrary programs, external databases or distributed scheduling.
+
+Every request uses a fresh engine and isolated bindings directory. The first difference reports the one-based step, field, both values and replay command. The printed temporary directory holds `workflow.aorg`, `bindings.toml`, `inputs.json` (including scripts and replacement manifests) and any relative shadow file. `reduced` removes steps while preserving the same first field and values, keeping pause transactions together. Copy it before temporary storage is cleaned.
 
 Comparison uses the raw `run_scenario` results, not TCK verdicts. Keep flight order and cross-kind observation order separately, including duplicates. Compare IDs (including deterministic actor-v1 batch, effect and envelope IDs), root links, caller and idempotency keys, payloads, state, ordered lists and JSON numbers exactly, without a floating-point tolerance. Normalization is limited to:
 
 * Object member order, equivalent JSON number spellings, unordered actor and budget rows, paused names, processed IDs, ledger entries, set-field names and declared sets; omitted batch defaults follow §3.
 * Flight `eventId`, `timestamp`, `latencyMs` and batch `created_at_utc` are host-generated, not virtual time.
-* Host diagnostic text for `EXTERNAL_OUT` (the payload is compared separately) and `ACTOR_GUARD_BLOCK`; compare `CONTRACT_VIOLATION` by code. Map the two hosts' contract exception classes and messages to the same `EVAL_ERROR` or `ENSURES_VIOLATION` code. Other errors remain literal. These rules never match similarly named user fields.
+* Host diagnostic text for `EXTERNAL_OUT` (the payload is compared separately) and `ACTOR_GUARD_BLOCK`; compare `CONTRACT_VIOLATION` by code. Map the two hosts' contract exception classes and messages to the same `EVAL_ERROR` or `ENSURES_VIOLATION` code. Map equivalent scripted HTTP and unknown exception names (including model failure flights and escalations), tool-budget exception names and memory-denial wording. Preserve failure category, grant, principal, operation and ledger.
+* Compare retry timestamps as UTC instants, not ISO formatting. Only between MAF and LangGraph, omit the MAF-only `never_sent` flag (§3); same-runtime comparisons keep it. Ignore the shadow host clock `TimestampUtc` and fold shadow outcome casing, not decisions or intents.
+* Normalize swap policy spelling, `ROLE_TASK_EXPIRED` detail to task name and `AGENT_EMIT` detail to message and target. Hosts render different context in these strings; compare role requests, scripted answers, emitted arguments, deliveries and commits separately.
+* Model instructions, steering, assistant/tool transcript formatting and representations of tool results are host-specific. Compare inbound user messages with LF endings, deployment, agent, correlation, offered functions, every scripted answer (including call arguments), ordering, tokens, costs and effects. This does not test prompt quality. None of these rules remove similarly named user fields.
 
 #### Known difference: integer written to Float state
 
@@ -556,7 +571,7 @@ Return `{steps:[...]}` with exactly one entry per input step, including advances
 | `read` | `entries` (strings). |
 | `error` | `type, message` (host exception class and diagnostic). |
 
-`events` contains that step's full flight records (§7), in host log order. There is **no** common sequence number between flights and observations. Do not infer cross-stream order from timestamps. A stateless actor's `ACTOR_TURN` flight may precede or follow its `EXTERNAL_OUT` flight; the output observation always records the actual delivery. Preserve the observed order of independent keys during recovery, but no cross-host order is guaranteed between independent batches. Within each batch, effects and replay envelopes are ordered. Generated event IDs, timestamps, wall-clock latencies, host diagnostics, model prompt formatting and transcript representation are raw evidence, not portable identities.
+`events` contains that step's full flight records (§7), in host log order. There is **no** common sequence number between flights and observations. Do not infer cross-stream order from timestamps. For local delivery a stateless actor's `ACTOR_TURN` precedes its `EXTERNAL_OUT`; the output observation always records actual delivery. Preserve the observed order of independent keys during recovery, but no cross-host order is guaranteed between independent batches. Within each batch, effects and replay envelopes are ordered. Generated event IDs, timestamps, wall-clock latencies, host diagnostics, model prompt formatting and transcript representation are raw evidence, not portable identities.
 
 Full snapshots:
 

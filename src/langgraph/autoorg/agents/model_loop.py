@@ -158,8 +158,8 @@ class ModelLoop:
             return f"ERROR: tool call '{call.get('name')}' failed: {exc}"
 
     def _escalate(self, state: _State) -> dict[str, Any]:
-        role = self._activation.agent["escalatesToRole"]
-        record_harness_escalation(self._activation, self._record_flight, state["escalation_reason"] or f"Escalated to {role}")
+        if state["escalation_reason"]:
+            record_harness_escalation(self._activation, self._record_flight, state["escalation_reason"])
         return {"escalated": True}
 
     def _after_model(self, state: _State) -> str:

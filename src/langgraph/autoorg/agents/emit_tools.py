@@ -63,6 +63,8 @@ class EmitTools:
             "payload": coerced,
         })
         self._record_flight(activation.correlation_id, f"Agent:{activation.agent_name}", "AGENT_EMIT", f"{msg_type} -> {target}")
+        if activation.on_emit is not None:
+            activation.on_emit(turn.use.emitted[-1])
         return f"Queued {msg_type} -> {target}"
 
     def _reject(self, activation: AgentActivation, msg_type: str, target: str, reason: str) -> str:

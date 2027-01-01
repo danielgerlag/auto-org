@@ -68,6 +68,7 @@ class ExternalTools:
             with push_caller_sandbox(turn.use.caller_sandbox), turn.use.holding_locks():
                 result, cost = self._budget.invoke_tool(adapter, tool_name, op["name"], ctx, coerced)
         except ToolBudgetExceededError as exc:
+            turn.use.budget_breach_recorded = True
             return f"BUDGET_EXCEEDED: {exc}"
         latency_ms = int((time.monotonic() - started) * 1000)
         returns_file = contains_file_type(op["returnType"])

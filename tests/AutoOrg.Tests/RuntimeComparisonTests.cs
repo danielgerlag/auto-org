@@ -7,6 +7,78 @@ namespace AutoOrg.Tests;
 public sealed class RuntimeComparisonTests
 {
     [Fact]
+    public async Task Generated_advanced_scenarios_preserve_causal_order_and_evidence()
+    {
+        await using var runtime = new DotNetRuntimeTckAdapter();
+        await CheckAdvanced(runtime);
+    }
+
+    [PythonLangGraphVenvFact]
+    public async Task LangGraph_advanced_scenarios_preserve_causal_order_and_evidence()
+    {
+        await using var runtime = new StdioRuntimeTckAdapter([PythonLangGraphVenvFactAttribute.PythonPath, "-m", "autoorg.tck_adapter"]);
+        await CheckAdvanced(runtime);
+    }
+
+    private static async Task CheckAdvanced(IRuntimeTckAdapter runtime)
+    {
+        var dir = Directory.CreateTempSubdirectory();
+        try
+        {
+            async Task<JsonArray> Run(int index, int seed = 42)
+            {
+                var sample = ComparisonCase.Generate(seed, index);
+                var replay = ComparisonCase.Generate(seed, index);
+                Assert.Equal(sample.Source, replay.Source);
+                Assert.Equal(sample.Bindings, replay.Bindings);
+                Assert.Equal(sample.Inputs.ToJsonString(), replay.Inputs.ToJsonString());
+                Assert.Equal(sample.Sidecars, replay.Sidecars);
+                var request = sample.Request(dir.FullName, sample.Manifest());
+                var result = await runtime.InvokeAsync("run_scenario", request);
+                Assert.True(result.Ok, result.Describe());
+                Assert.Null(ScenarioEvidence.Compare(request, result, result, sample.Sidecars != null));
+                var copy = new TckResponse(true, result.Result!.DeepClone().AsObject());
+                var steps = copy.Result!["steps"]!.AsArray();
+                if (index == 45) steps[0]!["shadow"]!.AsArray().Clear();
+                else if (index == 53) steps[0]!["memory"]!.AsObject().Remove("Notes");
+                else if (index == 51) steps[0]!["observations"]!.AsArray().Last()!.AsObject().Remove("taskId");
+                else if (index == 41)
+                {
+                    var calls = steps[0]!["observations"]!.AsArray();
+                    calls.Remove(calls.First(r => r!["kind"]!.ToString() == "model"));
+                }
+                else return steps;
+                Assert.Throws<InvalidDataException>(() => ScenarioEvidence.Compare(request, copy, copy, sample.Sidecars != null));
+                return result.Result!["steps"]!.AsArray();
+            }
+            static string[] Events(JsonNode? step) => step!["events"]!.AsArray().Select(e => e!["eventKind"]!.ToString()).ToArray();
+            var hops = await Run(41);
+            Assert.Equal(["AGENT_EMIT", "DELIVERY_MAX_HOPS_EXCEEDED", "AGENT_RUN"], Events(hops[0])[^3..]);
+            var noEmit = await Run(72);
+            Assert.Equal(["AGENT_RUN", "MAX_TURNS_ESCALATE"], Events(noEmit[0])[^2..]);
+            Assert.Equal("Lead:C:AgentDidNotEmit", Assert.Single(noEmit[0]!["escalations"]!.AsArray())!.ToString());
+            var breach = await Run(47);
+            Assert.Single(breach.Last()!["escalations"]!.AsArray());
+            Assert.Equal(2, breach.SelectMany(Events).Count(e => e == "BUDGET_EXCEEDED"));
+            var tokens = await Run(46);
+            Assert.Contains("BUDGET_EXCEEDED", Events(tokens[0]));
+            Assert.DoesNotContain("AGENT_RUN", Events(tokens[1]));
+            var retry = await Run(65, 2);
+            Assert.Contains(retry.Last()!["events"]!.AsArray(), e => e!["detail"]!.ToString().Contains("next=1970-01-01T00:00:04.001000Z"));
+            var role = await Run(51);
+            Assert.Contains("EXTERNAL_OUT", Events(role[2]));
+            var memory = await Run(53);
+            Assert.Single(memory[1]!["memory"]!["Notes"]!["staged"]!.AsArray());
+            Assert.Empty(memory.Last()!["memory"]!["Notes"]!["staged"]!.AsArray());
+            var upgrade = await Run(43);
+            Assert.NotEqual(upgrade[0]!["lawSha256"]!.ToString(), upgrade[1]!["lawSha256"]!.ToString());
+            Assert.Equal(2, (await Run(45)).Last()!["shadow"]!.AsArray().Count);
+            Assert.Contains("OUTBOX_BATCH_RETRY_FAILED", (await Run(232)).SelectMany(Events));
+        }
+        finally { dir.Delete(true); }
+    }
+
+    [Fact]
     public void Case_is_random_access_and_has_no_wall_clock_or_platform_newlines()
     {
         var sample = ComparisonCase.Generate(42, 19);

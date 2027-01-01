@@ -204,6 +204,7 @@ class CorrelationBudgetTracker:
     @contextmanager
     def reserve_tool_call(
         self, correlation_id: str, tool_name: str, idempotency_key: str | None = None,
+        *, op_name: str | None = None,
     ) -> Iterator[float]:
         """Reserve a fixed price atomically and settle once, even on an ambiguous adapter failure.
 
@@ -215,7 +216,8 @@ class CorrelationBudgetTracker:
             cost = 0.0 if replay else self._tool_price(tool_name)
             self._evaluate_locked(ledger, projected_usd=cost)
             if ledger.breached:
-                raise ToolBudgetExceededError(self._to_snapshot(correlation_id, ledger), tool_name)
+                operation = f"{tool_name}.{op_name}" if op_name else tool_name
+                raise ToolBudgetExceededError(self._to_snapshot(correlation_id, ledger), operation)
             # Even a free effect can be retried after a hot swap introduces a price or a cap.
             if not replay and idempotency_key is not None:
                 effects.add(idempotency_key)

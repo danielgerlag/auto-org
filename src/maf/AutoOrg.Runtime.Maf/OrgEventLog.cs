@@ -13,7 +13,7 @@ internal sealed class OrgEventLog
 
     private readonly List<FlightEvent> _flights = [];
     private readonly OrgTelemetryTracker _telemetry = new();
-    private readonly HashSet<string> _escalations = new(StringComparer.Ordinal);
+    private readonly OrderedDictionary<string, bool> _escalations = new(StringComparer.Ordinal);
 
     public event Action<RealtimeOrgSignal>? OnSignal;
     public bool HasSignalObservers => OnSignal is not null;
@@ -22,7 +22,7 @@ internal sealed class OrgEventLog
 
     public IReadOnlyList<FlightEvent> Flights { get { lock (_flights) return _flights.ToList(); } }
     public int FlightCount { get { lock (_flights) return _flights.Count; } }
-    public IReadOnlyCollection<string> Escalations { get { lock (_escalations) return _escalations.ToList(); } }
+    public IReadOnlyCollection<string> Escalations { get { lock (_escalations) return _escalations.Keys.ToList(); } }
 
     public void WriteError(string line) => (OnErrorLog ?? Console.Error.WriteLine)(line);
 
@@ -83,7 +83,7 @@ internal sealed class OrgEventLog
 
     public void RecordEscalation(string escalation)
     {
-        lock (_escalations) _escalations.Add(escalation);
+        lock (_escalations) _escalations.TryAdd(escalation, true);
     }
 
     /// <summary>

@@ -8,7 +8,8 @@ internal sealed record ScenarioDifference(int Step, string Field, string Left, s
 
 internal static class ScenarioEvidence
 {
-    internal static ScenarioDifference? Compare(JsonObject request, TckResponse left, TckResponse right)
+    internal static ScenarioDifference? Compare(JsonObject request, TckResponse left, TckResponse right,
+        bool shadow = false, bool mafVsLangGraph = false)
     {
         JsonArray Read(TckResponse response, string side)
         {
@@ -17,7 +18,9 @@ internal static class ScenarioEvidence
             var copy = steps.DeepClone().AsArray();
             var correlations = new HashSet<string>();
             var actors = new HashSet<(string, string)>();
-            int paused = 0;
+            var paused = new Dictionary<string, string>();
+            var ir = request["bundle"]!["ir"]!;
+            int shadows = 0;
             for (int i = 0; i < copy.Count; i++)
             {
                 try
@@ -25,15 +28,16 @@ internal static class ScenarioEvidence
                     var input = request["steps"]![i]!;
                     if (input["envelope"] is { } env) correlations.Add(env["correlationId"]!.ToString());
                     if (copy[i] is not JsonObject step) throw new InvalidDataException("Missing step object");
-                    Normalize(step, request["bundle"]!["ir"]!, input, correlations, actors, paused);
-                    paused = step["paused"]!.AsArray().Count;
+                    if (input["bundle"] is { } bundle) ir = bundle["ir"]!;
+                    if (shadow && input["op"]!.ToString() == "submit") shadows++;
+                    Normalize(step, ir, input, correlations, actors, shadows, mafVsLangGraph, paused);
                 }
                 catch (Exception ex) when (ex is InvalidDataException or InvalidOperationException or ArgumentException or FormatException)
                 {
                     throw new InvalidDataException($"{side}, step {i + 1}: {ex.Message}", ex);
                 }
             }
-            if (paused != 0) throw new InvalidDataException($"{side}: outstanding pauses");
+            if (paused.Count != 0) throw new InvalidDataException($"{side}: outstanding pauses");
             return copy;
         }
         var a = Read(left, "left");
@@ -107,21 +111,24 @@ internal static class ScenarioEvidence
     }
 
     private static void Normalize(JsonObject step, JsonNode ir, JsonNode input, HashSet<string> correlations,
-        HashSet<(string, string)> committed, int previouslyPaused)
+        HashSet<(string, string)> committed, int shadows, bool mafVsLangGraph, Dictionary<string, string> paused)
     {
         Require(step, "elapsedMs:int paused:array observations:array events:array lawSha256 escalations:array actors:array memory:object privateMemory:array budgets:array shadow:array");
         Strings(step["paused"]!.AsArray(), true);
         Strings(step["escalations"]!.AsArray());
-        if (step["shadow"]!.AsArray().Count != 0 || step["memory"]!.AsObject().Count != 0 || step["privateMemory"]!.AsArray().Count != 0)
-            throw new InvalidDataException("Unexpected memory or shadow data for actor-only run");
+        NormalizeSnapshots(step, ir, shadows, mafVsLangGraph);
+        var escalations = step["escalations"]!.AsArray();
+        for (int i = 0; mafVsLangGraph && i < escalations.Count; i++)
+            escalations[i] = ModelError(escalations[i]!.ToString());
         JsonArray State(string name) => ir["actors"]!.AsArray().Single(a => a!["name"]!.ToString() == name)!["stateFields"]!.AsArray();
         void Payload(JsonObject row, string message)
             => Fields(row["payload"]!.AsObject(), ir["messages"]!.AsArray().Single(m => m!["name"]!.ToString() == message)!["fields"]!.AsArray());
-        void Envelope(JsonObject env)
+        void Envelope(JsonObject env, bool role = false)
         {
             Require(env, "envelope_id correlation_id sender target msg_type payload:object");
             if (env.ContainsKey("root_envelope_id")) Require(env, "root_envelope_id:string?");
-            Payload(env, env["msg_type"]!.ToString());
+            if (role) Require(env["payload"]!.AsObject(), "role hash");
+            else Payload(env, env["msg_type"]!.ToString());
         }
         void Batch(JsonObject batch, JsonArray fields)
         {
@@ -141,7 +148,10 @@ internal static class ScenarioEvidence
             {
                 if (!batch.ContainsKey(name)) batch[name] = null;
                 Require(batch, name + (name == "last_error" ? ":string?" : ":time?"));
+                if (name != "last_error" && batch[name] != null)
+                    batch[name] = batch[name]!.GetValue<DateTimeOffset>().UtcTicks;
             }
+            if (mafVsLangGraph) batch.Remove("never_sent");
             Strings(batch["memory_groups"]!.AsArray());
             Fields(batch["approval_fields"]!.AsObject(), fields);
             foreach (var env in Rows(batch, "replay_envelopes")) Envelope(env);
@@ -156,6 +166,16 @@ internal static class ScenarioEvidence
                         break;
                     case "invoke_tool":
                         Require(effect, "tool_name op_name idempotency_key args:object");
+                        break;
+                    case "assign_role_task":
+                        Require(effect, "role_name task_name bound_hash context_args:object response_envelope:object");
+                        Envelope(effect["response_envelope"]!.AsObject(), role: true);
+                        break;
+                    case "append_memory": case "curate_memory":
+                        Require(effect, "memory_name entry");
+                        break;
+                    case "escalate":
+                        Require(effect, "role_name reason");
                         break;
                     default: throw new InvalidDataException("Unexpected effect kind");
                 }
@@ -183,8 +203,36 @@ internal static class ScenarioEvidence
                 case "extern":
                     Require(row, "index:int answer:object name args:object");
                     break;
+                case "role":
+                    Require(row, "index:int answer:object correlationId actor key role task boundHash contextArgs:object taskId");
+                    break;
+                case "model":
+                    Require(row, "index:int answer:object agent deployment correlationId instructions tools:array messages:array");
+                    Strings(row["tools"]!.AsArray());
+                    var inbound = new JsonArray();
+                    foreach (var message in Rows(row, "messages"))
+                    {
+                        Require(message, "role");
+                        if (!message.ContainsKey("text")) throw new InvalidDataException("Missing message text");
+                        if (message["role"]!.ToString() == "user")
+                            inbound.Add(message["text"]?.GetValue<string>().ReplaceLineEndings("\n"));
+                    }
+                    if (inbound.Count == 0) throw new InvalidDataException("Missing inbound model message");
+                    if (mafVsLangGraph)
+                    {
+                        row["messages"] = inbound;
+                        row.Remove("instructions");
+                    }
+                    break;
+                case "modelRetry": Require(row, "delayMs:int"); break;
+                case "judge": Require(row, "index:int answer:object name evidence:array"); break;
+                case "read":
+                    Require(row, "entries:array");
+                    Strings(row["entries"]!.AsArray());
+                    break;
                 case "error":
                     Require(row, "type message");
+                    if (mafVsLangGraph) NormalizeError(row);
                     if (row["type"]!.ToString() is "OrgSecurityViolationException" or "OrgContractViolationError")
                     {
                         foreach (var code in new[] { "ENSURES_VIOLATION", "EVAL_ERROR" })
@@ -208,8 +256,9 @@ internal static class ScenarioEvidence
             flight.Remove("latencyMs");
             if (flight["eventKind"]!.ToString() is "EXTERNAL_OUT" or "ACTOR_GUARD_BLOCK")
                 flight.Remove("detail");
-            if (flight["eventKind"]!.ToString() == "CONTRACT_VIOLATION")
+            else if (flight["eventKind"]!.ToString() == "CONTRACT_VIOLATION")
                 flight["detail"] = flight["detail"]!.ToString().Split(':')[0];
+            else if (mafVsLangGraph) NormalizeDetail(flight);
         }
         if (input["op"]!.ToString() == "submit" && !events.Any(e => e["eventKind"]!.ToString() == "EXTERNAL_IN"
                 && e["correlationId"]!.ToString() == input["envelope"]!["correlationId"]!.ToString()))
@@ -227,13 +276,33 @@ internal static class ScenarioEvidence
                 throw new InvalidDataException($"Incomplete stateless turn evidence for {name}");
         }
         // Calls are observed on entry; their flight is recorded on return, possibly in a later step.
-        if (Count("tool") + previouslyPaused != Flights("ACTOR_TOOL_CALL") + Flights("OUTBOX_IRREVERSIBLE_CALL") + step["paused"]!.AsArray().Count
+        string? resumed = null;
+        if (input["op"]!.ToString() == "resume" && !paused.Remove(input["name"]!.ToString(), out resumed))
+            throw new InvalidDataException("Missing pause");
+        foreach (var row in observations)
+        {
+            var name = row["kind"]!.ToString() == "modelRetry" ? "modelRetry" : row["answer"]?["pause"]?.ToString();
+            if (name != null && !paused.TryAdd(name, row["kind"]!.ToString())) throw new InvalidDataException("Duplicate pause");
+        }
+        int returnedTools = observations.Count(o => o["kind"]!.ToString() == "tool"
+            && o["answer"]!["failure"] == null && o["answer"]!["pause"] == null);
+        if (resumed == "tool") returnedTools++;
+        var failedCalls = events.Count(e => e["eventKind"]!.ToString() is "OUTBOX_BATCH_RETRY_FAILED" or "OUTBOX_BATCH_DEAD"
+            && e["detail"]!.ToString().Split(" error=").Last() is "temporary" or "permanent" or "unknown");
+        if (!paused.Keys.ToHashSet().SetEquals(step["paused"]!.AsArray().Select(n => n!.ToString()))
+            || returnedTools != Flights("ACTOR_TOOL_CALL") + Flights("OUTBOX_IRREVERSIBLE_CALL")
+            || failedCalls > observations.Count(o => o["answer"]?["failure"] != null)
             || Count("output") != Flights("EXTERNAL_OUT") || Count("extern") != Flights("EXTERN_FN_CALL")
             || Count("error") < Flights("CONTRACT_VIOLATION")
             || Count("commit") != Flights("ACTOR_STASHED") + events.Count(e => e["eventKind"]!.ToString() == "ACTOR_TURN"
                 && !e["principal"]!.ToString().EndsWith("[stateless]", StringComparison.Ordinal))
-            || events.Count <= (input["op"]!.ToString() == "submit" ? 1 : 0) && observations.Count == 0)
-            throw new InvalidDataException("Incomplete actor observations or flight records");
+            || Count("role") != Flights("ROLE_TASK_REQUESTED") || Count("modelRetry") != Flights("MODEL_RATE_LIMIT_RETRY")
+            || Count("model") != Count("modelRetry") + Flights("AGENT_RUN") + Flights("AGENT_ERROR")
+                + Flights("AGENT_EMIT") + Flights("MEMORY_PROPOSE") + Flights("PRIVATE_MEMORY_WRITE")
+            || input["op"]!.ToString() == "read" && Count("read") + Count("error") != 1
+            || input["op"]!.ToString() is "hotSwap" or "upgrade" && Flights("BUNDLE_HOT_SWAPPED") + Count("error") != 1
+            || input["op"]!.ToString() is "submit" or "resume" && events.Count <= Flights("EXTERNAL_IN") && observations.Count == 0)
+            throw new InvalidDataException("Incomplete observations or flight records");
         var stored = new HashSet<(string, string)>();
         foreach (var row in Rows(step, "actors"))
         {
@@ -262,6 +331,86 @@ internal static class ScenarioEvidence
         Sort(step["budgets"]!.AsArray(), n => n["correlationId"]!.ToString());
         if (!correlations.SetEquals(Rows(step, "budgets").Select(b => b["correlationId"]!.ToString())))
             throw new InvalidDataException("Incomplete budget snapshots");
+    }
+
+    private static void NormalizeSnapshots(JsonObject step, JsonNode ir, int shadows, bool mafVsLangGraph)
+    {
+        var memory = step["memory"]!.AsObject();
+        var stores = ir["memories"]!.AsArray();
+        if (memory.Count != stores.Count)
+            throw new InvalidDataException("Wrong memory store count");
+        var expected = ir["agents"]!.AsArray().SelectMany(a => (a!["privateMemories"]?.AsArray() ?? [])
+            .Select(m => (a["name"]!.ToString(), m!["name"]!.ToString()))).ToHashSet();
+        foreach (var row in Rows(step, "privateMemory"))
+        {
+            Require(row, "agent store entries:array");
+            if (!expected.Remove((row["agent"]!.ToString(), row["store"]!.ToString())))
+                throw new InvalidDataException("Unexpected private memory");
+            Strings(row["entries"]!.AsArray());
+        }
+        if (expected.Count != 0) throw new InvalidDataException("Missing private memory");
+        Sort(step["privateMemory"]!.AsArray(), n => new JsonArray(n["agent"]!.ToString(), n["store"]!.ToString()).ToJsonString());
+        foreach (var store in stores)
+        {
+            var name = store!["name"]!.ToString();
+            if (memory[name] is not JsonObject snapshot) throw new InvalidDataException($"Missing memory {name}");
+            Require(snapshot, "canonical:array staged:array");
+            Strings(snapshot["canonical"]!.AsArray());
+            foreach (var entry in Rows(snapshot, "staged")) Require(entry, "proposedBy entry");
+        }
+        if (step["shadow"]!.AsArray().Count != shadows) throw new InvalidDataException("Wrong shadow record count");
+        foreach (var record in Rows(step, "shadow"))
+        {
+            Require(record, "TimestampUtc:time CorrelationId EnvelopeId ActorName Key MsgType PrimaryLawSha256 CandidateLawSha256 PrimaryOutcome ShadowOutcome Diverged:bool");
+            record.Remove("TimestampUtc");
+            foreach (var side in new[] { "Primary", "Shadow" })
+            {
+                var outcome = side + "Outcome";
+                if (mafVsLangGraph) record[outcome] = record[outcome]!.ToString().ToLowerInvariant();
+                foreach (var name in new[] { side + "Decisions", side + "OutboxIntents" })
+                {
+                    Require(record, name + ":array");
+                    Strings(record[name]!.AsArray());
+                }
+            }
+        }
+    }
+
+    private static string ModelError(string text) => text
+        .Replace("ModelError:HttpRequestException", "ModelError:_Failure")
+        .Replace("ModelError:InvalidOperationException", "ModelError:RuntimeError");
+
+    private static void NormalizeError(JsonObject row)
+    {
+        var message = row["message"]!.ToString();
+        switch (row["type"]!.ToString())
+        {
+            case "HttpRequestException" when message is "temporary" or "permanent": row["type"] = "_Failure"; break;
+            case "InvalidOperationException" when message == "unknown": row["type"] = "RuntimeError"; break;
+            case "ToolBudgetExceededException": row["type"] = "ToolBudgetExceededError"; break;
+            case "MemoryAccessDeniedException":
+                row["type"] = "MemoryAccessDeniedError";
+                row["message"] = message.Replace("Deny: Principal ", "Deny: ").Replace(" permission on memory ", " on ");
+                break;
+        }
+    }
+
+    private static void NormalizeDetail(JsonObject flight)
+    {
+        var text = flight["detail"]!.ToString();
+        flight["detail"] = flight["eventKind"]!.ToString() switch
+        {
+            "SHADOW_DIVERGED" => text.ToLowerInvariant(),
+            "BUNDLE_HOT_SWAPPED" => text.Replace("policy=MigrateInPlace ", "policy=migrate_in_place ")
+                .Replace("policy=DrainInFlight ", "policy=drain_in_flight "),
+            "ROLE_TASK_EXPIRED" => text.Split(' ').Single(p => p.StartsWith("task=", StringComparison.Ordinal)),
+            "AGENT_EMIT" when text.IndexOf('(') is var start && start >= 0 && text.LastIndexOf(") -> ", StringComparison.Ordinal) is var end && end > start
+                => text.Remove(start, end - start + 1),
+            "AGENT_ERROR" => text.Replace("error=HttpRequestException: ", "error=_Failure: ")
+                .Replace("error=InvalidOperationException: unknown", "error=RuntimeError: unknown"),
+            "AGENT_ERROR_ESCALATE" => ModelError(text),
+            _ => text
+        };
     }
 
     private static ScenarioDifference? Diff(int step, string field, JsonNode? a, JsonNode? b)

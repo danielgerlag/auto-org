@@ -259,7 +259,9 @@ internal sealed class BatchDelivery(
             events.RecordHarnessEscalation(batch.CorrelationId, binding.Agent, "AGENT_ERROR_ESCALATE", $"ModelError:{errorType}");
     }
 
-    private static string Time(DateTimeOffset? time) => time?.ToUniversalTime().ToString("yyyy-MM-ddTHH:mm:ssZ", CultureInfo.InvariantCulture) ?? "never";
+    private static string Time(DateTimeOffset? time) => time?.ToUniversalTime().ToString(
+        time.Value.Ticks % TimeSpan.TicksPerSecond == 0 ? "yyyy-MM-ddTHH:mm:ssZ" : "yyyy-MM-ddTHH:mm:ss.ffffffZ",
+        CultureInfo.InvariantCulture) ?? "never";
 
     private static string RetryKey(ActorDecl actor, string key, ActorDeliveryBatch batch) => $"{actor.Name}\n{key}\n{batch.BatchId}";
 }

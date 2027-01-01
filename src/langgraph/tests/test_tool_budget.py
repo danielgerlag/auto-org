@@ -86,6 +86,15 @@ def test_tool_admission_before_dispatch(tmp_path, bundles, price, expected, spen
     assert calls == expected
 
 
+def test_repeat_denials_keep_every_flight_but_one_escalation_per_correlation(tmp_path, bundles):
+    with engine_for(tmp_path, bundles, lambda *_: pytest.fail("denied tool ran"), "1.01", "escalate(Ops)") as engine:
+        for key, corr in (("A", "z"), ("B", "a"), ("C", "z")):
+            with pytest.raises(ToolBudgetExceededError, match=r"before tool 'Job\."):
+                submit(engine, key=key, corr=corr)
+        assert engine.escalations == ["Ops:z:BudgetExceeded", "Ops:a:BudgetExceeded"]
+        assert [e["correlationId"] for e in engine.flight_log if e["eventKind"] == "BUDGET_EXCEEDED"] == ["z", "a", "z"]
+
+
 def test_concurrent_keys_share_the_balance_but_correlations_are_independent(tmp_path, bundles):
     started, release = Event(), Event()
     calls = []
@@ -281,7 +290,7 @@ def test_create_file_over_budget_escalates():
     turns = AgentTurns(bundle, foundry_drivers(client))
     turns.run(agent, {}, corr="run")
     assert results == ["BUDGET_EXCEEDED: Tokens 20 exceeded max_tokens_per_correlation 10"]
-    assert turns.escalations == ["Ops:run:BudgetExceeded", "Lead:run:AgentEscalated"]
+    assert turns.escalations == ["Ops:run:BudgetExceeded", "Lead:run:AgentDidNotEmit"]
 
 
 def test_null_cursor_restores_no_tool_charges(tmp_path, bundles):
