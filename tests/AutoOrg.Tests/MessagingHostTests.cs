@@ -68,6 +68,7 @@ public sealed class MessagingHostTests : IDisposable
         public Task RunAsync(MessagingInput input, Func<BrokerMessage, CancellationToken, Task<AdmissionDisposition>> admit,
             CancellationToken cancellationToken)
         {
+            if (input.Options.ContainsKey("fail")) throw new IOException("queue unavailable");
             Admit = admit;
             Record("started");
             cancellationToken.Register(() => Record("stopped"));
@@ -218,6 +219,8 @@ public sealed class MessagingHostTests : IDisposable
             var error = await Record.ExceptionAsync(() => engine.SubmitExternalAsync("corr", "Client", "Desk", "Inbound",
                 new() { ["id"] = "K", ["n"] = 5 }, "root"));
             Assert.IsAssignableFrom<ITemporaryFailure>(error);
+            Assert.Contains("IOException", error.Message);
+            Assert.Contains("no confirmation", error.Message);
             Assert.Equal(5, engine.GetActorState("Desk", "K")!["last"]);
             Assert.Empty(engine.GetExternalOutputs());
             Assert.Equal(1, (await engine.RefreshOutboxStatsAsync()).PendingBatches);
@@ -233,8 +236,10 @@ public sealed class MessagingHostTests : IDisposable
         Assert.Equal(0, (await restarted.RefreshOutboxStatsAsync()).PendingBatches);
     }
 
-    [Fact]
-    public async Task ApplianceLoadsOnlyExplicitPluginRootAndSharesCoreContracts()
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task ApplianceLoadsOnlyExplicitPluginRootAndSharesCoreContracts(bool failConsumer)
     {
         string PathOf(string name) => Path.Combine(_temp.FullName, name);
         var root = PathOf("plugins");
@@ -250,13 +255,20 @@ public sealed class MessagingHostTests : IDisposable
         Assert.NotSame(AssemblyLoadContext.Default, AssemblyLoadContext.GetLoadContext(factory.GetType().Assembly));
         File.WriteAllText(PathOf("bundle.json"), _bundle.ToManifestJson());
         var journal = PathOf("journal");
-        File.WriteAllText(PathOf("bindings.toml"), Toml.Replace("[messaging.bus]", $"[messaging.bus]\njournal = '{journal}'"));
+        var bindings = failConsumer ? Toml.Replace("[inputs.source]", "[inputs.source]\nfail = true") : Toml;
+        File.WriteAllText(PathOf("bindings.toml"), bindings.Replace("[messaging.bus]", $"[messaging.bus]\njournal = '{journal}'"));
         var options = AutoOrgServerOptions.ParseArgs(["--plugin-dir", root, "--bundle", PathOf("bundle.json"),
-            "--bindings", PathOf("bindings.toml")]) with { ProofPolicyOverride = ProofPolicy.DevBfs };
+            "--bindings", PathOf("bindings.toml")]) with { ProofPolicyOverride = ProofPolicy.DevBfs, Port = 0, BindHost = "127.0.0.1" };
         await Assert.ThrowsAsync<OrgBindingsValidationException>(() => ApplianceHostBuilder.BuildAsync(options with { PluginDirectory = null }));
         await Assert.ThrowsAsync<OrgBindingsValidationException>(() => ApplianceHostBuilder.BuildAsync(options with { IngressInboxOverride = "off" }));
         await using (var server = await ApplianceHostBuilder.BuildAsync(options))
         {
+            if (failConsumer)
+            {
+                Assert.Equal(1, await server.RunUntilShutdownAsync().WaitAsync(TimeSpan.FromSeconds(15)));
+                Assert.True(server.App.Lifetime.ApplicationStopping.IsCancellationRequested);
+                return;
+            }
             await server.Background!.StartAsync(default);
             using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(5));
             while (!File.Exists(journal) || File.ReadAllText(journal).Length == 0)

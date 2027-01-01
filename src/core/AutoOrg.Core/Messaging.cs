@@ -29,7 +29,13 @@ public enum AdmissionDisposition { Retry, Accept, Reject }
 public interface IMessagingProviderFactory
 {
     string Provider { get; }
+    /// <summary>Check provider-specific options for this connection before starting any consumers.</summary>
+    void Validate(MessagingConnection connection, IEnumerable<MessagingInput> inputs, IEnumerable<MessagingOutput> outputs) { }
+
     IMessagingProvider Create(MessagingConnection connection);
+
+    /// <summary>Report operational warnings to the host without requiring a logging dependency in plugins.</summary>
+    IMessagingProvider Create(MessagingConnection connection, Action<string> warn) => Create(connection);
 }
 
 public interface IMessagingProvider : IAsyncDisposable

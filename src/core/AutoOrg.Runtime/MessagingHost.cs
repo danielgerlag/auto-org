@@ -8,6 +8,9 @@ public sealed class MessagingHost : IAsyncDisposable
     private readonly Dictionary<string, IMessagingProvider> _providers = new(StringComparer.Ordinal);
     public MessagingBindings Bindings { get; }
 
+    public event Action<string>? Warning;
+    public CancellationToken ApplicationStopping { get; set; }
+
     private readonly string _org;
     private MessagingHost(string org, MessagingBindings bindings) => (_org, Bindings) = (org, bindings);
 
@@ -34,7 +37,10 @@ public sealed class MessagingHost : IAsyncDisposable
             {
                 if (!factories.TryGetValue(connection.Provider, out var factory))
                     throw new OrgBindingsValidationException($"Messaging provider '{connection.Provider}' is not installed.");
-                host._providers.Add(connection.Name, factory.Create(connection));
+                factory.Validate(connection,
+                    bindings.Inputs.Values.Where(i => i.Connection == connection.Name),
+                    bindings.Outputs.Values.Where(o => o.Connection == connection.Name));
+                host._providers.Add(connection.Name, factory.Create(connection, message => host.Warning?.Invoke(message)));
             }
             return host;
         }
@@ -98,6 +104,8 @@ public sealed class MessagingHost : IAsyncDisposable
 
     public async Task DeliverAsync(ExternalOutputEvent output, CancellationToken ct)
     {
+        using var linked = CancellationTokenSource.CreateLinkedTokenSource(ct, ApplicationStopping);
+        ct = linked.Token;
         var envelope = new OrgEnvelope(output.EnvelopeId, output.CorrelationId, output.Sender, "External",
             output.MsgType, output.Payload, output.RootEnvelopeId);
         async Task PublishAsync(MessagingOutput binding)
@@ -118,7 +126,7 @@ public sealed class MessagingHost : IAsyncDisposable
     }
 
     private sealed class UnconfirmedSendException(string name, Exception cause)
-        : Exception($"Messaging output '{name}' was not confirmed.", cause), ITemporaryFailure;
+        : Exception($"Messaging output '{name}' was not confirmed ({cause.GetType().Name}): {cause.Message}", cause), ITemporaryFailure;
 
     public async ValueTask DisposeAsync()
     {
