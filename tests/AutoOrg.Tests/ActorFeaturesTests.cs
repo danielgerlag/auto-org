@@ -636,6 +636,48 @@ public sealed class ActorFeaturesTests
     }
 
     [Fact]
+    public async Task JsonReminderSchedulerOnlyRescansForEarlierDeadlines()
+    {
+        var dir = Directory.CreateTempSubdirectory();
+        try
+        {
+            var clock = new ManualTimeProvider();
+            var start = clock.GetUtcNow();
+            var store = new JsonDirReminderStore(dir.FullName, clock);
+            Task Schedule(string name, int hours) => store.ScheduleAsync("A", "k", name, "c", TimeSpan.FromHours(hours));
+            await Schedule("original", 2);
+            var delivered = new ConcurrentQueue<string>();
+            await using var scheduler = new ReminderScheduler(store, (tick, _) =>
+            {
+                delivered.Enqueue(tick.ReminderName);
+                return Task.CompletedTask;
+            }, clock);
+            void WaitForAlarm(int hours) => Assert.True(SpinWait.SpinUntil(
+                () => scheduler.IsArmedFor(start.AddHours(hours)), TimeSpan.FromSeconds(10)));
+
+            WaitForAlarm(2);
+            await Schedule("later", 3);
+            await Schedule("equal", 2);
+            Assert.True(scheduler.IsArmedFor(start.AddHours(2)));
+            Assert.Equal(1, scheduler.CycleCount);
+            await Schedule("earlier", 1);
+            WaitForAlarm(1);
+            Assert.Equal(2, scheduler.CycleCount);
+            clock.Advance(TimeSpan.FromHours(1));
+            WaitForAlarm(2);
+            Assert.Equal("earlier", Assert.Single(delivered));
+            clock.Advance(TimeSpan.FromHours(1));
+            WaitForAlarm(3);
+            Assert.Equal(new[] { "earlier", "equal", "original" }, delivered.Order(StringComparer.Ordinal));
+            clock.Advance(TimeSpan.FromHours(1));
+            Assert.True(SpinWait.SpinUntil(() => delivered.Count == 4, TimeSpan.FromSeconds(10)));
+            Assert.Equal("later", delivered.Last());
+            Assert.Equal(5, scheduler.CycleCount);
+        }
+        finally { dir.Delete(recursive: true); }
+    }
+
+    [Fact]
     public async Task MinHeapTimers_And_ZeroPollReminderScheduler_WorkWithVirtualTime_And_SurviveJsonDirRestart()
     {
         // 1. Virtual TimeProvider test: 24h reminder + 4h repeating timer advance instantaneously with ZERO busy polling!

@@ -519,6 +519,8 @@ public sealed class ReminderScheduler : IAsyncDisposable
     private int _disposed;
 
     public long CycleCount => Interlocked.Read(ref _cycleCount);
+    internal bool IsArmedFor(DateTimeOffset deadline)
+        => Interlocked.Read(ref _armedDeadline) == deadline.UtcTicks && _signal.CurrentCount == 0;
 
     public ReminderScheduler(
         IReminderStore store,

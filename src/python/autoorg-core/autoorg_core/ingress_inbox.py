@@ -842,12 +842,17 @@ class IngressInbox:
         with self._telemetry.start_span("org.ingress.admit", {
             "org.name": self.scope,
             "org.envelope_id": env.envelope_id,
-            "org.correlation_id": env.correlation_id,
+            "org.correlation_id": env.correlation_id if isinstance(env.correlation_id, str) else "",
         }) as span:
             if self._stopping:
                 span.set_attribute("org.ingress.decision", "rejected")
                 ingress_metrics().rejected({**self._org_attrs, "reason": IngressRejectedError.SHUTTING_DOWN})
                 raise self._reject(503, IngressRejectedError.SHUTTING_DOWN, 1, "The server is shutting down; retry on another replica.")
+            if not isinstance(env.correlation_id, str) or not env.correlation_id.strip() or env.payload is None:
+                span.set_attribute("org.ingress.decision", "rejected")
+                ingress_metrics().rejected({**self._org_attrs, "reason": IngressRejectedError.INVALID_PAYLOAD})
+                raise IngressRejectedError(400, IngressRejectedError.INVALID_PAYLOAD, None,
+                                           "A nonblank correlation ID and a payload are required.")
             # A payload its declared types can't hold (e.g. an Int beyond int32) is the client's error: refuse it before it is queued.
             messages = {m["name"]: m for m in self.engine.ir.get("messages") or []}
             try:

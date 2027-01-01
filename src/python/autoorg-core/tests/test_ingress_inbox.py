@@ -592,6 +592,11 @@ def test_invalid_id_is_refused_before_inbox_admission():
         with pytest.raises(IngressRejectedError) as error:
             admit(inbox, "A-1", "")
         assert (error.value.status_code, error.value.code) == (400, "invalid_payload")
+        for correlation in (None, "", "  ", 7):
+            env = OrgEnvelope("A-1", correlation, "Client", "Keyed", "Ping", {"id": "K"})
+            with pytest.raises(IngressRejectedError) as error:
+                inbox.admit(IngressSubmission(env, sha256_hex("b"), "pod"))
+            assert (error.value.status_code, error.value.code) == (400, "invalid_payload")
         assert not admit(inbox, "A-1", "K").duplicate
 
 
