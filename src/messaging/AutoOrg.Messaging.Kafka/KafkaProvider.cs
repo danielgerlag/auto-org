@@ -18,7 +18,8 @@ public sealed class KafkaProviderFactory : IMessagingProviderFactory
         {
             var topic = KafkaProvider.Required(input.Options, "topic");
             if (input.Options.TryGetValue("topic_id", out var id) &&
-                (topic.StartsWith('^') || id.Length != 22 || id.Any(c => !char.IsAsciiLetterOrDigit(c) && c is not ('-' or '_'))))
+                (topic.StartsWith('^') || id.Length != 22 || id[^1] is not ('A' or 'Q' or 'g' or 'w')
+                 || id.All(c => c == 'A') || id.Any(c => !char.IsAsciiLetterOrDigit(c) && c is not ('-' or '_'))))
                 throw new OrgBindingsValidationException("Kafka 'topic_id' requires a literal topic and a 22-character Kafka ID.");
             KafkaProvider.Required(input.Options, "group_id");
         }
@@ -53,6 +54,7 @@ internal sealed class KafkaProvider(string servers, Action<string> warn,
         {
             using var linked = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, shutdown.Token);
             linked.Token.ThrowIfCancellationRequested();
+            var identity = new TopicIdentity(input.Options.GetValueOrDefault("topic_id"));
             long? lastWarning = null;
             void Warn(Error error)
             {
@@ -61,14 +63,17 @@ internal sealed class KafkaProvider(string servers, Action<string> warn,
                 warn($"Kafka input '{topic}': {error.Code} ({error.Reason}).");
             }
 
-            var identity = new TopicIdentity(input.Options.GetValueOrDefault("topic_id"));
             await RunSubscriptionAsync(topic, admit, linked.Token, Warn, () =>
                 new ConsumerBuilder<byte[], byte[]>(new ConsumerConfig
                 {
                     BootstrapServers = servers, GroupId = group, AutoOffsetReset = AutoOffsetReset.Earliest,
                     EnableAutoCommit = false, EnableAutoOffsetStore = false
                 }).SetPartitionsAssignedHandler((_, _) => identity.NeedsCheck = true)
-                  .SetErrorHandler((_, error) => Warn(error)).Build(), identity);
+                  .SetErrorHandler((_, error) =>
+                  {
+                      identity.Observe(error);
+                      Warn(error);
+                  }).Build(), identity);
         }, cancellationToken);
     }
 
@@ -89,12 +94,11 @@ internal sealed class KafkaProvider(string servers, Action<string> warn,
                 consumer.Subscribe(topic);
                 void Report(Error error)
                 {
-                    if (error.Code is ErrorCode.UnknownTopicOrPart or ErrorCode.Local_UnknownTopic or ErrorCode.UnknownTopicId)
-                        identity.NeedsCheck = true;
+                    identity.Observe(error);
                     warn(error);
                 }
                 await ConsumeAsync(consumer, admit, token, Report,
-                    admin is null ? null : () => CheckTopicAsync(admin, topic, Report),
+                    admin is null ? null : () => identity.ProbeAsync(admin, topic, Report),
                     beforeAdmission: admin is null ? null : () => identity.VerifyAsync(admin, topic));
                 return;
             }
@@ -121,7 +125,8 @@ internal sealed class KafkaProvider(string servers, Action<string> warn,
             or ErrorCode.RequestTimedOut or ErrorCode.NetworkException or ErrorCode.BrokerNotAvailable
             or ErrorCode.GroupLoadInProgress or ErrorCode.GroupCoordinatorNotAvailable
             or ErrorCode.NotCoordinatorForGroup or ErrorCode.RebalanceInProgress or ErrorCode.IllegalGeneration
-            or ErrorCode.UnknownMemberId or ErrorCode.Local_AssignmentLost or ErrorCode.UnknownTopicOrPart);
+            or ErrorCode.UnknownMemberId or ErrorCode.Local_AssignmentLost or ErrorCode.UnknownTopicOrPart
+            or ErrorCode.UnknownTopicId or ErrorCode.Local_UnknownTopic);
         if (exception.Error.IsFatal) return null;
         if (exception is not TopicPartitionOffsetException offsets)
             return Retry(exception.Error) ? exception.Error : null;
@@ -129,15 +134,31 @@ internal sealed class KafkaProvider(string servers, Action<string> warn,
         return failures.All(Retry) ? failures.FirstOrDefault() : null;
     }
 
-    // Keep the existing cross-SDK message ID stable. Verify once per assignment and after
-    // topic loss, retaining the expected ID across consumer replacements for this input.
-    internal sealed class TopicIdentity(string? expected)
+    // Retain the expected ID across consumer replacements without changing cross-SDK inbox IDs.
+    internal sealed class TopicIdentity(string? pinned)
     {
+        private string? expected = pinned;
+        private readonly bool verifyEveryRecord = pinned != null;
         public bool NeedsCheck { get; set; } = true;
+
+        public void Observe(Error error)
+        {
+            if (error.Code is ErrorCode.UnknownTopicOrPart or ErrorCode.Local_UnknownTopic or ErrorCode.UnknownTopicId)
+                NeedsCheck = true;
+        }
+
+        public async Task ProbeAsync(IAdminClient admin, string topic, Action<Error> warn)
+        {
+            NeedsCheck = true;
+            try { await VerifyAsync(admin, topic); }
+            catch (KafkaException ex) when (!ex.Error.IsFatal) { warn(ex.Error); }
+        }
 
         public async Task VerifyAsync(IAdminClient admin, string topic)
         {
-            if (!NeedsCheck) return;
+            // A same-size replacement can arrive without a rebalance. Explicit pins trade
+            // one metadata request per record for checking even in that case.
+            if (!NeedsCheck && !verifyEveryRecord) return;
             try
             {
                 var result = await admin.DescribeTopicsAsync(TopicCollection.OfTopicNames([topic]),
@@ -161,22 +182,6 @@ internal sealed class KafkaProvider(string servers, Action<string> warn,
             }
             finally { await Task.Yield(); } // Leave the admin poll thread before returning or closing.
         }
-    }
-
-    private static async Task CheckTopicAsync(IAdminClient admin, string topic, Action<Error> warn)
-    {
-        // Kafka may stop reporting an unavailable topic after the first rebalance.
-        // Describe never auto-creates a deleted topic.
-        try
-        {
-            await admin.DescribeTopicsAsync(TopicCollection.OfTopicNames([topic]),
-                new() { RequestTimeout = TimeSpan.FromSeconds(2) });
-        }
-        catch (Confluent.Kafka.Admin.DescribeTopicsException ex)
-        {
-            warn(ex.Results.TopicDescriptions.Single().Error);
-        }
-        catch (KafkaException ex) { warn(ex.Error); }
     }
 
     internal static async Task ConsumeAsync(IConsumer<byte[], byte[]> consumer,
@@ -228,7 +233,12 @@ internal sealed class KafkaProvider(string servers, Action<string> warn,
             switch (result)
             {
                 case AdmissionDisposition.Accept:
-                    consumer.Commit(record);
+                    try { consumer.Commit(record); }
+                    catch (KafkaException ex) when (!ex.Error.IsFatal && ex.Error.Code == ErrorCode.Local_State)
+                    {
+                        // The assignment was revoked during admission. Rejoin before consuming again.
+                        throw new KafkaException(new Error(ErrorCode.Local_AssignmentLost, ex.Error.Reason));
+                    }
                     break;
                 case AdmissionDisposition.Retry:
                     consumer.Seek(record.TopicPartitionOffset);

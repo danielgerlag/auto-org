@@ -108,6 +108,8 @@ public class KafkaTests
 
     [Theory]
     [InlineData("events", "not-an-id")]
+    [InlineData("events", "AAAAAAAAAAAAAAAAAAAAAB")]
+    [InlineData("events", "AAAAAAAAAAAAAAAAAAAAAA")]
     [InlineData("^orders-.*", "AAAAAAAAAAAAAAAAAAAAAQ")]
     public void TopicPinRequiresLiteralTopicAndKafkaId(string topic, string id)
     {
@@ -144,16 +146,17 @@ public class KafkaTests
     }
 
     [Theory]
-    [InlineData(false)]
-    [InlineData(true)]
-    public async Task TransientCommitFailureRejoinsAtCommittedOffsetWithoutProbingRegex(bool partitionError)
+    [InlineData(false, ErrorCode.GroupCoordinatorNotAvailable)]
+    [InlineData(true, ErrorCode.GroupCoordinatorNotAvailable)]
+    [InlineData(false, ErrorCode.Local_State)]
+    public async Task TransientCommitFailureRejoinsAtCommittedOffsetWithoutProbingRegex(bool partitionError, ErrorCode code)
     {
         const string pattern = "^orders-.*";
         var record = new ConsumeResult<byte[], byte[]>
         {
             Topic = "orders-us", Partition = 1, Offset = 7, Message = new() { Value = [1] }
         };
-        var error = new Error(ErrorCode.GroupCoordinatorNotAvailable);
+        var error = new Error(code);
         var first = new Mock<IConsumer<byte[], byte[]>>();
         var second = new Mock<IConsumer<byte[], byte[]>>();
         first.Setup(c => c.Consume(It.IsAny<TimeSpan>())).Returns(record);
@@ -172,7 +175,7 @@ public class KafkaTests
             return Task.FromResult(AdmissionDisposition.Accept);
         }, stop.Token, warnings.Add, consumers.Dequeue);
 
-        Assert.Equal(error.Code, Assert.Single(warnings).Code);
+        Assert.Equal(code == ErrorCode.Local_State ? ErrorCode.Local_AssignmentLost : code, Assert.Single(warnings).Code);
         Assert.Equal(["kafka:orders-us:1:7", "kafka:orders-us:1:7"], seen);
         foreach (var consumer in new[] { first, second })
         {
@@ -269,29 +272,69 @@ public class KafkaTests
         var servers = Environment.GetEnvironmentVariable("AUTOORG_KAFKA_BOOTSTRAP_SERVERS")!;
         var topic = $"identity-{Guid.NewGuid():N}";
         using var admin = new AdminClientBuilder(new AdminClientConfig { BootstrapServers = servers }).Build();
-        Task CreateTopic() => admin.CreateTopicsAsync([new() { Name = topic, NumPartitions = 1, ReplicationFactor = 1 }]);
-        await CreateTopic();
-        var original = (await admin.DescribeTopicsAsync(TopicCollection.OfTopicNames([topic])))
-            .TopicDescriptions.Single().TopicId.ToString();
-        var identity = new KafkaProvider.TopicIdentity(null);
-        await identity.VerifyAsync(admin, topic);
-        Assert.False(identity.NeedsCheck);
-        await admin.DeleteTopicsAsync([topic]);
-        await CreateTopic();
-        identity.NeedsCheck = true;
-        var error = await Assert.ThrowsAsync<InvalidDataException>(() => identity.VerifyAsync(admin, topic));
-        Assert.Contains("changed ID", error.Message);
+        using var stop = new CancellationTokenSource(TimeSpan.FromSeconds(90));
+        async Task<string> CreateTopic(string? previous)
+        {
+            while (true)
+            {
+                try
+                {
+                    await admin.CreateTopicsAsync([new() { Name = topic, NumPartitions = 1, ReplicationFactor = 1 }])
+                        .WaitAsync(stop.Token);
+                    break;
+                }
+                catch (Confluent.Kafka.Admin.CreateTopicsException ex)
+                    when (ex.Results.Single().Error.Code == ErrorCode.TopicAlreadyExists)
+                {
+                    await Task.Delay(200, stop.Token);
+                }
+            }
+            while (true)
+            {
+                try
+                {
+                    var description = await admin.DescribeTopicsAsync(TopicCollection.OfTopicNames([topic])).WaitAsync(stop.Token);
+                    var id = description.TopicDescriptions.Single().TopicId.ToString();
+                    if (id != previous) return id;
+                }
+                catch (Confluent.Kafka.Admin.DescribeTopicsException ex)
+                    when (ex.Results.TopicDescriptions.Single().Error.Code == ErrorCode.UnknownTopicOrPart) { }
+                await Task.Delay(200, stop.Token);
+            }
+        }
 
-        // A fresh host with the persisted binding must also refuse offset zero.
-        await using var provider = Create(servers);
-        using var stop = new CancellationTokenSource(TimeSpan.FromSeconds(45));
+        var original = await CreateTopic(null);
         var input = new MessagingInput("in", "bus", "Event", "Actor", "external",
             new Dictionary<string, string> { ["group_id"] = topic, ["topic"] = topic, ["topic_id"] = original });
-        await provider.SendAsync(new("out", "bus", "Event", input.Options),
-            new("fresh", [1], new Dictionary<string, string>(), new Dictionary<string, string>()), stop.Token);
-        var mismatch = await Assert.ThrowsAsync<InvalidDataException>(() => provider.RunAsync(input,
-            (_, _) => throw new InvalidOperationException("Unexpected admission"), stop.Token));
+        async Task Send(byte value)
+        {
+            await using var sender = Create(servers);
+            await sender.SendAsync(new("out", "bus", "Event", input.Options),
+                new("fresh", [value], new Dictionary<string, string>(), new Dictionary<string, string>()), stop.Token);
+        }
+
+        await Send(1);
+        await using var provider = Create(servers);
+        var first = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var seen = new List<byte>();
+        Task<AdmissionDisposition> Admit(BrokerMessage message, CancellationToken token)
+        {
+            seen.Add(message.Body[0]);
+            first.TrySetResult();
+            return Task.FromResult(AdmissionDisposition.Accept);
+        }
+        var running = provider.RunAsync(input, Admit, stop.Token);
+        await first.Task.WaitAsync(stop.Token);
+        await admin.DeleteTopicsAsync([topic]).WaitAsync(stop.Token);
+        await CreateTopic(original);
+        await Send(2);
+        var mismatch = await Assert.ThrowsAsync<InvalidDataException>(() => running.WaitAsync(stop.Token));
         Assert.Contains("changed ID", mismatch.Message);
+
+        // A fresh host with the persisted binding must also refuse the replacement.
+        await using var restarted = Create(servers);
+        await Assert.ThrowsAsync<InvalidDataException>(() => restarted.RunAsync(input, Admit, stop.Token));
+        Assert.Equal(new byte[] { 1 }, seen);
     }
 
     [LocalKafkaFact]

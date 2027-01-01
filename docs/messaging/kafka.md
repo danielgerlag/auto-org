@@ -61,11 +61,14 @@ new offset. Use `autoorg-id` to recognize repeats of the same AutoOrg output.
 
 A replacement topic can reuse offsets from the original. For a literal topic,
 the .NET consumer checks its Kafka topic ID before admitting the first record
-after assignment or a reported topic loss. It stops on a changed ID. To keep
+after assignment or a reported topic loss, and during idle probes. It stops
+on a changed ID. To keep
 the check across restarts, set `topic_id` in the input binding to the 22-character
 `TopicId` from `kafka-topics.sh --describe` for the original topic. Existing
 records keep the same inbox IDs. Without a pin, each process learns the ID
-on first use. Regex subscriptions cannot pin an individual topic.
+on first use. A pin adds a metadata request before each admission so the
+consumer can detect replacements even without a rebalance. Regex subscriptions
+cannot pin an individual topic.
 
 For a deliberate replacement, stop the old consumers and give the replacement
 a **new input binding name and group ID**. Set the new topic ID before starting
