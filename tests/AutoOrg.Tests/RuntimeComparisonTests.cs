@@ -39,6 +39,15 @@ public sealed class RuntimeComparisonTests
                 Assert.Null(ScenarioEvidence.Compare(request, result, result, sample.Sidecars != null));
                 var copy = new TckResponse(true, result.Result!.DeepClone().AsObject());
                 var steps = copy.Result!["steps"]!.AsArray();
+                if (index == 46)
+                {
+                    var missing = new TckResponse(true, result.Result.DeepClone().AsObject());
+                    var settled = missing.Result!["steps"]![0]!;
+                    var events = settled["events"]!.AsArray();
+                    events.Remove(events.Single(e => e!["eventKind"]!.ToString() == "BUDGET_EXCEEDED"));
+                    settled["escalations"]!.AsArray().Clear();
+                    Assert.Throws<InvalidDataException>(() => ScenarioEvidence.Compare(request, missing, missing));
+                }
                 if (index is 72 or 97)
                 {
                     var missing = new TckResponse(true, result.Result.DeepClone().AsObject());

@@ -107,11 +107,16 @@ internal static class ScenarioEvidence
     private static void CheckEscalations(JsonObject step, JsonNode ir, List<string> expected)
     {
         var required = new List<string>();
+        var reports = new HashSet<string>();
         foreach (var flight in Rows(step, "events"))
         {
             var correlation = flight["correlationId"]!.ToString();
+            var kind = flight["eventKind"]!.ToString();
+            if (kind is "AGENT_RUN" or "AGENT_ERROR" && !reports.Remove(correlation)
+                && Rows(step, "budgets").Any(b => b["correlationId"]!.ToString() == correlation && b["breached"]!.GetValue<bool>()))
+                throw new InvalidDataException("Missing budget report before agent settlement");
             string escalation;
-            switch (flight["eventKind"]!.ToString())
+            switch (kind)
             {
                 case "AGENT_RUN":
                     var agent = ir["agents"]!.AsArray().Single(a => flight["principal"]!.ToString()
@@ -131,10 +136,11 @@ internal static class ScenarioEvidence
                     if (!detail.StartsWith(prefix, StringComparison.Ordinal) || end <= prefix.Length)
                         throw new InvalidDataException("Missing harness escalation reason");
                     escalation = $"{detail[(end + 5)..]}:{correlation}:{detail[prefix.Length..end]}";
-                    if (flight["eventKind"]!.ToString() == "MAX_TURNS_ESCALATE" && !required.Remove(escalation))
+                    if (kind == "MAX_TURNS_ESCALATE" && !required.Remove(escalation))
                         throw new InvalidDataException("Unexpected turn escalation");
                     break;
                 case "BUDGET_EXCEEDED":
+                    reports.Add(correlation);
                     var budget = Rows(step, "budgets").Single(b => b["correlationId"]!.ToString() == correlation);
                     if (!budget["breached"]!.GetValue<bool>()) throw new InvalidDataException("Missing budget breach");
                     if (budget["onExceededAction"]!.ToString() != "escalate") continue;
