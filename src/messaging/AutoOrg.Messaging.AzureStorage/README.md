@@ -1,13 +1,40 @@
 # Azure Storage Queues for AutoOrg
 
 Install `AutoOrg.Messaging.AzureStorage` alongside a compatible AutoOrg.Core.
-Register `AutoOrg.Messaging.AzureStorage.AzureStorageFactory` or pass its assembly
-to `MessagingProviders.Discover`. For the server, publish the portable plugin
-with `dotnet publish src/messaging/AutoOrg.Messaging.AzureStorage -c Release -f net10.0 --no-self-contained`
-and supply the publish directory to the plugin packager.
+The package supplies a provider, not a server loader. A .NET host can use
+`AutoOrg.Messaging.AzureStorage.AzureStorageFactory` directly or pass its
+assembly to `MessagingProviders.Discover`. Call `Create` with a `MessagingConnection`
+whose options include `connection_string`. Use `SendAsync(output, message, token)`
+for each `MessagingOutput` and `RunAsync(input, admit, token)` for each
+`MessagingInput`, setting `queue` in the route options. Return
+`AdmissionDisposition.Accept` only after the host has durably admitted the message.
+
+With Azurite running and `requests` already created, send directly:
+
+```csharp
+using AutoOrg.Core;
+using AutoOrg.Messaging.AzureStorage;
+
+var factory = new AzureStorageFactory();
+await using var provider = factory.Create(new MessagingConnection("storage", factory.Provider,
+    new Dictionary<string, string> { ["connection_string"] = "UseDevelopmentStorage=true" }));
+var output = new MessagingOutput("out", "storage", "Request",
+    new Dictionary<string, string> { ["queue"] = "requests" });
+var message = new BrokerMessage("request-1", """{"amount":42}"""u8.ToArray(),
+    new Dictionary<string, string>(), new Dictionary<string, string>());
+await provider.SendAsync(output, message, CancellationToken.None);
+```
+
+To build portable plugin files, run
+`dotnet publish src/messaging/AutoOrg.Messaging.AzureStorage -c Release -f net10.0 --no-self-contained`.
+Publishing does not load the assembly or start consumers.
 
 Pre-create the source, poison and destination queues. Use a private connection
-string in production, not a checked-in secret. This example uses Azurite:
+string in production, not a checked-in secret. The illustrative TOML below
+requires the [bindings parser and mapper](https://github.com/danielgerlag/auto-org/pull/373)
+and a compatible [messaging host](https://github.com/danielgerlag/auto-org/pull/375).
+`OrgBindingsLoader.Parse` reads the routes; the server must also load the trusted
+plugin and start the consumers. Adapt the message names and target to your org.
 
 ```toml
 [messaging.storage]
