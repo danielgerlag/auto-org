@@ -163,7 +163,8 @@ def handle_tck_request(
         return {
             "runtime": runtime_name,
             "protocolVersion": "3.0",
-            "capabilities": ["bundle", "kernel", "hot_swap", "crash_recovery", "memory", "bindings", "crypto", "shadow", "topology", "budget", "migration", "actor_features", "ingress_inbox", "internal_delivery", "sandboxes", "runtime_events", "run_scenario"],
+            "capabilities": ["bundle", "kernel", "hot_swap", "crash_recovery", "memory", "bindings", "crypto", "shadow", "topology", "budget", "migration", "actor_features", "ingress_inbox", "internal_delivery", "sandboxes", "runtime_events"]
+                            + (["run_scenario"] if engine_factory is not None else []),
         }
 
     if op == "verify_bundle":

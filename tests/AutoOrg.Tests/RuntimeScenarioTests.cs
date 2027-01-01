@@ -289,10 +289,14 @@ public sealed class RuntimeScenarioTests
                 ["steps"] = new JsonArray(Submit("Desk", "Open", "o"), Submit("Desk", "Start", "a")),
                 ["tools"] = JsonNode.Parse("""{"Lookup.find":[{"pause":"forgotten"}]}""")
             };
-            var refused = await adapter.InvokeAsync("run_scenario", badSchedule);
+            var refused = await adapter.InvokeAsync("run_scenario", badSchedule.DeepClone().AsObject());
             Assert.False(refused.Ok);
             Assert.Equal("ADAPTER_ERROR", refused.ErrorCode);
             Assert.Contains("Unreleased", refused.ErrorMessage);
+            badSchedule["tools"]!["Lookup.find"]![0]!["pause"] = 0;
+            var invalidPause = await adapter.InvokeAsync("run_scenario", badSchedule);
+            Assert.False(invalidPause.Ok);
+            Assert.Equal("ADAPTER_ERROR", invalidPause.ErrorCode);
         }
         finally { dir.Delete(recursive: true); }
     }
