@@ -1,0 +1,20 @@
+{
+  "aorg": "org Boundaries version \"1.0.0\"\nrole Reviewer sla 1h timeout expire\nmsg Sample(n: Int64, value: Float, text: Str, owner: Role, team: Set<Role>)\nstateless actor Sink {\n  on s: Sample from Client { emit Sample(s.n, s.value, s.text, s.owner, s.team) -> External }\n}\n",
+  "ir": {
+    "roles": [{"name":"Reviewer"}],
+    "messages": [{"name":"Sample","fields":[{"name":"n","typeName":"Int64"},{"name":"value","typeName":"Float"},{"name":"text","typeName":"Str"},{"name":"owner","typeName":"Role"},{"name":"team","typeName":"Set<Role>"}]}],
+    "actors": [{"name":"Sink","handlers":[{"msgType":"Sample","allowedSources":["Client"]}]}]
+  },
+  "toml": "[messaging.bus]\nprovider='test'\n[inputs.receive]\nconnection='bus'\nmessage='Sample'\ntarget='Sink'\nsender='Client'\n",
+  "numbers": "prefetch=+4\ncapacity=1_000\nmask=0xF_F\nbinary=0b1_0\noctal=0o1_0\ndecimal=+1_2.5_0e+0_1\n",
+  "options": {"prefetch":"4","capacity":"1000","mask":"255","binary":"2","octal":"8","decimal":"125"},
+  "invalidNumbers": ["1__000", "1_", "+_4", "00", "0b2", "0o8", "0x_1", "1_.0", "1e_2"],
+  "map": "[inputs.receive.map]\nn='body.n'\nvalue={path='body.value', convert='float', default=+1_000}\ntext={path='body.value', convert='string', default=0xF_F}\nowner={literal='Reviewer'}\nteam='body.team'\n",
+  "valid": [
+    {"body":"{\"n\":-9223372036854775808,\"team\":[\"Reviewer\"]}", "n": "-9223372036854775808", "value":1000, "text":"255"},
+    {"body":"{\"n\":9223372036854775807,\"team\":[\"Reviewer\"],\"value\":100000000000000000000}", "n":"9223372036854775807", "value":1e20, "text":"1E+20"},
+    {"body":"{\"n\":0,\"team\":[\"Reviewer\"],\"value\":1e20}", "n":"0", "value":1e20, "text":"1E+20"}
+  ],
+  "invalidIntegers": ["-9223372036854775809", "9223372036854775808"],
+  "invalidRoles": [{"owner":"Unknown","team":["Reviewer"]},{"owner":"Reviewer","team":["Unknown"]}]
+}

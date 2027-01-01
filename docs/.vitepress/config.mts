@@ -188,6 +188,7 @@ export default defineConfig({
               { text: 'Enterprise-Scale Composition', link: '/enterprise-scale' },
               { text: 'Testing & Simulation', link: '/testing' },
               { text: 'Runtimes Overview', link: '/runtimes' },
+              { text: 'Broker Message Mappings', link: '/messaging' },
               { text: 'Runtime Target Spec', link: '/runtime-target-spec' },
               { text: 'CLI & Authoring Skills', link: '/cli' }
             ]
@@ -395,6 +396,7 @@ export default defineConfig({
             ]
           },
           { text: 'Runtimes Overview', link: '/runtimes' },
+          { text: 'Broker Message Mappings', link: '/messaging' },
           { text: 'Runtime Target Spec', link: '/runtime-target-spec' },
           { text: 'CLI & Authoring Skills', link: '/cli' }
         ]

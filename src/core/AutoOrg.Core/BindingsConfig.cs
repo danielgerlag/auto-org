@@ -1,6 +1,7 @@
 using System.Globalization;
 using System.Text.Json;
 using System.Text.Json.Nodes;
+using System.Text.RegularExpressions;
 
 namespace AutoOrg.Core;
 
@@ -365,6 +366,7 @@ public sealed record OrgBindingsConfig(
         AgentCompactions ?? new Dictionary<string, CompactionBindingEntry>(StringComparer.Ordinal);
     /// <summary>Only the desktop and hosted servers listen. Every other host refuses them (<see cref="OrgBindingsLoader.ValidateAgainstSpec"/>).</summary>
     public IReadOnlyDictionary<string, EventBindingEntry> Events { get; init; } = new Dictionary<string, EventBindingEntry>(StringComparer.Ordinal);
+    public MessagingBindings Messaging { get; init; } = MessagingBindings.Empty;
     /// <summary>Every outside service named here, to act on or to listen to.</summary>
     public IEnumerable<ToolBindingEntry> Services => ToolBindings.Values.Concat(Events.Values.Select(e => e.Source));
     public IReadOnlyDictionary<string, AgentSandboxBindingEntry> AgentSandboxBindings =>
@@ -421,6 +423,7 @@ public static class OrgBindingsLoader
         McpServerBindingEntry? mcpServerBinding = null;
         var mcpServerTools = new Dictionary<string, McpServerToolEntry>(StringComparer.Ordinal);
         var events = new Dictionary<string, EventBindingEntry>(StringComparer.Ordinal);
+        var messaging = new MessagingTables();
         CompactionBindingEntry? threadCompaction = null;
         CopilotBindingEntry? copilotBinding = null;
         SandboxBindingEntry? sandboxBinding = null;
@@ -439,7 +442,11 @@ public static class OrgBindingsLoader
 
         void FlushSection()
         {
-            if (section.StartsWith("models.tiers.", StringComparison.Ordinal))
+            if (MessagingTables.Owns(section))
+            {
+                messaging.Add(section, sectionIsArrayTable, currentRawProps, value => TomlValue(value, Expand));
+            }
+            else if (section.StartsWith("models.tiers.", StringComparison.Ordinal))
             {
                 var tierName = Unquote(section["models.tiers.".Length..]);
                 IReadOnlyList<string>? allowBuiltin = currentRawProps.TryGetValue("allow_builtin_tools", out var rawAllow)
@@ -837,6 +844,8 @@ public static class OrgBindingsLoader
         {
             var line = StripComment(rawLine).Trim();
             if (line.Length == 0) continue;
+            if (line.StartsWith('[') && !line.EndsWith(']') && MessagingTables.Owns(line.TrimStart('[').Trim()))
+                throw new OrgBindingsValidationException("Unterminated messaging section.");
 
             if (line.StartsWith("[[", StringComparison.Ordinal) && line.EndsWith("]]", StringComparison.Ordinal))
             {
@@ -855,11 +864,20 @@ public static class OrgBindingsLoader
             }
 
             int eq = line.IndexOf('=');
+            if (MessagingTables.Owns(section) && (eq <= 0 || line.StartsWith('[')))
+                throw new OrgBindingsValidationException($"Invalid assignment in [{section}].");
             if (eq <= 0) continue;
             var key = Unquote(line[..eq].Trim());
             var val = line[(eq + 1)..].Trim();
 
-            if (!sectionIsArrayTable && IsProviderSection(section))
+            if (MessagingTables.Owns(section))
+            {
+                if (key.Contains('.') && key == line[..eq].Trim())
+                    throw new OrgBindingsValidationException($"Quote dotted destinations in [{section}].");
+                if (!currentRawProps.TryAdd(key, val))
+                    throw new OrgBindingsValidationException($"Duplicate key '{key}' in [{section}].");
+            }
+            else if (!sectionIsArrayTable && IsProviderSection(section))
             {
                 if (!providerSections.TryGetValue(section, out var bag))
                 {
@@ -938,7 +956,7 @@ public static class OrgBindingsLoader
             fileBinding,
             sandboxBinding,
             agentSandboxes.Count > 0 ? agentSandboxes : null,
-            mcpServerBinding) { Events = events };
+            mcpServerBinding) { Events = events, Messaging = messaging.Build() };
     }
 
     private static readonly string[] EventKeys =
@@ -1066,8 +1084,20 @@ public static class OrgBindingsLoader
                 }
                 return table;
             }
-            var other = JsonNode.Parse(Bare(",]}"));
-            return other?.GetValueKind() is JsonValueKind.Number or JsonValueKind.True or JsonValueKind.False ? other : throw new FormatException();
+            var token = Bare(",]}");
+            if (token is "true" or "false") return JsonValue.Create(token == "true");
+            if (Regex.IsMatch(token, @"\A0(?:x[0-9a-fA-F](?:_?[0-9a-fA-F])*|o[0-7](?:_?[0-7])*|b[01](?:_?[01])*)\z"))
+            {
+                var radix = token[1] switch { 'x' => 16, 'o' => 8, _ => 2 };
+                var number = Convert.ToUInt64(token[2..].Replace("_", ""), radix);
+                return JsonValue.Create(checked((long)number));
+            }
+            if (!Regex.IsMatch(token, @"\A[+-]?(?:0|[1-9](?:_?[0-9])*)(?:\.[0-9](?:_?[0-9])*)?(?:[eE][+-]?[0-9](?:_?[0-9])*)?\z"))
+                throw new FormatException();
+            var normalized = token.Replace("_", "").TrimStart('+');
+            if (normalized.IndexOfAny(['.', 'e', 'E']) < 0)
+                return JsonValue.Create(long.Parse(normalized, CultureInfo.InvariantCulture));
+            return JsonNode.Parse(normalized)!;
         }
         try
         {
@@ -1075,7 +1105,7 @@ public static class OrgBindingsLoader
             Skip();
             return at == raw.Length ? JsonSerializer.SerializeToElement(value) : null;
         }
-        catch (Exception ex) when (ex is FormatException or JsonException) { return null; }
+        catch (Exception ex) when (ex is FormatException or JsonException or OverflowException) { return null; }
     }
 
     private static readonly string[] McpServerKeys = ["enabled", "token", "jwt_role", "allowed_origins", "wait_sec", "instructions"];
@@ -1363,7 +1393,7 @@ public static class OrgBindingsLoader
     private static bool IsProviderSection(string section) =>
         section.Length > 0
         && !section.Contains('.', StringComparison.Ordinal)
-        && section is not ("tunables" or "threads" or "actors" or "files" or "checkpointer" or "telemetry" or "shadow" or "copilot" or "server" or "ingress" or "delivery" or "sandboxes" or "agents" or "mcp_server" or "events");
+        && section is not ("tunables" or "threads" or "actors" or "files" or "checkpointer" or "telemetry" or "shadow" or "copilot" or "server" or "ingress" or "delivery" or "sandboxes" or "agents" or "mcp_server" or "events" or "messaging" or "inputs" or "outputs");
 
     private static SandboxBindingEntry ParseSandboxesSection(
         Dictionary<string, string> raw,
@@ -1837,6 +1867,7 @@ public static class OrgBindingsLoader
 
     public static void ValidateAgainstSpec(OrgBindingsConfig config, OrgSpec spec)
     {
+        config.Messaging.Validate(spec);
         if (config.Events.Count > 0)
             throw new OrgBindingsValidationException(
                 $"[events.{config.Events.Keys.First()}] works only in organizations created from an AI app (aorg-server --profile desktop or hosted). Nothing listens to it here.");
