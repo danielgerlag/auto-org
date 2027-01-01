@@ -96,10 +96,13 @@ public sealed class RuntimeScenarioTests
             Assert.Equal(1, Count(results[4]));
             Assert.Contains(results[4]!["events"]!.AsArray(), e => e!["eventKind"]!.ToString() == "ACTOR_DEDUP");
 
-            results = await Run(delivery, [Submit("Desk", "Start", "a"), new JsonObject { ["op"] = "advance", ["ms"] = 1000 }, new JsonObject { ["op"] = "retry" }],
+            results = await Run(delivery, [Submit("Desk", "Start", "a"), new JsonObject { ["op"] = "advance", ["ms"] = 1000 }, new JsonObject { ["op"] = "retry" },
+                new JsonObject { ["op"] = "hotSwap", ["bundle"] = Bundle(delivery.Replace("Desk", "NewDesk")) }],
                 """{"tools":{"First.save":[{"failure":"unknown"},{"failure":"permanent"}]}}""");
             Assert.Equal(1, Actor(results[0])["pending_batches"]![0]!["limited_attempts"]!.GetValue<int>());
             Assert.Contains(Actor(results[2])["pending_batches"]!.AsArray(), b => b!["dead"]?.GetValue<bool>() == true);
+            Order(results[3]);
+            Assert.True(JsonNode.DeepEquals(Actor(results[2]), Actor(results[3])));
 
             var capped = delivery.Replace("msg Start", "budget Cap { max_latency_ms: 1000 on_exceeded: halt } msg Start");
             results = await Run(capped, [Submit("Desk", "Start", "a"), new JsonObject { ["op"] = "advance", ["ms"] = 1001 },
@@ -300,6 +303,11 @@ public sealed class RuntimeScenarioTests
                 Assert.False(invalidPause.Ok);
                 Assert.Equal("ADAPTER_ERROR", invalidPause.ErrorCode);
             }
+            badSchedule.Remove("tools");
+            badSchedule["steps"] = JsonNode.Parse("""[{"op":"write","agent":"Worker","store":"Audit","key":42,"value":"invalid"}]""");
+            var invalidKey = await adapter.InvokeAsync("run_scenario", badSchedule);
+            Assert.False(invalidKey.Ok);
+            Assert.Equal("ADAPTER_ERROR", invalidKey.ErrorCode);
         }
         finally { dir.Delete(recursive: true); }
     }

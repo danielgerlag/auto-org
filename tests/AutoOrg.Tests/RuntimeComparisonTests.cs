@@ -202,6 +202,9 @@ public sealed class RuntimeComparisonTests
     [InlineData("effect arguments")]
     [InlineData("extern arguments")]
     [InlineData("contract flight")]
+    [InlineData("decision flight")]
+    [InlineData("missing set")]
+    [InlineData("unknown set")]
     [InlineData("terminal outcome")]
     public async Task Matching_omissions_cannot_pass(string omission)
     {
@@ -227,6 +230,12 @@ public sealed class RuntimeComparisonTests
                 case "effect arguments": commit["batch"]!["effects"]![0]!["args"]!.AsObject().Remove("n"); break;
                 case "extern arguments": trace.First(o => o["kind"]!.ToString() == "extern")["args"]!.AsObject().Clear(); break;
                 case "contract flight": events.Remove(events.Single(e => e!["eventKind"]!.ToString() == "CONTRACT_VIOLATION")); break;
+                case "decision flight":
+                    var decision = steps.SelectMany(s => s!["events"]!.AsArray()).First(e => e!["eventKind"]!.ToString() == "DECISION_EVAL")!;
+                    decision.Parent!.AsArray().Remove(decision);
+                    break;
+                case "missing set": steps[0]!["actors"]![0]!["state"]!["set_fields"]!.AsArray().Clear(); break;
+                case "unknown set": steps[0]!["actors"]![0]!["state"]!["set_fields"] = new JsonArray("missing"); break;
                 case "terminal outcome":
                     var rows = check["observations"]!.AsArray();
                     rows.Remove(rows.Single(o => o!["kind"]!.ToString() == "commit"));
