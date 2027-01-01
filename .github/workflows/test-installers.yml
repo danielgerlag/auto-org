@@ -76,6 +76,11 @@ jobs:
       - name: Verify bundled SMT with the installed Homebrew CLI
         run: python3 packaging/z3/test_cli.py --installed
 
+      - name: Download and verify server plugins
+        uses: ./.github/actions/test-installed-plugins
+        with:
+          pr-run-id: ${{ inputs.pr_run_id }}
+
       - name: Uninstall Homebrew packages
         if: always()
         run: |
@@ -150,6 +155,11 @@ jobs:
 
       - name: Verify bundled SMT with the installed Homebrew CLI
         run: python3 packaging/z3/test_cli.py --installed
+
+      - name: Download and verify server plugins
+        uses: ./.github/actions/test-installed-plugins
+        with:
+          pr-run-id: ${{ inputs.pr_run_id }}
 
       - name: Uninstall Homebrew packages
         if: always()
@@ -326,7 +336,13 @@ jobs:
       - name: Verify bundled SMT through the Chocolatey shim
         run: |
           $env:Path = "$env:ChocolateyInstall\bin;$env:Path"
+          "$env:ChocolateyInstall\bin" >> $env:GITHUB_PATH
           python packaging/z3/test_cli.py --installed
+
+      - name: Download and verify server plugins
+        uses: ./.github/actions/test-installed-plugins
+        with:
+          pr-run-id: ${{ inputs.pr_run_id }}
 
       - name: Uninstall Chocolatey packages
         if: always()
@@ -408,7 +424,13 @@ jobs:
       - name: Verify bundled SMT through the Scoop shim
         run: |
           $env:Path = "$env:USERPROFILE\scoop\shims;$env:Path"
+          "$env:USERPROFILE\scoop\shims" >> $env:GITHUB_PATH
           python packaging/z3/test_cli.py --installed
+
+      - name: Download and verify server plugins
+        uses: ./.github/actions/test-installed-plugins
+        with:
+          pr-run-id: ${{ inputs.pr_run_id }}
 
       - name: Uninstall Scoop packages
         if: always()

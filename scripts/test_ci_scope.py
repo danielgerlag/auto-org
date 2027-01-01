@@ -19,15 +19,18 @@ class ScopeTests(unittest.TestCase):
         self.assertEqual(set(), select_jobs(["docs/public/logo.svg", "docs/public/auto-org-mark-dark.svg", "docs/package.json"]))
 
     def test_runtime_and_harness_dependencies(self):
-        shared_runtime = set(JOBS) - {"helm", "tlaps", "microsaas_macos", "desktop_safeguards"}
+        shared_runtime = set(JOBS) - {"helm", "tlaps", "microsaas_macos", "desktop_safeguards", "messaging"}
         cases = {
-            "src/messaging/AutoOrg.Messaging.Kafka/Kafka.cs": {"dotnet"},
+            "src/messaging/AutoOrg.Messaging.Kafka/Kafka.cs": {"dotnet", "messaging", "binaries"},
+            "scripts/check_installed_plugins.py": {"dotnet", "binaries"},
+            ".github/workflows/test-installers.yml": {"dotnet", "binaries"},
+            "examples/EventDrivenOrders/bindings/kafka.toml": {"dotnet", "dotnet_examples", "python", "snippets", "messaging"},
             "tests/AutoOrg.Messaging.Amqp.Tests/AmqpTests.cs": {"dotnet"},
-            "scripts/package_server_plugin.py": {"dotnet"},
-            "scripts/package_server_plugins.sh": {"dotnet"},
+            "scripts/package_server_plugin.py": {"dotnet", "messaging", "binaries"},
+            "scripts/package_server_plugins.sh": {"dotnet", "messaging", "binaries"},
             "scripts/test_package_server_plugin.py": {"dotnet"},
-            "src/python/autoorg-messaging-aws/pyproject.toml": {"python"},
-            "src/python/autoorg-messaging-azure-storage/tests/test_queue.py": {"python"},
+            "src/python/autoorg-messaging-aws/pyproject.toml": {"python", "messaging"},
+            "src/python/autoorg-messaging-azure-storage/tests/test_queue.py": {"python", "messaging"},
             "src/core/AutoOrg.Core/OrgStepKernel.cs": shared_runtime,
             "src/core/AutoOrg.Runtime/OrgActor.cs": shared_runtime,
             "src/maf/AutoOrg.Server/Program.cs":
@@ -114,7 +117,7 @@ class ScopeTests(unittest.TestCase):
 
     def test_safeguard_mutations_run_only_for_safeguards_and_their_tests(self):
         server = {"dotnet", "orleans", "persistence", "persistence_tla", "binaries", "desktop", "windows_arm"}
-        shared_runtime = set(JOBS) - {"helm", "tlaps", "microsaas_macos"}
+        shared_runtime = set(JOBS) - {"helm", "tlaps", "microsaas_macos", "messaging"}
         cases = {
             "src/maf/AutoOrg.Server/Desktop/OwnerGate.cs": server | {"desktop_safeguards"},
             "src/maf/AutoOrg.Server/Desktop/DesktopHost.cs": server | {"desktop_safeguards"},

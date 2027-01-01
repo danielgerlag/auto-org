@@ -35,6 +35,14 @@ runs:
         merge-multiple: true
         path: dist-pr
 
+    - name: Download portable plugins from the same validated run
+      uses: actions/download-artifact@v4
+      with:
+        github-token: ${{ github.token }}
+        run-id: ${{ inputs.run-id }}
+        name: server-plugins
+        path: dist-pr-plugins
+
     - name: Install using local package metadata
       shell: bash
       env:

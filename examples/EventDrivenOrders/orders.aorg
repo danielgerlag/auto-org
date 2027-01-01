@@ -1,0 +1,31 @@
+org EventDrivenOrders version "1.0.0"
+
+msg OrderReceived(order_id: Id, amount: Int, trace: Str)
+msg OrderConfirmed(order_id: Id, trace: Str)
+msg OrderRejected(order_id: Id, trace: Str)
+
+actor OrderManager[order_id: Id] {
+  state {
+    amount = 0
+    confirmed = false
+  }
+
+  on order: OrderReceived from Client {
+    amount = order.amount
+    confirmed = amount > 0
+    if confirmed {
+      emit OrderConfirmed(order_id, order.trace) -> External
+    } else {
+      emit OrderRejected(order_id, order.trace) -> External
+    }
+  }
+}
+
+verify OrderSafety {
+  bounds { Id: {"ord-1"} amount: {-1, 0, 42} max_mailboxes: 3 max_agent_steps: 0 }
+  input Client: OrderReceived -> OrderManager
+
+  for OrderManager {
+    invariant PositiveOrdersOnly: confirmed implies amount > 0
+  }
+}

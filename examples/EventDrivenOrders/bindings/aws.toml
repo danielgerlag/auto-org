@@ -1,0 +1,47 @@
+[actors]
+backend = "json_dir"
+path = "./state"
+
+[ingress]
+inbox = "on"
+
+# Run hosts with AWS_ENDPOINT_URL=http://127.0.0.1:5019 and dummy AWS credentials.
+[messaging.bus]
+provider = "aws"
+region = "us-east-1"
+
+[inputs.orders]
+connection = "bus"
+queue = "orders"
+message = "OrderReceived"
+target = "OrderManager"
+sender = "Client"
+
+[inputs.orders.map]
+order_id = "body.order.id"
+amount = { path = "body.order.amount", convert = "int" }
+trace = "headers.trace-id"
+
+[outputs.confirmed]
+connection = "bus"
+queue = "confirmed"
+message = "OrderConfirmed"
+
+[outputs.confirmed.body]
+"order.id" = "payload.order_id"
+status = { literal = "confirmed" }
+
+[outputs.confirmed.headers]
+trace-id = "payload.trace"
+
+[outputs.rejected]
+connection = "bus"
+queue = "rejected"
+message = "OrderRejected"
+
+[outputs.rejected.body]
+"order.id" = "payload.order_id"
+status = { literal = "rejected" }
+
+[outputs.rejected.headers]
+trace-id = "payload.trace"

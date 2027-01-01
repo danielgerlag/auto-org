@@ -1,0 +1,49 @@
+[actors]
+backend = "json_dir"
+path = "./state"
+
+[ingress]
+inbox = "on"
+
+[messaging.bus]
+provider = "azure-storage"
+connection_string = "UseDevelopmentStorage=true"
+
+[inputs.orders]
+connection = "bus"
+queue = "orders"
+envelope = true
+message = "OrderReceived"
+target = "OrderManager"
+sender = "Client"
+
+[inputs.orders.map]
+order_id = "body.order.id"
+amount = { path = "body.order.amount", convert = "int" }
+trace = "headers.trace-id"
+
+[outputs.confirmed]
+connection = "bus"
+queue = "confirmed"
+envelope = true
+message = "OrderConfirmed"
+
+[outputs.confirmed.body]
+"order.id" = "payload.order_id"
+status = { literal = "confirmed" }
+
+[outputs.confirmed.headers]
+trace-id = "payload.trace"
+
+[outputs.rejected]
+connection = "bus"
+queue = "rejected"
+envelope = true
+message = "OrderRejected"
+
+[outputs.rejected.body]
+"order.id" = "payload.order_id"
+status = { literal = "rejected" }
+
+[outputs.rejected.headers]
+trace-id = "payload.trace"

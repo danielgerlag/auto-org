@@ -20,6 +20,7 @@ JOBS = {
     "persistence_tla": "persistence-tla",
     "dotnet": "dotnet-and-tla",
     "dotnet_examples": "dotnet-examples",
+    "messaging": "messaging-orders",
     "microsaas_macos": "microsaas-macos",
     "python": "python-langgraph",
     "snippets": "documentation-snippets",
@@ -36,8 +37,10 @@ SAFEGUARD_INPUTS = {file for _, file, *_ in SAFEGUARDS} | {
 DOTNET = {"dotnet", "dotnet_examples", "snippets", "binaries"}
 SHARED_RUNTIME = DOTNET | {"python", "orleans", "persistence", "persistence_tla", "desktop", "windows_arm"}
 RULES = (
-    (("src/messaging/*", "tests/AutoOrg.Messaging.*.Tests/*",
-      "scripts/*package_server_plugin.py", "scripts/package_server_plugins.sh"), {"dotnet"}),
+    (("src/messaging/*", "scripts/package_server_plugin.py", "scripts/package_server_plugins.sh",
+      "scripts/check_installed_plugins.py", ".github/workflows/test-installers.yml",
+      ".github/actions/test-installed-plugins/*", ".github/actions/install-pr-artifacts/*"), {"dotnet", "binaries"}),
+    (("tests/AutoOrg.Messaging.*.Tests/*", "scripts/test_package_server_plugin.py"), {"dotnet"}),
     (("src/python/autoorg-messaging-*/*",), {"python"}),
     (("src/core/AutoOrg.Core/*", "src/core/AutoOrg.Runtime/*",
       "src/maf/AutoOrg.Runtime.Maf/*"), SHARED_RUNTIME),
@@ -126,6 +129,12 @@ def select_jobs(paths: list[str]) -> set[str]:
             continue
         if path in SAFEGUARD_INPUTS or fnmatchcase(path, "tests/desktop/*"):
             selected.add("desktop_safeguards")
+        if path.startswith(("examples/EventDrivenOrders/", "src/messaging/", "src/python/autoorg-messaging-",
+                            "scripts/package_server_plugin")) or Path(path).stem in {
+            "MessagingHost", "MessagingPlugins", "MessagingMapper", "MessagingBindings", "Messaging",
+            "messaging_host", "messaging", "BindingsCommand", "ApplianceHostBuilder", "PluginPackages",
+        }:
+            selected.add("messaging")
         # First match wins: specific infrastructure rules precede the general one.
         for patterns, jobs in RULES:
             if any(fnmatchcase(path, pattern) for pattern in patterns):
