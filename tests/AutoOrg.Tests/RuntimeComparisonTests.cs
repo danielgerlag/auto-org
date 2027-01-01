@@ -98,6 +98,15 @@ public sealed class RuntimeComparisonTests
             Assert.Empty(memory.Last()!["memory"]!["Notes"]!["staged"]!.AsArray());
             var upgrade = await Run(43);
             Assert.NotEqual(upgrade[0]!["lawSha256"]!.ToString(), upgrade[1]!["lawSha256"]!.ToString());
+            var retired = ComparisonCase.Generate(42, 97);
+            while (retired.Steps.Count > 1) retired.Steps.RemoveAt(1);
+            var replacement = retired with { Source = retired.Source.Replace("Desk", "Replacement") };
+            retired.Steps.Add(new JsonObject { ["op"] = "hotSwap", ["bundle"] = replacement.Manifest() });
+            var request = retired.Request(dir.FullName, retired.Manifest());
+            var response = await runtime.InvokeAsync("run_scenario", request);
+            Assert.True(response.Ok, response.Describe());
+            Assert.Contains("BUNDLE_HOT_SWAPPED", Events(response.Result!["steps"]!.AsArray().Last()));
+            Assert.Null(ScenarioEvidence.Compare(request, response, response));
             Assert.Equal(2, (await Run(45)).Last()!["shadow"]!.AsArray().Count);
             Assert.Contains("OUTBOX_BATCH_RETRY_FAILED", (await Run(232)).SelectMany(Events));
         }

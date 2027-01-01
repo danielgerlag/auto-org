@@ -21,6 +21,14 @@ internal static class ScenarioEvidence
             var paused = new Dictionary<string, string>();
             var positions = new Dictionary<(string, string), int>();
             var ir = request["bundle"]!["ir"]!;
+            // A removed actor's dead batches and state remain visible after a compatible swap.
+            var actorSchemas = new Dictionary<string, JsonArray>();
+            void RememberActors(JsonNode law)
+            {
+                foreach (var actor in law["actors"]!.AsArray())
+                    actorSchemas[actor!["name"]!.ToString()] = actor["stateFields"]!.AsArray();
+            }
+            RememberActors(ir);
             int shadows = 0;
             long elapsed = 0;
             for (int i = 0; i < copy.Count; i++)
@@ -30,9 +38,13 @@ internal static class ScenarioEvidence
                     var input = request["steps"]![i]!;
                     if (input["envelope"] is { } env) correlations.Add(env["correlationId"]!.ToString());
                     if (copy[i] is not JsonObject step) throw new InvalidDataException("Missing step object");
-                    if (input["bundle"] is { } bundle) ir = bundle["ir"]!;
+                    if (input["bundle"] is { } bundle && step["observations"] is JsonArray { Count: 0 })
+                    {
+                        ir = bundle["ir"]!;
+                        RememberActors(ir);
+                    }
                     if (shadow && input["op"]!.ToString() == "submit") shadows++;
-                    Normalize(step, ir, input, correlations, actors, shadows, mafVsLangGraph, paused);
+                    Normalize(step, ir, input, correlations, actors, shadows, mafVsLangGraph, paused, actorSchemas);
                     if (input["op"]!.ToString() == "advance") elapsed += input["ms"]!.GetValue<int>();
                     if (step["elapsedMs"]!.GetValue<long>() != elapsed)
                         throw new InvalidDataException("Wrong virtual clock");
@@ -140,7 +152,8 @@ internal static class ScenarioEvidence
     }
 
     private static void Normalize(JsonObject step, JsonNode ir, JsonNode input, HashSet<string> correlations,
-        HashSet<(string, string)> committed, int shadows, bool mafVsLangGraph, Dictionary<string, string> paused)
+        HashSet<(string, string)> committed, int shadows, bool mafVsLangGraph, Dictionary<string, string> paused,
+        Dictionary<string, JsonArray> actorSchemas)
     {
         Require(step, "elapsedMs:int paused:array observations:array events:array lawSha256 escalations:array actors:array memory:object privateMemory:array budgets:array shadow:array");
         Strings(step["paused"]!.AsArray(), true);
@@ -149,7 +162,9 @@ internal static class ScenarioEvidence
         var escalations = step["escalations"]!.AsArray();
         for (int i = 0; mafVsLangGraph && i < escalations.Count; i++)
             escalations[i] = ModelError(escalations[i]!.ToString());
-        JsonArray State(string name) => ir["actors"]!.AsArray().Single(a => a!["name"]!.ToString() == name)!["stateFields"]!.AsArray();
+        JsonArray State(string name) => actorSchemas.TryGetValue(name, out var fields)
+            ? fields
+            : throw new InvalidDataException($"Unknown actor {name}");
         void ToolArgs(JsonObject row, string tool, string operation)
         {
             var decl = ir["tools"]!.AsArray().Single(t => t!["name"]!.ToString() == tool)!;
