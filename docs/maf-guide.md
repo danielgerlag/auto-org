@@ -5,7 +5,7 @@ description: Step-by-step tutorial for wiring tools, extern functions, human app
 
 # MAF (`.NET 10`) integration guide
 
-This guide walks through turning a verified `.aorg` specification into a `.NET 10` service using the provider-neutral Microsoft Agent Framework host (`AutoOrg.Runtime.Maf`), a model provider driver (such as `AutoOrg.Runtime.Foundry`, `AutoOrg.Runtime.Bedrock`, `AutoOrg.Runtime.Vertex`, `AutoOrg.Runtime.OpenRouter`, or `AutoOrg.Runtime.GitHubCopilot`), and optionally Microsoft Orleans (`AutoOrg.Runtime.Orleans`).
+This guide walks through turning a verified `.aorg` specification into a `.NET 10` service using the provider-neutral Microsoft Agent Framework host (`AutoOrg.Runtime.Maf`), a model provider driver (such as `AutoOrg.Runtime.Foundry`, `AutoOrg.Runtime.Bedrock`, `AutoOrg.Runtime.Vertex`, `AutoOrg.Runtime.OpenRouter`, `AutoOrg.Runtime.GitHubCopilot`, or `AutoOrg.Runtime.CopilotSdk`), and optionally Microsoft Orleans (`AutoOrg.Runtime.Orleans`).
 
 > **Working reference apps.** `examples/SimpleSupportDesk/maf`, `examples/SecurityScanner/maf`, `examples/MemoryCompartments/maf`, and `examples/GitHubSoftwareFactory/maf`.
 
@@ -17,7 +17,7 @@ Install the provider-neutral MAF host (`AutoOrg.Runtime.Maf`), the model provide
 
 ```bash
 dotnet add package AutoOrg.Runtime.Maf --prerelease
-dotnet add package AutoOrg.Runtime.Foundry --prerelease   # or Bedrock / Vertex / OpenRouter / GitHubCopilot
+dotnet add package AutoOrg.Runtime.Foundry --prerelease   # or Bedrock / Vertex / OpenRouter / GitHubCopilot / CopilotSdk
 dotnet add package AutoOrg.Contracts.Generator --prerelease
 # Optional: model checker and proof tools, to verify a spec inside your app
 dotnet add package AutoOrg.Verify --prerelease
@@ -220,6 +220,16 @@ app.MapPost("/api/tickets", async (CustomerTicket ticket, CancellationToken ct) 
 
 app.Run();
 ```
+
+Pass a nonblank correlation ID and a non-null payload dictionary to
+`SubmitExternalAsync`. The engine checks supplied fields before dispatch
+and raises `OrgValueTypeException` for invalid field values. Use the exact
+spelling of an enum member and a nonblank string for each `Id`. Only an
+optional `Int` return type allows an extern to return null.
+
+Await `DisposeAsync()` when the engine is no longer needed. Repeated calls
+share the same shutdown task. Submitting after disposal raises
+`ObjectDisposedException`.
 
 ### Customize a single agent (`RegisterExternalAgent`)
 
