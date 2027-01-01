@@ -89,8 +89,7 @@ public interface ITemporaryFailure;
 /// <summary>Sorts delivery failures by whether they can pass.</summary>
 public static class DeliveryFailures
 {
-    private const string AgentTurnKey = "autoorg.agent_turn";
-    private const string KindKey = "autoorg.failure_kind";
+    private const string AgentTurnKey = "autoorg.agent_turn", NotSentKey = "autoorg.not_sent", KindKey = "autoorg.failure_kind";
     private static ImmutableArray<Func<Exception, bool>> _recognizers = [];
 
     /// <summary>Adds a check for the temporary failures of an SDK that this assembly doesn't reference.</summary>
@@ -105,6 +104,11 @@ public static class DeliveryFailures
     /// exception's data, but loses for example the HTTP status.
     /// </summary>
     public static void MarkKind(Exception error, DeliveryFailureKind kind) => error.Data[KindKey] = kind.ToString();
+
+    /// <summary>Marks a tool call that failed before its adapter was reached, so it can't have taken effect.</summary>
+    public static void MarkNotSent(Exception error) => error.Data[NotSentKey] = true;
+
+    public static bool WasNotSent(Exception error) => error.Data.Contains(NotSentKey);
 
     public static bool IsAgentTurn(Exception? error)
         => error is not null && (error.Data.Contains(AgentTurnKey) || IsAgentTurn(error.InnerException));

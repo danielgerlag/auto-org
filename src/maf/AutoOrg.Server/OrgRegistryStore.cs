@@ -762,11 +762,8 @@ public sealed class NamespacedActorStateStore(string orgId, IActorStateStore inn
         string actorName, string key, string batchId, BatchFailure failure, CancellationToken ct = default)
         => inner.RecordBatchFailureAsync(Prefix(actorName), key, batchId, failure, ct);
 
-    public Task<bool> RequeueClaimedBatchAsync(string actorName, string key, string batchId, string owner, bool dead, bool restartWindow, CancellationToken ct = default)
-        => inner.RequeueClaimedBatchAsync(Prefix(actorName), key, batchId, owner, dead, restartWindow, ct);
-
-    public Task<bool> DiscardDeadBatchAsync(string actorName, string key, string batchId, CancellationToken ct = default)
-        => inner.DiscardDeadBatchAsync(Prefix(actorName), key, batchId, ct);
+    public Task<bool> RequeueClaimedBatchAsync(string actorName, string key, string batchId, string owner, bool dead, bool restartWindow, int deliveredThrough, CancellationToken ct = default)
+        => inner.RequeueClaimedBatchAsync(Prefix(actorName), key, batchId, owner, dead, restartWindow, deliveredThrough, ct);
 
     public Task<bool> TryClaimBatchAsync(string actorName, string key, string batchId, string owner, TimeSpan lease, CancellationToken ct = default)
         => inner.TryClaimBatchAsync(Prefix(actorName), key, batchId, owner, lease, ct);

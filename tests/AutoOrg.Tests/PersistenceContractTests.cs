@@ -115,10 +115,10 @@ public sealed class PersistenceContractTests : IDisposable
         Assert.Empty(await RecoverableAsync());
 
         // Only the holder of a lease can requeue: a running attempt would record its result over the change.
-        async Task<bool> RequeueAsync(string id, bool dead, bool restartWindow, string owner = "operator")
+        async Task<bool> RequeueAsync(string id, bool dead, bool restartWindow, string owner = "operator", int deliveredThrough = 0)
         {
             Assert.True(await store.TryClaimBatchAsync(actorName, "retry", id, "operator", TimeSpan.FromMinutes(1)));
-            try { return await store.RequeueClaimedBatchAsync(actorName, "retry", id, owner, dead, restartWindow); }
+            try { return await store.RequeueClaimedBatchAsync(actorName, "retry", id, owner, dead, restartWindow, deliveredThrough); }
             finally { await store.ReleaseBatchClaimAsync(actorName, "retry", id, "operator"); }
         }
         Assert.False(await RequeueAsync(behind.BatchId, dead: false, restartWindow: false));
@@ -153,7 +153,29 @@ public sealed class PersistenceContractTests : IDisposable
         Assert.True(await store.TryCheckpointBatchAsync(actorName, "retry", behind.BatchId, "owner", 2));
         Assert.Null((await StoredAsync(behind.BatchId)).FirstFailedAtUtc);
         await store.ReleaseBatchClaimAsync(actorName, "retry", behind.BatchId, "owner");
-        await store.AcknowledgeAsync(actorName, "retry", head.BatchId);
+
+        // Someone found that the call a dead batch stopped at went through: the second one, although its progress was lost.
+        await store.RecordBatchFailureAsync(actorName, "retry", head.BatchId, new BatchFailure("refused", firstFailed, NextAttemptAtUtc: null, Effect: 1));
+        Assert.False(await RequeueAsync(head.BatchId, dead: true, restartWindow: false, owner: "other", deliveredThrough: 2));
+        Assert.True(await RequeueAsync(head.BatchId, dead: true, restartWindow: false, deliveredThrough: 2));
+        var confirmed = await StoredAsync(head.BatchId);
+        Assert.Equal((2, 0, false, (DateTimeOffset?)null), (confirmed.DeliveredThrough, confirmed.FailedEffect, confirmed.Dead, confirmed.FirstFailedAtUtc));
+
+        // Whether a call was ever sent is kept with its failures, and goes with them.
+        await store.RecordBatchFailureAsync(actorName, "retry", behind.BatchId, new BatchFailure("over budget", firstFailed, next, Effect: 2, NotSent: true));
+        Assert.True((await StoredAsync(behind.BatchId)).NeverSent);
+        Assert.True(await store.TryClaimBatchAsync(actorName, "retry", behind.BatchId, "owner", TimeSpan.FromMinutes(1)));
+        Assert.True(await store.TryCheckpointBatchAsync(actorName, "retry", behind.BatchId, "owner", 3));
+        Assert.False((await StoredAsync(behind.BatchId)).NeverSent);
+        await store.ReleaseBatchClaimAsync(actorName, "retry", behind.BatchId, "owner");
+
+        // Giving up a dead batch takes the lease too.
+        await store.RecordBatchFailureAsync(actorName, "retry", head.BatchId, new BatchFailure("refused", firstFailed, NextAttemptAtUtc: null, Effect: 2));
+        Assert.True(await store.TryClaimBatchAsync(actorName, "retry", head.BatchId, "operator", TimeSpan.FromMinutes(1)));
+        Assert.False(await store.TryAcknowledgeBatchAsync(actorName, "retry", head.BatchId, "other"));
+        Assert.True((await StoredAsync(head.BatchId)).Dead);
+        Assert.True(await store.TryAcknowledgeBatchAsync(actorName, "retry", head.BatchId, "operator"));
+        Assert.DoesNotContain((await store.LoadOneAsync(actorName, "retry", Actor))!.PendingBatches, b => b.BatchId == head.BatchId);
         await store.AcknowledgeAsync(actorName, "retry", behind.BatchId);
     }
 
