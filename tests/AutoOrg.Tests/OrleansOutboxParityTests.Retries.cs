@@ -33,6 +33,7 @@ public sealed partial class OrleansOutboxParityTests
     private sealed class CopyingStorage : IGrainStorage
     {
         private readonly ConcurrentDictionary<string, string> _states = new();
+        public Func<Task>? NextWrite { get; set; }
         public Exception? WriteError { get; set; }
 
         public Task ReadStateAsync<T>(string stateName, GrainId grainId, IGrainState<T> grainState)
@@ -43,6 +44,7 @@ public sealed partial class OrleansOutboxParityTests
 
         public Task WriteStateAsync<T>(string stateName, GrainId grainId, IGrainState<T> grainState)
         {
+            if (NextWrite is { } write) { NextWrite = null; return write(); }
             if (WriteError is { } error) return Task.FromException(error);
             _states[$"{stateName}/{grainId}"] = JsonSerializer.Serialize(grainState.State);
             grainState.RecordExists = true;

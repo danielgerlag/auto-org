@@ -181,6 +181,50 @@ public sealed partial class OrleansOutboxParityTests
         Assert.Null(await table.ReadRow(rig.Desk.GetGrainId(), name));
     }
 
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task ParkedRegistrationSuppressesTicksUntilRescheduled(bool stop)
+    {
+        var store = new CopyingStorage();
+        var clock = new Clock();
+        await using var silo = await FlowSilo.StartAsync(new DeliveryBindingEntry(FailureMaxAttempts: stop ? 8 : 1), store, clock);
+        var desk = silo.Grain("Desk", "K");
+        Task Arm(string id) => desk.CommitEnvelopeAsync(new OrleansEnvelopeDto
+        {
+            EnvelopeId = id, CorrelationId = id, Sender = "Client", Target = "Desk",
+            MsgType = "ArmWatch", PayloadJson = new() { ["id"] = "\"K\"" }
+        });
+        await Arm("first");
+        var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        store.NextWrite = async () =>
+        {
+            entered.SetResult();
+            await release.Task.WaitAsync(TimeSpan.FromSeconds(10));
+            throw new InvalidOperationException("lost acknowledgement");
+        };
+        var flush = desk.FlushPendingOutboxAsync();
+        await entered.Task.WaitAsync(TimeSpan.FromSeconds(10));
+        var tick = desk.TriggerReminderForTestAsync("aorg1:watch");
+        release.SetResult();
+        if (stop) await Assert.ThrowsAnyAsync<Exception>(() => flush);
+        else await flush;  // Exhausted retries leave no pending items.
+        await tick;
+        if (stop)
+        {
+            var item = Assert.Single((await desk.InspectStateAsync()).PendingOutbox);
+            Assert.Equal(OutboxItemChange.Done, (await desk.StopRetryingOutboxItemAsync(item.ItemId)).Change);
+        }
+        Assert.Single((await desk.InspectStateAsync()).DeadOutbox);
+        await desk.TriggerReminderForTestAsync("aorg1:watch");
+        Assert.Equal("0", (await desk.InspectStateAsync()).FieldsJson["sent"]);
+        await Arm("replacement");
+        await desk.FlushPendingOutboxAsync();
+        await desk.TriggerReminderForTestAsync("aorg1:watch");
+        Assert.Equal("1", (await desk.InspectStateAsync()).FieldsJson["sent"]);
+    }
+
     private sealed class FlowSilo : IAsyncDisposable
     {
         public required OrgFabricEngine Engine { get; init; }
