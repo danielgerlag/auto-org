@@ -48,7 +48,10 @@ public static class AorgCliRunner
         ["learn"] = "aorg learn <spec.aorg> --trace <flight.jsonl> --labels <eval.jsonl> [--learn <Name>] [--bindings <toml>] [--out <candidate.toml>] [--apply] [--approved-by <Role>]\n  Run bounded counterfactual replay optimization inside proven tunable [min..max] intervals.",
         ["redesign"] = RedesignCommand.Usage,
         ["shadow-report"] = "aorg shadow-report <shadow-diff.jsonl> [--json]\n  Summarize primary vs shadow turn divergences, decision deltas, and outbox intent diffs.",
-        ["certify"] = "aorg certify (--builtin dotnet | --adapter \"<command>\") [--suite <1-15|id>] [--json]\n  Run the Runtime Certification Harness (TCK). Use --suite actor-features for runtime parity checks.",
+        ["certify"] = "aorg certify (--builtin dotnet | --adapter \"<command>\") [--suite <1-15|id>] [--json]\n"
+            + $"  Run TCK {RuntimeCertificationHarness.ProtocolVersion}. Only a full pass is CERTIFIED. --suite runs a partial check.\n"
+            + $"  Suites: {RuntimeCertificationHarness.SuiteNames}\n"
+            + "  Exit: 0 selected checks passed, 1 failure or incomplete run, 2 usage error, 130 cancelled.",
         ["init"] = "aorg init <dir> --target <maf|langgraph>\n  Scaffold a clean starter autonomous organization project.",
         ["run"] = "aorg run <spec.aorg> [--bindings <aorg.dev.toml>] [--tools-assembly <path.dll>] [--opt k=v] [--mock-tools] [--auto-approve]\n  Execute scenarios for any .aorg spec in the terminal.",
         ["viz"] = "aorg viz <spec.aorg> [--port 5179] [--bindings <aorg.dev.toml>] [--tools-assembly <path.dll>] [--opt k=v] [--mock-tools] [--prove]\n  Launch the interactive real-time SVG network visualizer.\n  --prove also runs `aorg prove` and, when BFS passes, animates its first reachable violation or counterexample to induction.",
@@ -119,6 +122,7 @@ public static class AorgCliRunner
             int exitCode = cmd switch
             {
                 "fmt" => await CmdFormatAsync(rest, stdout, stderr, ct),
+                "certify" => await CmdCertifyAsync(rest, stdout, stderr, theme, ct),
                 "verify" => await CmdVerifyAsync(rest, stdout, stderr, theme, errTheme, jsonFlag),
                 "report" => ReportCommand.Run(rest, stdout, stderr, theme, errTheme),
                 "prove" or "discover" => CmdProof(cmd, rest, stdout, stderr, theme, errTheme, jsonFlag),
@@ -140,7 +144,6 @@ public static class AorgCliRunner
                 "redesign" => RedesignCommand.Run(rest, stdout, stderr),
                 "shadow-report" => await CmdShadowReportAsync(rest, stdout, stderr),
                 "simulate" => await CmdSimulateAsync(rest, stdout, stderr),
-                "certify" => await CmdCertifyAsync(rest, stdout, stderr, theme, ct),
                 "init" => await CmdInitAsync(rest, stdout, stderr),
                 "run" => await CmdRunAsync(rest, stdout, stderr, ct),
                 "viz" => await CmdVizAsync(rest, stdout, stderr, ct),
@@ -164,6 +167,10 @@ public static class AorgCliRunner
         {
             stdout.WriteLine("\nCancelled.");
             return 130;
+        }
+        catch (ArgumentException ex) when (filteredArgs[0].Equals("certify", StringComparison.OrdinalIgnoreCase))
+        {
+            return CertifyError(stdout, stderr, jsonFlag, "usage_error", ex.Message, 2);
         }
         catch (FormatException fex)
         {
@@ -2137,6 +2144,13 @@ public static class AorgCliRunner
         return Task.FromResult(0);
     }
 
+    private static int CertifyError(TextWriter stdout, TextWriter stderr, bool json, string kind, string error, int code)
+    {
+        if (json) stdout.WriteLine(JsonSerializer.Serialize(new { passed = false, certified = false, kind, error }));
+        else stderr.WriteLine($"error: {error}");
+        return code;
+    }
+
     private static async Task<int> CmdCertifyAsync(string[] args, TextWriter stdout, TextWriter stderr, CliTheme t, CancellationToken ct)
     {
         var builtin = GetOption(args, "--builtin");
@@ -2144,24 +2158,28 @@ public static class AorgCliRunner
         var suiteFilter = GetOption(args, "--suite");
         var asJson = args.Contains("--json", StringComparer.Ordinal);
 
-        if (string.IsNullOrWhiteSpace(builtin) && string.IsNullOrWhiteSpace(adapterCmd))
+        RuntimeCertificationHarness.ValidateSuite(suiteFilter);
+        if (GetOptions(args, "--builtin").Count + GetOptions(args, "--adapter").Count != 1
+            || GetOptions(args, "--suite").Count > 1)
+            throw new ArgumentException(CommandUsage["certify"]);
+        if (builtin is not null && !builtin.Equals("dotnet", StringComparison.OrdinalIgnoreCase))
+            throw new ArgumentException($"Unknown --builtin adapter '{builtin}'. Supported: dotnet.");
+
+        CertificationReport report;
+        try
         {
-            stderr.WriteLine("Usage: aorg certify (--builtin dotnet | --adapter \"<command>\") [--suite <1-15|id>] [--json]");
-            return 1;
+            await using IRuntimeTckAdapter adapter = builtin is not null
+                ? new DotNetRuntimeTckAdapter()
+                : new StdioRuntimeTckAdapter(adapterCmd!);
+            var targetLabel = builtin is not null ? $"builtin:{builtin}" : adapterCmd!;
+            report = await t.RunWithSpinnerAsync(
+                $"Running Runtime Certification Harness ({targetLabel})...",
+                () => RuntimeCertificationHarness.RunAsync(adapter, suiteFilter, ct), ct).ConfigureAwait(false);
         }
-
-        await using IRuntimeTckAdapter adapter = !string.IsNullOrWhiteSpace(builtin)
-            ? builtin.Trim().ToLowerInvariant() switch
-            {
-                "dotnet" => new DotNetRuntimeTckAdapter(),
-                _ => throw new ArgumentException($"Unknown --builtin adapter '{builtin}'. Supported: dotnet.")
-            }
-            : new StdioRuntimeTckAdapter(adapterCmd!);
-
-        var targetLabel = !string.IsNullOrWhiteSpace(builtin) ? $"builtin:{builtin}" : adapterCmd!;
-        var report = await t.RunWithSpinnerAsync(
-            $"Running Runtime Certification Harness ({targetLabel})...",
-            () => RuntimeCertificationHarness.RunAsync(adapter, suiteFilter, ct), ct).ConfigureAwait(false);
+        catch (Exception ex) when (ex is not OperationCanceledException and not ArgumentException)
+        {
+            return CertifyError(stdout, stderr, asJson, "adapter_error", ex.Message, 1);
+        }
 
         if (asJson)
         {
@@ -2176,16 +2194,20 @@ public static class AorgCliRunner
         stdout.WriteLine($"{t.Bold("auto-org Runtime Certification")} {t.Dim($"(TCK {report.ProtocolVersion})")} — {t.BoldCyan(report.RuntimeName)}");
         foreach (var s in report.Suites)
         {
-            var tag = s.Passed ? t.Pass() : t.Fail();
+            var tag = s.NotRun ? "NOT RUN" : s.Passed ? t.Pass() : t.Fail();
             stdout.WriteLine($"  [{tag}] {t.Bold($"Suite {s.Number}: {s.Title}")} {t.Dim($"({s.Checks.Count(c => c.Passed)}/{s.Checks.Count})")}");
-            foreach (var c in s.Checks)
+            foreach (var c in s.Checks.Where(c => !c.NotRun))
             {
                 var ctag = c.Passed ? t.Green("ok  ") : t.Fail("FAIL");
                 var detail = c.Passed ? "" : $" -- {t.Red(c.Detail)}";
                 stdout.WriteLine($"         [{ctag}] {t.Dim(c.Id)} {c.Name}{detail}");
             }
+            var skipped = s.Checks.Where(c => c.NotRun).ToArray();
+            if (skipped.Length > 0)
+                stdout.WriteLine($"         [NOT RUN] {string.Join(", ", skipped.Select(c => c.Id))} -- {skipped[0].Detail}");
         }
-        var verdict = report.Passed ? t.Pass("CERTIFIED") : t.Fail("FAILED");
+        var verdict = report.Certified ? t.Pass("CERTIFIED") : report.Passed ? t.Pass("PARTIAL PASS")
+            : t.Fail(report.Partial ? "PARTIAL FAILED" : "FAILED");
         stdout.WriteLine($"\nResult: {verdict} ({report.PassedChecks}/{report.TotalChecks} checks passed in {report.ElapsedMs}ms)");
         return report.Passed ? 0 : 1;
     }

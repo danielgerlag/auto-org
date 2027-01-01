@@ -57,7 +57,7 @@ public sealed class DotNetRuntimeTckAdapter : IRuntimeTckAdapter
                 "hello" => new TckResponse(true, new JsonObject
                 {
                     ["runtime"] = "dotnet-maf-runtime/10.0",
-                    ["protocolVersion"] = "1.0",
+                    ["protocolVersion"] = RuntimeCertificationHarness.ProtocolVersion,
                     ["capabilities"] = new JsonArray("bundle", "kernel", "hot_swap", "crash_recovery", "memory", "bindings", "crypto", "shadow", "topology", "budget", "migration", "actor_features", "ingress_inbox", "internal_delivery", "sandboxes", "runtime_events")
                 }),
                 "verify_bundle" => HandleVerifyBundle(p),
@@ -91,10 +91,44 @@ public sealed class DotNetRuntimeTckAdapter : IRuntimeTckAdapter
                 _ => new TckResponse(false, null, "UNSUPPORTED_OP", $"Unsupported TCK op '{op}'")
             };
         }
-        catch (Exception ex)
+        catch (Exception ex) when (!ct.IsCancellationRequested)
         {
-            return new TckResponse(false, null, ex.GetType().Name, ex.Message);
+            return new TckResponse(false, null, ErrorCode(op, ex), ex.Message);
         }
+    }
+
+    // These validators expose text, not reason enums. Unknown diagnostics must fail closed.
+    private static string ErrorCode(string op, Exception ex)
+    {
+        var message = ex.Message;
+        if (op == "verify_bundle" && ex is OrgBundleIntegrityException)
+        {
+            if (message.StartsWith("OrgBundle contract_sha256 mismatch", StringComparison.Ordinal)) return "CONTRACT_HASH_MISMATCH";
+            if (message.StartsWith("OrgBundle law_sha256 mismatch", StringComparison.Ordinal)) return "INVALID_LAW_HASH";
+            if (message.Contains("signature: attestation carries no signed certificate envelope")) return "SIGNATURE_REQUIRED";
+            if (message.Contains("signature: no DSSE signature verifies against a trusted proof key")) return "UNTRUSTED_SIGNATURE";
+            if (message.Contains("ir_sha256 mismatch")) return "CERTIFICATE_IR_MISMATCH";
+            if (message.Contains("vacuous proof:")) return "VACUOUS_PROOF";
+            if (message.Contains("decision table(s) lack a universal proof (skipped)")) return "SKIPPED_DECISIONS";
+        }
+        if (op == "hot_swap" && ex is OrgBundleIntegrityException && message.StartsWith("Hot-swap rejected: contract_sha256 changed", StringComparison.Ordinal))
+            return "CONTRACT_CHANGED";
+        if (op == "inbox_codec" && ex is InvalidDataException && message.StartsWith("Unsupported inbox entry schema", StringComparison.Ordinal))
+            return "UNKNOWN_INBOX_SCHEMA";
+        if (op == "validate_bindings" && ex is OrgBindingsValidationException)
+        {
+            if (message.Contains("violates proven bounds")) return "TUNABLE_RANGE";
+            if (message.Contains("[shadow].sample_rate must")) return "SHADOW_SAMPLE_RATE";
+            if (message.Contains("[threads].ttl_hours must")) return "THREAD_TTL";
+            if (message.Contains(".sandbox_profile ") && message.Contains("is not defined under")) return "UNKNOWN_SANDBOX_PROFILE";
+            if (message.Contains("].egress must")) return "SANDBOX_EGRESS";
+            if (message.Contains("Unknown key ") && message.Contains(" in [delivery].")) return "UNKNOWN_DELIVERY_KEY";
+            if (message.Contains("[delivery].receiver_wait_ms must")) return "DELIVERY_RECEIVER_WAIT";
+            if (message.Contains("[delivery].failure_backoff_sec must")) return "DELIVERY_BACKOFF";
+            if (message.Contains("[delivery].failure_window_hours must")) return "DELIVERY_WINDOW";
+            if (message.Contains("[delivery].failure_max_attempts must")) return "DELIVERY_ATTEMPTS";
+        }
+        return "ADAPTER_ERROR";
     }
 
     // Durable-inbox TCK sessions (Suite 12): each owns an engine and an in-memory inbox.
@@ -180,7 +214,7 @@ public sealed class DotNetRuntimeTckAdapter : IRuntimeTckAdapter
         }
         catch (SandboxException ex)
         {
-            return new TckResponse(true, new JsonObject { ["ok"] = false, ["errorCode"] = ex.Code.ToString(), ["message"] = ex.Message });
+            return new TckResponse(true, new JsonObject { ["ok"] = false, ["errorCode"] = JsonNamingPolicy.SnakeCaseUpper.ConvertName(ex.Code.ToString()), ["message"] = ex.Message });
         }
     }
 
@@ -272,7 +306,7 @@ public sealed class DotNetRuntimeTckAdapter : IRuntimeTckAdapter
                     p["envelopeId"]!.GetValue<string>(), p["correlationId"]!.GetValue<string>())
             });
         }
-        catch (ArgumentException ex)
+        catch (ArgumentException ex) when (ex.ParamName == "target")
         {
             return new TckResponse(false, null, "UNKNOWN_TARGET", ex.Message);
         }
@@ -694,12 +728,12 @@ public sealed class DotNetRuntimeTckAdapter : IRuntimeTckAdapter
 
         bool unauthorizedDenied = false;
         try { broker.WriteCanonical("WorkerAgent", [new MemoryGroupBinding("OpsReadOnly", null)], "SharedPlaybook", null, "evil"); }
-        catch (OrgSecurityViolationException) { unauthorizedDenied = true; }
+        catch (MemoryAccessDeniedException) { unauthorizedDenied = true; }
 
         bool privateIsolated = false;
         broker.WritePrivate("WorkerAgent", "WorkerAgent", "scratch", "k", "secret");
         try { broker.ReadPrivate("OtherAgent", "WorkerAgent", "scratch"); }
-        catch (OrgSecurityViolationException) { privateIsolated = true; }
+        catch (MemoryAccessDeniedException) { privateIsolated = true; }
 
         return new TckResponse(true, new JsonObject
         {
@@ -725,7 +759,7 @@ public sealed class DotNetRuntimeTckAdapter : IRuntimeTckAdapter
         var mode = p["mode"]!.GetValue<string>();
         if (mode == "ingress")
         {
-            bool valid = SignedRoleTaskVerifier.VerifyIngressSignature(
+            var error = SignedRoleTaskVerifier.IngressSignatureError(
                 p["secret"]!.GetValue<string>(),
                 p["method"]!.GetValue<string>(),
                 p["path"]!.GetValue<string>(),
@@ -735,7 +769,7 @@ public sealed class DotNetRuntimeTckAdapter : IRuntimeTckAdapter
                 p["timestamp"]!.GetValue<string>(),
                 System.Text.Encoding.UTF8.GetBytes(p["rawBody"]!.GetValue<string>()),
                 p["signature"]!.GetValue<string>());
-            return new TckResponse(true, new JsonObject { ["valid"] = valid });
+            return error is null ? new(true, new JsonObject { ["valid"] = true }) : new(false, null, error, error);
         }
         if (mode == "role_task")
         {
@@ -759,8 +793,14 @@ public sealed class DotNetRuntimeTckAdapter : IRuntimeTckAdapter
                 p["expiresAtUnix"]!.GetValue<long>(),
                 p["signatureHex"]!.GetValue<string>(),
                 "tck");
-            bool valid = verifier.TryVerify(sub, out _);
-            return new TckResponse(true, new JsonObject { ["valid"] = valid });
+            if (verifier.TryVerify(sub, out var error)) return new(true, new JsonObject { ["valid"] = true });
+            var code = error switch
+            {
+                "Cryptographic role task response signature verification failed." => "INVALID_SIGNATURE",
+                _ when error?.Contains("is not authorized for role") == true => "PRINCIPAL_DENIED",
+                _ => "ADAPTER_ERROR"
+            };
+            return new(false, null, code, error);
         }
         return new TckResponse(false, null, "BAD_MODE", mode);
     }
