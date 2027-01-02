@@ -208,7 +208,7 @@ internal abstract class ShellSandbox(
     public override async Task ImportWorkspaceTarGzAsync(ReadOnlyMemory<byte> tarGzBytes, CancellationToken ct = default)
     {
         var res = await ExecAsync(new SandboxExecRequest(
-            $"{CloudSandboxHelpers.BuildDecodeCmd(tarGzBytes.Span)} | tar -xzf - -C {CloudSandboxHelpers.ShellQuote(Workdir)}"), ct).ConfigureAwait(false);
+            $"{CloudSandboxHelpers.BuildDecodeCmd(SandboxArchive.WithoutRootEntry(tarGzBytes).Span)} | tar -xzf - -C {CloudSandboxHelpers.ShellQuote(Workdir)}"), ct).ConfigureAwait(false);
         if (res.ExitCode != 0 || res.TimedOut)
             throw new SandboxException(SandboxErrorCode.ProviderError, $"Import failed: {CloudSandboxHelpers.ErrorDetail(res)}");
     }

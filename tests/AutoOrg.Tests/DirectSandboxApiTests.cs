@@ -1,5 +1,7 @@
 using System.Buffers.Binary;
 using System.Collections.Concurrent;
+using System.Formats.Tar;
+using System.IO.Compression;
 using System.Net;
 using System.Net.Sockets;
 using System.Net.WebSockets;
@@ -1496,6 +1498,114 @@ public sealed class DirectSandboxApiTests
         static async Task AssertCodeAsync(SandboxErrorCode code, Func<Task> action)
             => Assert.Equal(code, (await Assert.ThrowsAsync<SandboxException>(action)).Code);
     }
+
+    [Fact]
+    public async Task ShellSandbox_Import_LeavesWorkspaceRootMetadataAlone()
+    {
+        if (OperatingSystem.IsWindows()) return;
+
+        const UnixFileMode ownerOnly = UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute;
+        const UnixFileMode shared = ownerOnly | UnixFileMode.GroupRead | UnixFileMode.GroupExecute | UnixFileMode.OtherRead | UnixFileMode.OtherExecute;
+        var root = Directory.CreateTempSubdirectory("aorg-import-").FullName;
+        try
+        {
+            var ctx = new SandboxProviderContext(new SandboxBindingEntry("host_shell"), null,
+                new ThreadBackedSandboxLeaseStore(new InMemoryAgentThreadStore()), null, "n1");
+            await using var provider = new HostShellProvider(ctx);
+            async Task<(string Dir, IAgentSandbox Sandbox)> CreateAsync(string name, UnixFileMode mode)
+            {
+                var dir = Directory.CreateDirectory(Path.Combine(root, name)).FullName;
+                File.SetUnixFileMode(dir, mode);
+                return (dir, (await provider.AcquireAsync("Coder", name, new SandboxProfileEntry("dev", Workdir: dir))).Sandbox);
+            }
+
+            var (source, exporter) = await CreateAsync("source", ownerOnly);
+            var emptyArchive = await exporter.ExportWorkspaceTarGzAsync();
+            Directory.CreateDirectory(Path.Combine(source, "sub"));
+            var script = Path.Combine(source, "sub", "run.sh");
+            await File.WriteAllTextAsync(script, "idle-k");
+            File.SetUnixFileMode(script, ownerOnly | UnixFileMode.GroupRead);
+            var mtime = new DateTime(2020, 9, 13, 12, 26, 40, DateTimeKind.Utc);
+            File.SetLastWriteTimeUtc(script, mtime);
+            var archive = await exporter.ExportWorkspaceTarGzAsync();
+
+            // A root owned by another user, like a Kubernetes emptyDir, rejects any change to its mode or mtime.
+            var (target, importer) = await CreateAsync("target", shared);
+            await importer.ImportWorkspaceTarGzAsync(emptyArchive);
+            Assert.Equal(shared, File.GetUnixFileMode(target));
+            await importer.ImportWorkspaceTarGzAsync(archive);
+            Assert.Equal(shared, File.GetUnixFileMode(target));
+            var restored = Path.Combine(target, "sub", "run.sh");
+            Assert.Equal("idle-k", await File.ReadAllTextAsync(restored));
+            Assert.Equal(ownerOnly | UnixFileMode.GroupRead, File.GetUnixFileMode(restored));
+            Assert.Equal(mtime, File.GetLastWriteTimeUtc(restored));
+        }
+        finally
+        {
+            Directory.Delete(root, recursive: true);
+        }
+    }
+
+    [Theory]
+    [InlineData(TarEntryFormat.Gnu)]
+    [InlineData(TarEntryFormat.Ustar)]
+    [InlineData(TarEntryFormat.Pax)]
+    public void SandboxArchive_WithoutRootEntry_KeepsEveryOtherEntry(TarEntryFormat format)
+    {
+        byte[] Build(params string[] names)
+        {
+            using var output = new MemoryStream();
+            using (var gzip = new GZipStream(output, CompressionLevel.Fastest))
+            using (var writer = new TarWriter(gzip, format))
+            {
+                if (format == TarEntryFormat.Pax)
+                    writer.WriteEntry(new PaxGlobalExtendedAttributesTarEntry([new("comment", "kept")]));
+                foreach (var name in names)
+                {
+                    var type = name.EndsWith('/') ? TarEntryType.Directory : TarEntryType.RegularFile;
+                    TarEntry entry = format switch
+                    {
+                        TarEntryFormat.Gnu => new GnuTarEntry(type, name),
+                        TarEntryFormat.Ustar => new UstarTarEntry(type, name),
+                        _ => new PaxTarEntry(type, name)
+                    };
+                    entry.ModificationTime = DateTimeOffset.FromUnixTimeMilliseconds(1_600_000_000_500);
+                    if (type == TarEntryType.RegularFile) entry.DataStream = new MemoryStream("abc"u8.ToArray());
+                    writer.WriteEntry(entry);
+                }
+            }
+            return output.ToArray();
+        }
+
+        static List<string> Members(ReadOnlyMemory<byte> tarGz)
+        {
+            using var gzip = new GZipStream(new MemoryStream(tarGz.ToArray()), CompressionMode.Decompress);
+            using var reader = new TarReader(gzip);
+            var members = new List<string>();
+            while (reader.GetNextEntry() is { } entry)
+            {
+                var content = entry.DataStream is null ? "" : new StreamReader(entry.DataStream).ReadToEnd();
+                members.Add($"{entry.EntryType}|{entry.Name}|{entry.ModificationTime:O}|{content}");
+            }
+            return members;
+        }
+
+        var archive = Build("./", "./sub/", "./sub/a.txt");
+        var expected = Members(archive);
+        Assert.Equal(1, expected.RemoveAll(m => m.StartsWith("Directory|./|", StringComparison.Ordinal)));
+        var stripped = SandboxArchive.WithoutRootEntry(archive);
+        Assert.Equal(expected, Members(stripped));
+
+        byte[] notTar;
+        using (var output = new MemoryStream())
+        {
+            using (var gzip = new GZipStream(output, CompressionLevel.Fastest)) gzip.Write(Enumerable.Repeat((byte)'x', 1024).ToArray());
+            notTar = output.ToArray();
+        }
+        foreach (var untouched in new[] { stripped.ToArray(), Build("sub/", "sub/a.txt"), Build("..data/"), archive[..^12], notTar, "not a tar"u8.ToArray() })
+            Assert.Equal(untouched, SandboxArchive.WithoutRootEntry(untouched).ToArray());
+    }
+
     [Fact]
     public async Task KubernetesAgentSandboxProvider_ConfigResolution_Kubeconfig_YamlAndExplicitServer()
     {

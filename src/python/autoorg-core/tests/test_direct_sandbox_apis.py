@@ -1582,6 +1582,90 @@ def test_shell_sandbox_file_commands_run_on_real_posix_shell(tmp_path: Path) -> 
     sbx.workdir = str(root / "gone")
     assert_code("PROVIDER_ERROR", sbx.export_workspace_tar_gz)
 
+
+@pytest.mark.skipif(os.name == "nt", reason="runs the shared import command on a real POSIX shell")
+def test_shell_sandbox_import_leaves_workspace_root_metadata_alone(tmp_path: Path) -> None:
+    import subprocess
+
+    from autoorg_core.sandbox import SandboxExecResult, SandboxLeaseRef
+    from autoorg_core.sandbox_base import ShellSandbox
+
+    class _HostShellSandbox(ShellSandbox):
+        def exec(self, command, working_directory=None, timeout_sec=60, extra_env=None):  # noqa: ANN001, ANN202
+            res = subprocess.run(["/bin/sh", "-c", command], capture_output=True, text=True, check=False)
+            return SandboxExecResult(res.returncode, res.stdout, res.stderr, 0)
+
+    def sandbox(name: str, mode: int) -> tuple[Path, ShellSandbox]:
+        workdir = tmp_path / name
+        workdir.mkdir()
+        workdir.chmod(mode)
+        lease = SandboxLeaseRef("A", "t", "p", "h", "host_shell", "id", "n", "running")
+        return workdir, _HostShellSandbox(None, sandbox_profile({"workdir": str(workdir)}), set(), lease, None)
+
+    source, exporter = sandbox("source", 0o700)
+    empty_archive = exporter.export_workspace_tar_gz()
+    (source / "sub").mkdir()
+    (source / "sub" / "run.sh").write_text("idle-k", encoding="utf-8")
+    (source / "sub" / "run.sh").chmod(0o750)
+    os.utime(source / "sub" / "run.sh", (1_600_000_000, 1_600_000_000))
+    archive = exporter.export_workspace_tar_gz()
+
+    # A root owned by another user, like a Kubernetes emptyDir, rejects any change to its mode or mtime.
+    target, importer = sandbox("target", 0o755)
+    importer.import_workspace_tar_gz(empty_archive)
+    assert target.stat().st_mode & 0o777 == 0o755
+    importer.import_workspace_tar_gz(archive)
+    assert target.stat().st_mode & 0o777 == 0o755
+    restored = target / "sub" / "run.sh"
+    assert restored.read_text(encoding="utf-8") == "idle-k"
+    assert restored.stat().st_mode & 0o777 == 0o750
+    assert int(restored.stat().st_mtime) == 1_600_000_000
+
+
+@pytest.mark.parametrize("fmt", ["GNU_FORMAT", "USTAR_FORMAT", "PAX_FORMAT"])
+def test_strip_archive_root_entry_keeps_every_other_entry(fmt: str) -> None:
+    import gzip
+    import io
+    import tarfile
+
+    from autoorg_core.sandbox_base import strip_archive_root_entry
+
+    def build(names: list[str], first_headers: dict[str, str] | None = None) -> bytes:
+        buf = io.BytesIO()
+        with tarfile.open(fileobj=buf, mode="w:gz", format=getattr(tarfile, fmt), pax_headers={"comment": "kept"}) as tf:
+            for name in names:
+                info = tarfile.TarInfo(name)
+                info.mtime = 1_600_000_000.5
+                if first_headers and name == names[0]:
+                    info.pax_headers = first_headers
+                if name.endswith("/"):
+                    info.type = tarfile.DIRTYPE
+                    tf.addfile(info)
+                else:
+                    info.size = 3
+                    tf.addfile(info, io.BytesIO(b"abc"))
+        return buf.getvalue()
+
+    def members(data: bytes) -> list[tuple[str, float, bytes]]:
+        with tarfile.open(fileobj=io.BytesIO(data), mode="r:gz") as tf:
+            if fmt == "PAX_FORMAT":
+                assert tf.pax_headers == {"comment": "kept"}
+            return [(m.name, m.mtime, tf.extractfile(m).read() if m.isfile() else b"") for m in tf.getmembers()]
+
+    archive = build(["./", "./sub/", "./sub/a.txt"])
+    stripped = strip_archive_root_entry(archive)
+    assert members(stripped) == members(archive)[1:]
+    assert strip_archive_root_entry(stripped) is stripped
+
+    if fmt == "PAX_FORMAT":
+        # A pax `path` overrides the name in the header that follows it.
+        assert members(strip_archive_root_entry(build(["placeholder/", "a.txt"], {"path": "./"})))[0][0] == "a.txt"
+        renamed = build(["./", "a.txt"], {"path": "real/"})
+        assert strip_archive_root_entry(renamed) is renamed
+
+    for untouched in (build(["sub/", "sub/a.txt"]), build(["..data/"]), archive[:-12], gzip.compress(b"x" * 1024), b"not a tar"):
+        assert strip_archive_root_entry(untouched) is untouched
+
 def _generate_test_mtls_certs(cert_dir: Path) -> bool:
     import shutil
     import subprocess
