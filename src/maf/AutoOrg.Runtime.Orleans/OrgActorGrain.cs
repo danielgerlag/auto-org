@@ -914,10 +914,10 @@ public abstract class OrgActorGrainBase(
         }
         // A dead tool or external output can only be released by an operator. Don't poll its followers every 50 ms.
         var due = storage.State.PendingOutbox.Where(i => (!i.TurnCallsTool || storage.State.HeldToolItemId is null)
-                && !ExternalBlocked(i))
+                && !ExternalBlocked(i) && !HeldReminderConflict(i))
             .Min(i => i.NextAttemptAtUtc);
         if (due is null && (storage.State.HeldToolItemId is not null
-            || storage.State.PendingOutbox.Any(ExternalBlocked))) return;
+            || storage.State.PendingOutbox.Any(i => ExternalBlocked(i) || HeldReminderConflict(i)))) return;
         var wait = due - now ?? TimeSpan.Zero;
         ScheduleOutboxFlush(wait > MinRetryWait ? wait : MinRetryWait);
     }
@@ -995,7 +995,15 @@ public abstract class OrgActorGrainBase(
     {
         if (!IsExternal(item)) return false;
         var head = storage.State.PendingOutbox.Find(i => TurnOf(i) == TurnOf(item));
-        return head is null || ReferenceEquals(head, item);
+        return head is null || ReferenceEquals(head, item) || head.FirstFailedAtUtc is not null;
+    }
+
+    private bool HeldReminderConflict(PendingOutboxItemDto item)
+    {
+        if (!IsReminder(item)) return false;
+        return storage.State.DeadOutbox.Any(held =>
+            (held.ItemId == storage.State.HeldToolItemId || held.ItemId == storage.State.HeldExternalItemId)
+            && storage.State.DeadOutbox.Any(i => IsSameTurn(i, held) && IsReminder(i) && i.TargetOrTool == item.TargetOrTool));
     }
 
     /// <summary>Tool requeues can move a turn to the front, but never move its external emits ahead of an earlier commit.</summary>
@@ -1038,13 +1046,15 @@ public abstract class OrgActorGrainBase(
         var toolsHeld = storage.State.HeldToolItemId is not null;
         if (toolsHeld && storage.State.DeadOutbox.Find(i => i.ItemId == storage.State.HeldToolItemId) is { } head)
             remindersHeld.UnionWith(storage.State.DeadOutbox.Where(i => IsReminder(i) && IsSameTurn(i, head)).Select(i => i.TargetOrTool));
+        if (storage.State.DeadOutbox.Find(i => i.ItemId == storage.State.HeldExternalItemId) is { } external)
+            remindersHeld.UnionWith(storage.State.DeadOutbox.Where(i => IsReminder(i) && IsSameTurn(i, external)).Select(i => i.TargetOrTool));
         foreach (var item in pending)
         {
             var turn = TurnOf(item);
             if (!held.Add(turn)) continue;
             var names = reminders[turn];
             if (!(item.TurnCallsTool && toolsHeld) && !remindersHeld.Overlaps(names)
-                && !ExternalBlocked(item) && !(item.NextAttemptAtUtc > now) && !tried.Contains(item.ItemId))
+                && !ExternalBlocked(item) && !HeldReminderConflict(item) && !(item.NextAttemptAtUtc > now) && !tried.Contains(item.ItemId))
                 return item;
             toolsHeld |= item.TurnCallsTool;
             remindersHeld.UnionWith(names);
@@ -1349,6 +1359,9 @@ public abstract class OrgActorGrainBase(
                 storage.State.HeldExternalItemId = null;
                 index = 0;
             }
+            if (index == storage.State.PendingOutbox.Count)
+                foreach (var item in turn.Where(IsExternal))
+                    item.ExternalOutputOrder = ++storage.State.ExternalOutputOrder;
             foreach (var item in turn) storage.State.DeadOutbox.Remove(item);
             storage.State.PendingOutbox.InsertRange(index, turn.Select(item => Requeued(item, confirmed)));
             await PersistStateOrRestoreAsync(before);

@@ -356,6 +356,59 @@ public sealed class OrderedBrokerOutputTests : IDisposable
     }
 
     [Fact]
+    public async Task HeadRecheckPreservesAChildCommittedBeforeTheFollowerDefers()
+    {
+        const string source = """
+            org StressOrders version "1.0"
+            msg OrderReceived(order_id: Id, seq: Int)
+            msg OrderConfirmed(order_id: Id, seq: Int, count: Int)
+            actor OrderManager[order_id: Id] {
+              state { count = 0 }
+              on m: OrderReceived from Client {
+                count = count + 1
+                if m.seq == 2 { emit OrderConfirmed(m.order_id, m.seq, count) -> Child }
+                emit OrderConfirmed(m.order_id, m.seq, count) -> External
+              }
+            }
+            actor Child[order_id: Id] {
+              state { seen = 0 }
+              on m: OrderConfirmed from OrderManager {
+                seen = m.seq
+                emit OrderConfirmed(m.order_id, m.seq, m.count) -> External
+              }
+            }
+            """;
+        var bundle = OrgBundle.Build(AorgParser.Parse(source), source, new ProofAttestation("dev_bfs", true, 1, 1, [], "test"));
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+        var ct = timeout.Token;
+        var config = Config("kafka", bundle);
+        var broker = new Broker("kafka") { HoldFirst = true };
+        var store = new PausedHeadStore(new JsonDirActorStateStore(Path.Combine(_directory.FullName, "actors")));
+        await using var host = await Open("kafka", broker, config, bundle);
+        await using var engine = Engine(host, config, bundle, store: store);
+        engine.InternalDelivery.AutomaticDeferredRetries = false;
+        var first = await engine.SubmitExternalWithHandoffAsync(Input(1), ct);
+        var sending = engine.DeliverPendingAsync(first, ct, awaitForwardedCascade: true);
+        await broker.First.Task.WaitAsync(ct);
+        var second = await engine.SubmitExternalWithHandoffAsync(Input(2), ct);
+        store.BatchId = Assert.Single(second.Pending).Batch.BatchId;
+        // The follower's first lookup reports it as head; the second lookup sees the first output still running.
+        var follower = engine.DeliverPendingAsync(second, ct, awaitForwardedCascade: true);
+        await store.Read.Task.WaitAsync(ct);
+        try
+        {
+            store.Release.TrySetResult();
+            await Task.Delay(100, ct);
+            Assert.Equal([1], broker.Attempts.Select(s => s.Seq));
+        }
+        finally { broker.Release.TrySetResult(); }
+        Assert.True(await sending);
+        Assert.True(await follower);
+        Assert.Equal(2, engine.GetActorState("Child", "A")!["seen"]);
+        Assert.Equal([1, 2, 2], broker.Confirmed.Select(s => s.Seq));
+    }
+
+    [Fact]
     public async Task AFailedToolBatchDoesNotChooseALaterToolBatchAsItsOutputHead()
     {
         using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(15));
