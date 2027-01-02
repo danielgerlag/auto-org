@@ -19,6 +19,23 @@ def portable_path(name):
     )
 
 
+def host_version(value):
+    """SemVer precedence matching the server. Ignore build metadata."""
+    ident = r"[0-9A-Za-z-]+"
+    identifiers = rf"{ident}(?:\.{ident})*"
+    match = re.fullmatch(rf"([0-9]+)\.([0-9]+)\.([0-9]+)(?:-({identifiers}))?(?:\+{identifiers})?", value)
+    if not match:
+        raise ValueError("expected SemVer host version")
+    core = match.groups()[:3]
+    if any(len(s) > 10 or (len(s) > 1 and s.startswith("0")) or int(s) > 2147483647 for s in core):
+        raise ValueError("invalid host version number")
+    pre = match.group(4)
+    parts = pre.split(".") if pre else []
+    if any(s.isdigit() and len(s) > 1 and s.startswith("0") for s in parts):
+        raise ValueError("invalid numeric prerelease identifier")
+    return (*map(int, core), pre is None, [(0, len(s), s) if s.isdigit() else (1, s) for s in parts])
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("project", type=Path)
@@ -30,7 +47,16 @@ def main():
                         help="require another package's capability for one export (repeatable)")
     parser.add_argument("--entry-type", help="Fully qualified plugin entry type")
     parser.add_argument("--schemas", type=Path, help="JSON object mapping exports to binding schemas")
+    parser.add_argument("--min-host-version", help="inclusive minimum server SemVer")
+    parser.add_argument("--max-host-version", help="exclusive maximum server SemVer")
     args = parser.parse_args()
+    try:
+        lower = None if args.min_host_version is None else host_version(args.min_host_version)
+        upper = None if args.max_host_version is None else host_version(args.max_host_version)
+        if lower is not None and upper is not None and lower >= upper:
+            parser.error("empty host version range")
+    except ValueError as error:
+        parser.error(str(error))
     schemas = None
     if args.schemas:
         schemas = json.loads(args.schemas.read_text(encoding="utf-8"))
@@ -84,6 +110,10 @@ def main():
             "schemaVersion": 2, "exports": args.exports, "contractVersion": 1, "id": args.id,
             "version": args.version, "entryAssembly": assembly,
         }
+        if args.min_host_version is not None:
+            manifest["minHostVersion"] = args.min_host_version
+        if args.max_host_version is not None:
+            manifest["maxHostVersion"] = args.max_host_version
         if args.entry_type:
             manifest["entryType"] = args.entry_type
         if requires:

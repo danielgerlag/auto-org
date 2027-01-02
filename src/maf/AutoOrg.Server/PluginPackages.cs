@@ -9,11 +9,11 @@ namespace AutoOrg.Server;
 
 internal sealed record PluginManifest(int SchemaVersion, int ContractVersion, string Id, string Version, string EntryAssembly,
     string[] Exports, string? EntryType = null, Dictionary<string, JsonElement>? Schemas = null,
-    Dictionary<string, string[]>? Requires = null);
+    Dictionary<string, string[]>? Requires = null, string? MinHostVersion = null, string? MaxHostVersion = null);
 
 internal static class PluginPackages
 {
-    private static readonly JsonSerializerOptions Json = new()
+    internal static readonly JsonSerializerOptions Json = new()
     {
         PropertyNamingPolicy = JsonNamingPolicy.CamelCase,
         AllowDuplicateProperties = false,
@@ -58,7 +58,7 @@ internal static class PluginPackages
             Extract(zip, stage);
             var manifest = Read(stage, expectedId);
             if (expectedVersion != null && manifest.Version != expectedVersion)
-                throw new InvalidDataException("Plugin version differs from the requested OCI tag.");
+                throw new InvalidDataException("Plugin version differs from the requested version.");
             // Serialize catalog checks and publication across concurrent installers.
             using var gate = new FileStream(Path.Combine(root, ".install.lock"), FileMode.OpenOrCreate,
                 FileAccess.ReadWrite, FileShare.None, 1, FileOptions.DeleteOnClose);
@@ -110,11 +110,11 @@ internal static class PluginPackages
         }
     }
 
-    private static bool SafeName(string part) =>
+    internal static bool SafeName(string part) =>
         Regex.IsMatch(part, @"\A[A-Za-z0-9_+.-]{1,255}\z") && !part.EndsWith('.')
         && !Regex.IsMatch(part, @"\A(CON|PRN|AUX|NUL|COM[0-9]|LPT[0-9])(\.|\z)", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
 
-    private static void ValidateId(string id)
+    internal static void ValidateId(string id)
     {
         if (!SafeName(id) || !Regex.IsMatch(id, @"\A[a-z0-9][a-z0-9-]{0,63}\z"))
             throw new InvalidDataException($"Invalid plugin id: {id}");
@@ -194,6 +194,7 @@ internal static class PluginPackages
             || !Regex.IsMatch(manifest.Version, @"\A[0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z.-]+)?\z")
             || !SafeName(manifest.EntryAssembly) || !manifest.EntryAssembly.EndsWith(".dll", StringComparison.Ordinal))
             throw new InvalidDataException("Invalid or incompatible plugin manifest.");
+        PluginCompatibility.Validate(manifest, AutoOrgServerOptions.ServerVersion);
         // Legacy schema 2 archives omitted dependencies that the server used to infer.
         if (manifest.Requires is null && typeof(PluginPackages).Assembly.GetCustomAttributes<AssemblyMetadataAttribute>()
             .FirstOrDefault(a => a.Key == $"PluginRequires.{manifest.Id}")?.Value is { } defaults)
