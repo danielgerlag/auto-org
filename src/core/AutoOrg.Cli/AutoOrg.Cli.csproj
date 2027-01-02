@@ -6,6 +6,7 @@
   </ItemGroup>
 
   <ItemGroup>
+    <ProjectReference Include="../../maf/AutoOrg.Persistence.Postgres/AutoOrg.Persistence.Postgres.csproj" />
     <ProjectReference Include="..\AutoOrg.Core\AutoOrg.Core.csproj" />
     <ProjectReference Include="..\AutoOrg.Verify\AutoOrg.Verify.csproj" />
     <ProjectReference Include="..\..\maf\AutoOrg.Runtime.Maf\AutoOrg.Runtime.Maf.csproj" />

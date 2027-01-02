@@ -16,10 +16,6 @@ from autoorg_core.backends.postgres import PostgresActorStateStore
 from autoorg_core.actor_store import serialize_actor_entry
 from autoorg_core.kernel import ActorInstanceState
 
-PROJECT = Path(__file__).resolve().parents[1] / "tests/ActorTakeover"
-DOTNET = ["dotnet", str(PROJECT / "bin/Debug/net10.0/ActorTakeover.dll")]
-PEERS = {"maf": DOTNET, "python": [sys.executable, str(PROJECT / "worker.py")]}
-
 
 def check(ok, message):
     if not ok:
@@ -30,8 +26,10 @@ def check(ok, message):
 def isolated_store():
     schema = "handoff_" + uuid.uuid4().hex
     env = os.environ.copy()
+    env["AORG_HANDOFF_SCHEMA"] = schema
     dsn = env["AUTOORG_PERSISTENCE_POSTGRES_DSN"]
-    with psycopg.connect(dsn, autocommit=True) as connection:
+    check(env.get("AUTOORG_PERSISTENCE_POSTGRES") and dsn, "Both PostgreSQL settings are required")
+    with psycopg.connect(dsn, autocommit=True, connect_timeout=10) as connection:
         connection.execute(f"CREATE SCHEMA {schema}")
         try:
             env["AUTOORG_PERSISTENCE_POSTGRES"] += ";Search Path=" + schema
@@ -41,10 +39,10 @@ def isolated_store():
             connection.execute(f"DROP SCHEMA {schema} CASCADE")
 
 
-def run_case(directory, writer, reader, phase, env, store):
+def run_case(directory, writer, reader, phase, env, store, peers, cli):
     directory.mkdir(parents=True)
     (directory / "bindings.toml").touch()
-    subprocess.run(DOTNET + ["bundle"], check=True, cwd=directory, timeout=30)
+    subprocess.run(cli + ["bundle"], check=True, cwd=directory, timeout=30, capture_output=True)
     key = writer + "-" + phase
     store.save_state("Desk", key, ActorInstanceState({"count": 0}, effect_ledger={"prior-operation"}, actor_version="1.0"))
     attempts = []
@@ -63,8 +61,8 @@ def run_case(directory, writer, reader, phase, env, store):
         return entry
 
     def run(runtime, mode):
-        with (directory / (runtime + "-" + mode + ".log")).open("a") as log:
-            proc = subprocess.Popen(PEERS[runtime] + [mode, key], env=env, cwd=directory,
+        with open(os.devnull, "wb") as log:
+            proc = subprocess.Popen(peers[runtime] + [mode, key], env=env, cwd=directory,
                                     stdin=subprocess.PIPE, stdout=log, stderr=subprocess.STDOUT)
             deadline = time.monotonic() + 90
             try:
@@ -98,11 +96,11 @@ def run_case(directory, writer, reader, phase, env, store):
                     proc.stdin.write(b"fail\n" if fail else b"ok\n")
                     proc.stdin.flush()
                 if mode == phase:
-                    check(proc.poll() is None, f"Owner missed {phase} barrier. See {log.name}")
+                    check(proc.poll() is None, f"Owner missed {phase} barrier. See trace for {key}")
                     proc.kill()
                     proc.wait(timeout=10)
                 else:
-                    check(proc.returncode == 0, f"Peer failed. See {log.name}")
+                    check(proc.returncode == 0, f"Peer failed. See trace for {key}")
             finally:
                 if proc.poll() is None:
                     proc.kill()
@@ -168,15 +166,33 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--report-dir", type=Path, required=True)
     args = parser.parse_args()
-    subprocess.run(["dotnet", "build", str(PROJECT)], check=True)
+    commands = json.loads(os.environ.pop("AORG_HANDOFF_COMMANDS"))
+    peers = dict(zip(("left", "right"), commands["peers"], strict=True))
+    for name, peer in peers.items():
+        # Discovery is read-only. Close stdin so unsupported peers exit promptly.
+        result = subprocess.run(peer + ["hello"], stdin=subprocess.DEVNULL, capture_output=True, timeout=30)
+        check(result.returncode == 0 and result.stdout.strip() == b"handoff-v1/postgres",
+              f"Unsupported {name} peer. Expected handoff-v1/postgres")
+    root = args.report_dir.resolve()
+    root.mkdir(parents=True, exist_ok=True)
+    check(not any(root.iterdir()), "Use an empty report directory")
     with isolated_store() as (env, store):
         completed = 0
-        for writer, reader in [("maf", "python"), ("python", "maf")]:
+        for writer, reader in [("left", "right"), ("right", "left")]:
             for phase in ("commit", "lost", "partial"):
-                run_case(args.report_dir.resolve() / f"{writer}-{phase}", writer, reader, phase, env, store)
+                print(f"RUN {writer} -> {reader} at {phase}", flush=True)
+                run_case(root / f"{writer}-{phase}", writer, reader, phase, env, store, peers, commands["self"])
                 completed += 1
         check(completed == 6, "Missing takeover cases")
 
 
 if __name__ == "__main__":
-    main()
+    try:
+        main()
+    except AssertionError as exc:
+        print(f"FAIL {exc}")
+        sys.exit(1)
+    except Exception as exc:
+        # Never forward provider exception messages or process command lines.
+        print(f"INCOMPLETE {type(exc).__name__}")
+        sys.exit(1)

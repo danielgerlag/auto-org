@@ -385,6 +385,14 @@ Advertise `run_model` in `hello.capabilities` for an external adapter that suppo
 * For crash recovery, both local workers receive the same temporary directory basename in `session`. The first receives `point` set to `precommit`, `postcommit` or `postapply`. Create `barrier` in the session directory at that point and block until terminated. Persist each write attempt before blocking at postapply. The second receives `point` set to `restart`. Return the complete attempt log with stable IDs and snapshots in the order hits, processed count, pending count, distinct applications.
 * For reminders, stash, budgets and decisions, use the supplied bundle and the action sequences in `Temporal.tla` and `Policy.tla`. Return observed values at the barriers in the table above. The embedded `RuntimeCompliance.json` lists exact event encodings for adapter implementers.
 
+### PostgreSQL interoperability
+
+`aorg certify --interop --builtin dotnet --adapter "python -m autoorg.tck_adapter" --store postgres --report-dir /tmp/new-run` runs all six crash cases. See [database settings](/persistence#verifying-persistence-contracts). Use a disposable PostgreSQL database with schema creation rights and a trusted Python environment on PATH with `autoorg-core[postgres]` and the selected adapter installed. Only trusted peer commands may participate because workers receive the database environment. The supervisor creates a unique schema and drops it on normal exit or a case failure. A hard kill of the supervisor can leave that schema behind.
+
+Supply two distinct targets in either order. The CLI launches each peer with `--handoff-v1 hello` before opening the store. The peer must return the single line `handoff-v1/postgres`. This optional worker interface runs alongside the TCK stdio protocol. Use absolute executable paths or commands available on PATH since each case has its own working directory.
+
+For `--handoff-v1 MODE KEY`, read `desk.json` and `bindings.toml` from that directory and use the scoped database environment. Persist the lease identity in `lease-MODE`. Submit Pay with ID `input-KEY` in commit-only mode for `commit`, otherwise deliver normally. Append one newline-delimited JSON object with `pid`, transfer number `n` and idempotency `key` per attempt to `requests.jsonl` and wait on stdin for `ok` or `fail`. The parent kills `lost` before acknowledging. For `partial`, persist the second call’s timeout. Signal `commit` and `partial` by creating `barrier` and wait for termination. In `recover`, sweep stale batches once and exit. In `duplicate`, submit the identical input and exit. The command exits 0 only after all six cases, 1 for failed or incomplete execution and 2 for invalid selection. This evidence applies to the pair and store tested.
+
 ### Comparing generated workflows
 
 ```bash
