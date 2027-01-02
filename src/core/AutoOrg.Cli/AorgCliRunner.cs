@@ -50,7 +50,7 @@ public static class AorgCliRunner
         ["learn"] = "aorg learn <spec.aorg> --trace <flight.jsonl> --labels <eval.jsonl> [--learn <Name>] [--bindings <toml>] [--out <candidate.toml>] [--apply] [--approved-by <Role>]\n  Run bounded counterfactual replay optimization inside proven tunable [min..max] intervals.",
         ["redesign"] = RedesignCommand.Usage,
         ["shadow-report"] = "aorg shadow-report <shadow-diff.jsonl> [--json]\n  Summarize primary vs shadow turn divergences, decision deltas, and outbox intent diffs.",
-        ["certify"] = "aorg certify (--builtin dotnet | --builtin orleans | --adapter \"<command>\") [--suite <number|id>] [--json]\n"
+        ["certify"] = "aorg certify (--builtin dotnet | --builtin orleans | --adapter \"<command>\") [--suite <number|id>] [--verbose] [--json]\n"
             + ProfileCommand.Usage + "\n"
             + CapabilityCommand.Usage + "\n"
             + InteropCommand.Usage + "\n"
@@ -183,7 +183,7 @@ public static class AorgCliRunner
         }
         catch (ArgumentException ex) when (filteredArgs[0].Equals("certify", StringComparison.OrdinalIgnoreCase))
         {
-            return CertifyError(stdout, stderr, jsonFlag, "usage_error", ex.Message, 2);
+            return CertifyError(stdout, stderr, jsonFlag, "usage_error", CertifyDiagnostics.Safe(ex.Message), 2);
         }
         catch (Exception ex) when (jsonFlag && filteredArgs[0].Equals("verify", StringComparison.OrdinalIgnoreCase))
         {
@@ -275,7 +275,7 @@ public static class AorgCliRunner
         w.WriteLine("      Approval-gated structural redesign (routes, delegates, reviewers, escalations) from replayed history.");
         w.WriteLine(Cmd("shadow-report", "<shadow-diff.jsonl> [--json]"));
         w.WriteLine("      Summarize primary vs shadow turn divergences and outbox deltas.");
-        w.WriteLine(Cmd("certify", "(--builtin dotnet | --builtin orleans | --adapter \"<cmd>\") [--suite <number|id>] [--json]"));
+        w.WriteLine(Cmd("certify", "(--builtin dotnet | --builtin orleans | --adapter \"<cmd>\") [--suite <number|id>] [--verbose] [--json]"));
         w.WriteLine(CompareCommand.Usage);
         w.WriteLine(ModelCommand.Usage);
         w.WriteLine("      Run the Runtime Certification Harness (TCK). Use --suite actor-features for runtime parity checks.");
@@ -2201,6 +2201,17 @@ public static class AorgCliRunner
 
     private static async Task<int> CmdCertifyAsync(string[] args, TextWriter stdout, TextWriter stderr, CliTheme t, CancellationToken ct)
     {
+        bool verbose = args.Contains("--verbose");
+        args = args.Where(a => a != "--verbose").ToArray();
+        if (GetOption(args, "--replay") is { } path)
+        {
+            if (GetOptions(args,"--replay").Count != 1) throw new ArgumentException("Specify one replay file.");
+            if (await CertifyDiagnostics.ReplayAsync(args, path, ct) is { } replay)
+            {
+                CliOptions.Validate("certify", replay);
+                args = replay;
+            }
+        }
         if (args.Contains("--capabilities"))
         {
             if (GetOptions(args, "--builtin").Count + GetOptions(args, "--adapter").Count != 1 ||
@@ -2210,13 +2221,16 @@ public static class AorgCliRunner
                 GetOption(args, "--timeout-ms"), args.Contains("--json"), stdout, ct);
         }
         if (args.Contains("--interop")) return await InteropCommand.RunAsync(args, stdout, stderr, ct);
-        if (args.Contains("--model") || args.Contains("--replay")) return await ModelCommand.RunAsync(args, stdout, ct);
-        if (args.Contains("--compare")) return await CompareCommand.RunAsync(args, stdout, stderr, ct);
+        if (args.Contains("--model") || args.Contains("--replay")) return await ModelCommand.RunAsync(args, stdout, ct, verbose);
+        if (args.Contains("--compare")) return await CompareCommand.RunAsync(args, stdout, stderr, ct, verbose);
         var builtin = GetOption(args, "--builtin");
         var adapterCmd = GetOption(args, "--adapter");
         var suiteFilter = GetOption(args, "--suite");
         var asJson = args.Contains("--json", StringComparer.Ordinal);
 
+        if (!int.TryParse(GetOption(args, "--timeout-ms") ?? "30000", out int ms) || ms <= 0 ||
+            GetOptions(args, "--timeout-ms").Count > 1) throw new ArgumentException("Use a positive --timeout-ms.");
+        var timeout = TimeSpan.FromMilliseconds(ms);
         bool orleans = string.Equals(builtin, "orleans", StringComparison.OrdinalIgnoreCase);
         var profile = GetOption(args, "--profile");
         if (profile != null)
@@ -2241,12 +2255,12 @@ public static class AorgCliRunner
                 return await ProfileCommand.RunAsync(profile, args, builtin, adapterCmd, suiteFilter, GetOption(args, "--report-dir"), ct);
             if (orleans)
             {
-                await using var server = OrleansAdapter();
+                await using var server = OrleansAdapter(timeout);
                 return await OrleansCertificationHarness.RunAsync(server, ct, suiteFilter);
             }
             await using IRuntimeTckAdapter adapter = builtin is not null
-                ? CertificationWorker.Start()
-                : new StdioRuntimeTckAdapter(adapterCmd!);
+                ? CertificationWorker.Start(timeout)
+                : new StdioRuntimeTckAdapter(adapterCmd!, timeout: timeout);
             return await RuntimeCertificationHarness.RunAsync(adapter, suiteFilter, ct);
         }
 
@@ -2259,37 +2273,42 @@ public static class AorgCliRunner
         }
         catch (Exception ex) when (ex is not OperationCanceledException and not ArgumentException)
         {
-            if (profile == null) return CertifyError(stdout, stderr, asJson, "adapter_error", ex.Message, 1);
+            if (profile == null) return CertifyError(stdout, stderr, asJson, "adapter_error", CertifyDiagnostics.Safe(ex.Message), 1);
             report = ProfileCommand.Error(profile, ex);
         }
 
+        report = CertifyDiagnostics.Clean(report);
+        var summary = CertifyDiagnostics.Summary(report, builtin, adapterCmd);
         if (asJson)
         {
-            stdout.WriteLine(JsonSerializer.Serialize(report, new JsonSerializerOptions
-            {
-                WriteIndented = true,
-                PropertyNamingPolicy = JsonNamingPolicy.CamelCase
-            }));
+            var json = JsonSerializer.SerializeToNode(report, new JsonSerializerOptions(JsonSerializerDefaults.Web))!.AsObject();
+            foreach (var field in summary) json[field.Key] = field.Value?.DeepClone();
+            stdout.WriteLine(json.ToJsonString(new JsonSerializerOptions { WriteIndented = true }));
             return report.Passed ? 0 : 1;
         }
 
-        stdout.WriteLine($"{t.Bold("auto-org Runtime Certification")} {t.Dim($"(TCK {report.ProtocolVersion})")} — {t.BoldCyan(report.RuntimeName)}");
-        foreach (var s in report.Suites)
+        stdout.WriteLine($"{report.RuntimeName} | TCK {report.ProtocolVersion} | {summary["profile"]} | {report.Suites.Count} {(report.Suites.Count == 1 ? "suite" : "suites")}");
+        stdout.WriteLine($"Checks: {report.PassedChecks} passed, {summary["failedChecks"]} failed, {summary["skippedChecks"]} not run, {summary["unsupportedChecks"]} unsupported");
+        foreach (var suite in report.Suites)
         {
-            var tag = s.NotRun ? "NOT RUN" : s.Passed ? t.Pass() : t.Fail();
-            stdout.WriteLine($"  [{tag}] {t.Bold($"Suite {s.Number}: {s.Title}")} {t.Dim($"({s.Checks.Count(c => c.Passed)}/{s.Checks.Count})")}");
-            foreach (var c in s.Checks.Where(c => !c.NotRun))
-            {
-                var ctag = c.Passed ? t.Green("ok  ") : t.Fail("FAIL");
-                var detail = c.Passed ? "" : $" -- {t.Red(c.Detail)}";
-                stdout.WriteLine($"         [{ctag}] {t.Dim(c.Id)} {c.Name}{detail}");
-            }
-            var skipped = s.Checks.Where(c => c.NotRun).ToArray();
-            if (skipped.Length > 0)
-                stdout.WriteLine($"         [NOT RUN] {string.Join(", ", skipped.Select(c => c.Id))} -- {skipped[0].Detail}");
+            stdout.WriteLine($"  {suite.Number} {suite.Id} {suite.Checks.Count(c => c.Passed)}/{suite.Checks.Count}");
+            if (verbose)
+                foreach (var c in suite.Checks)
+                {
+                    var state = CertifyDiagnostics.Unsupported(c) ? "UNSUPPORTED" : c.NotRun ? "NOT RUN" : c.Passed ? "PASS" : "FAIL";
+                    stdout.WriteLine($"    [{state}] {c.Id} {c.Name} {c.Detail}");
+                }
+            else if (suite.Checks.FirstOrDefault(c => c.NotRun) is { } skipped)
+                stdout.WriteLine($"    {skipped.Id} {skipped.Detail}");
         }
+        var failures = summary["failures"]!.AsArray();
+        foreach (var failure in failures.Take(verbose ? failures.Count : 3))
+        {
+            stdout.WriteLine($"  {failure!["id"]} {failure["step"]} | expected {failure["expected"]} | observed {failure["observed"]}");
+            stdout.WriteLine($"    Replay: {failure["reproduce"]}");
+        }
+        if (!verbose && failures.Count > 3) stdout.WriteLine($"  {failures.Count - 3} more. Use --verbose for all checks.");
         if (report.Evidence != null) stdout.WriteLine(report.Evidence);
-        if (report.Unavailable) stdout.WriteLine(report.Suites.First().Checks.First().Detail);
         foreach (var reason in report.NotApplicable ?? []) stdout.WriteLine($"  [N/A] {reason}");
         var verdict = report switch
         {

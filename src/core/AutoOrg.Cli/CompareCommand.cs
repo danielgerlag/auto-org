@@ -15,6 +15,7 @@ internal static class CompareCommand
     {
         public string Schema => "aorg.compare.v1";
         public bool Certified => false;
+        public string? CheckId => Case is null ? null : $"compare.{Seed}.{Case}";
         public string Status { get; set; } = "incomplete";
         public int Completed => Coverage.Values.Sum();
         public SortedDictionary<string, int> Coverage { get; } = new(StringComparer.Ordinal);
@@ -29,7 +30,7 @@ internal static class CompareCommand
         public string[] ReplayArgs { get; set; } = [];
     }
 
-    internal static async Task<int> RunAsync(string[] args, TextWriter stdout, TextWriter stderr, CancellationToken ct)
+    internal static async Task<int> RunAsync(string[] args, TextWriter stdout, TextWriter stderr, CancellationToken ct, bool verbose = false)
     {
         var json = args.Contains("--json");
         if (args.Count(a => a == "--json") > 1) throw new ArgumentException(Usage);
@@ -66,13 +67,25 @@ internal static class CompareCommand
         var limit = options.ContainsKey("--case") ? "case" : seconds > 0 ? "seconds" : "count";
         var result = new Result(seed, limit, limit == "case" ? index : seconds > 0 ? seconds : count, []);
         var watch = Stopwatch.StartNew();
-        if (!json)
-            stdout.WriteLine($"Seed {seed}. Comparing {targets[0] ?? "dotnet"} vs {targets[1] ?? "dotnet"}. Orleans excluded: needs grain scheduling and snapshots.");
+        if (!json) stdout.WriteLine($"Comparison | TCK {RuntimeCertificationHarness.ProtocolVersion} | seed {seed}");
         var exit = await Execute();
         result.ElapsedMs = watch.ElapsedMilliseconds;
+        if (result.Error != null) result.Error = CertifyDiagnostics.Safe(result.Error);
+        if (result.Difference is { } diff)
+        {
+            var field = CertifyDiagnostics.Safe(diff.Field);
+            result.Difference = diff with
+            {
+                Field = field,
+                Left = field == "[redacted]" ? field : CertifyDiagnostics.Safe(diff.Left),
+                Right = field == "[redacted]" ? field : CertifyDiagnostics.Safe(diff.Right)
+            };
+        }
+        for (int i = 0; i < result.Runtimes.Count; i++) result.Runtimes[i] = CertifyDiagnostics.Safe(result.Runtimes[i]);
         var replay = result.Case ?? (limit == "case" ? result.Requested : (int?)null);
         result.ReplayArgs = ["certify", "--compare",
-            .. targets.SelectMany(t => t is null ? new[] { "--builtin", "dotnet" } : ["--adapter", t]),
+            .. targets.SelectMany((t,i) => t is null ? new[] { "--builtin", "dotnet" } :
+                ["--adapter", t == "python -m autoorg.tck_adapter" ? t : i == 0 ? "$AORG_LEFT" : "$AORG_RIGHT"]),
             "--seed", seed.ToString(CultureInfo.InvariantCulture), replay.HasValue ? "--case" : "--count",
             (replay ?? result.Completed).ToString(CultureInfo.InvariantCulture),
             "--timeout-ms", ((int)timeout.TotalMilliseconds).ToString(CultureInfo.InvariantCulture)];
@@ -81,18 +94,19 @@ internal static class CompareCommand
         else
         {
             var command = "aorg " + string.Join(" ", result.ReplayArgs.Select((x, i) =>
-                i > 0 && result.ReplayArgs[i - 1] == "--adapter" ? Quote(x) : x));
+                i > 0 && result.ReplayArgs[i - 1] == "--adapter" ? x.StartsWith("$AORG_") ? $"\"{x}\"" : Quote(x) : x));
+            stdout.WriteLine($"{string.Join(" vs ",result.Runtimes)} | {result.Status} | {result.Completed} completed");
             if (result.Status == "agreement")
                 stdout.WriteLine($"Agree: {result.Completed} workflows ({(double)result.ElapsedMs / result.Completed:F1} ms/workflow).");
             else if (result.Status == "mismatch" && result.Difference is { } d)
             {
-                stdout.WriteLine($"Difference in case {result.Case}, step {d.Step}, {d.Field}: left {d.Left}, right {d.Right}.");
+                stdout.WriteLine($"[{result.CheckId}] Difference in case {result.Case}, step {d.Step}, {d.Field}: left {d.Left}, right {d.Right}.");
                 stdout.WriteLine($"Replay: {command}");
                 stdout.WriteLine($"Saved: {result.OriginalPath}");
                 stdout.WriteLine($"Reduced from {result.OriginalSteps} to {result.ReducedSteps} steps.");
             }
             else stderr.WriteLine($"Incomplete at case {result.Case}: {result.Error}\nReplay: {command}");
-            stdout.WriteLine("Coverage: " + JsonSerializer.Serialize(result.Coverage));
+            if (verbose) stdout.WriteLine("Coverage: " + JsonSerializer.Serialize(result.Coverage));
         }
         return exit;
 
@@ -187,7 +201,7 @@ internal static class CompareCommand
         }
         catch (Exception ex) when (ex is not OperationCanceledException)
         {
-            stderr.WriteLine($"Reduction stopped; keeping the last validated case: {ex.Message}");
+            stderr.WriteLine($"Reduction stopped; keeping the last validated case: {CertifyDiagnostics.Safe(ex.Message)}");
         }
         finally { sample.Write(folder); }
         return sample;

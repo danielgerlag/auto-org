@@ -135,6 +135,7 @@ public sealed class RuntimeCertificationTests
         int rc = await AorgCliRunner.RunAsync(["certify", "--builtin", "dotnet"], outBuf, errBuf);
         Assert.Equal(0, rc);
         Assert.Contains("CERTIFIED (118/118 checks passed", outBuf.ToString());
+        Assert.Contains("Checks: 118 passed, 0 failed, 0 not run, 0 unsupported", outBuf.ToString());
 
         // Also verify --json machine-readable certification report
         var jsonOut = new StringWriter();
@@ -164,6 +165,7 @@ public sealed class RuntimeCertificationTests
         Assert.Equal(0, rc);
         Assert.Contains("autoorg-langgraph/python", outBuf.ToString());
         Assert.Contains("CERTIFIED (118/118 checks passed", outBuf.ToString());
+        Assert.Contains("Checks: 118 passed, 0 failed, 0 not run, 0 unsupported", outBuf.ToString());
     }
 
     [PythonLangGraphVenvFact]
