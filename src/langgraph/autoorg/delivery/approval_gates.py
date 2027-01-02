@@ -65,10 +65,10 @@ class ApprovalGates:
     @contextmanager
     def select_thread(self, correlation_id: str, discriminator: str) -> Iterator[str]:
         """Reserves a thread for new input. A parked or active thread would discard or race another delivery's queue."""
-        parked = self._find_parked(correlation_id) is not None
         side = f"{correlation_id}#{discriminator}"
-        side_parked = parked and self._find_parked(side) is not None
         with self._threads.lock:
+            parked = self._find_parked(correlation_id) is not None
+            side_parked = self._find_parked(side) is not None
             if not parked and correlation_id not in self._threads.active:
                 thread_id = correlation_id
             elif not side_parked and side not in self._threads.active:

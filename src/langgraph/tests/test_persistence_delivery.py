@@ -1,4 +1,5 @@
 """End-to-end host contracts without a live model or telemetry service."""
+from concurrent.futures import ThreadPoolExecutor
 from copy import deepcopy
 from datetime import datetime, timezone
 from pathlib import Path
@@ -476,6 +477,125 @@ def test_new_input_on_parked_correlation_keeps_gate_and_unknown_gate_is_not_resu
     assert store.load_one("OrderActor", "key").pending_batches == []
     with pytest.raises(RoleTaskNotFoundError):
         engine.resume_role_task("corr", {"response": {"approved": True}})
+
+
+def test_a_thread_parked_during_selection_is_not_reused(tmp_path, monkeypatch):
+    first_in_request, release_first = threading.Event(), threading.Event()
+    second_checked, release_second, first_tracking = threading.Event(), threading.Event(), threading.Event()
+    first_thread = None
+    store = InMemoryActorStateStore()
+
+    with AutoOrgLangGraphEngine(_approval_bundle(), _config(tmp_path), actor_store=store) as engine, ThreadPoolExecutor(2) as pool:
+        gates = engine._deliveries.gates
+        dispatcher = engine._deliveries._dispatcher
+        find, track, request = gates._find_parked, gates.track, dispatcher._request_role_task
+
+        def pause_first(committed, effect):
+            nonlocal first_thread
+            if committed.key == "A":
+                first_thread = threading.get_ident()
+                first_in_request.set()
+                assert release_first.wait(10)
+            return request(committed, effect)
+
+        def pause_second(thread_id):
+            snapshot = find(thread_id)
+            if (thread_id == "corr" and first_in_request.is_set() and
+                    threading.get_ident() != first_thread and not second_checked.is_set()):
+                second_checked.set()
+                assert release_second.wait(10)
+            return snapshot
+
+        def tracking(correlation, thread_id, parked):
+            if correlation == thread_id == "corr" and parked and threading.get_ident() == first_thread:
+                first_tracking.set()
+            return track(correlation, thread_id, parked)
+
+        monkeypatch.setattr(dispatcher, "_request_role_task", pause_first)
+        monkeypatch.setattr(gates, "_find_parked", pause_second)
+        monkeypatch.setattr(gates, "track", tracking)
+
+        def submit(key):
+            return engine.submit_external("corr", "Client", "OrderActor", "PayOrder",
+                                          {"order_id": key, "amount_usd": 7}, envelope_id=key)
+
+        first = pool.submit(submit, "A")
+        try:
+            assert first_in_request.wait(10)
+            second = pool.submit(submit, "B")
+            assert second_checked.wait(10)
+            release_first.set()
+            assert first_tracking.wait(10)
+            # A stale read outside the reservation lock lets the first call finish before the second claims the root.
+            if not gates._threads.lock.locked():
+                assert "__interrupt__" in first.result(timeout=10)
+        finally:
+            release_first.set()
+            release_second.set()
+        assert "__interrupt__" in first.result(timeout=10)
+        assert "__interrupt__" in second.result(timeout=10)
+        assert sorted(r["key"] for r in engine.pending_role_task_requests("corr")) == ["A", "B"]
+        for key in ("A", "B"):
+            engine.resume_role_task("corr", {"response": {"approved": True}}, match={"key": key})
+        assert all(store.load_one("OrderActor", key).state.fields["paid"] for key in ("A", "B"))
+
+
+def test_a_parked_side_thread_is_checked_when_the_primary_thread_is_active(tmp_path):
+    store = InMemoryActorStateStore()
+    with AutoOrgLangGraphEngine(_approval_bundle(), _config(tmp_path), actor_store=store) as engine:
+        def submit(key, envelope_id):
+            return engine.submit_external("corr", "Client", "OrderActor", "PayOrder",
+                                          {"order_id": key, "amount_usd": 7}, envelope_id=envelope_id)
+
+        assert "__interrupt__" in submit("A", "first")
+        assert "__interrupt__" in submit("B", "side")
+        engine.resume_role_task("corr", {"response": {"approved": True}}, match={"key": "A"})
+        with engine._deliveries.gates.select_thread("corr", "hold") as held:
+            assert held == "corr"
+            assert "__interrupt__" in submit("C", "side")
+        assert sorted(r["key"] for r in engine.pending_role_task_requests("corr")) == ["B", "C"]
+        for key in ("B", "C"):
+            engine.resume_role_task("corr", {"response": {"approved": True}}, match={"key": key})
+        assert all(store.load_one("OrderActor", key).state.fields["paid"] for key in ("A", "B", "C"))
+
+
+@pytest.mark.parametrize("recovery", [False, True], ids=["side-thread", "recovery-thread"])
+@pytest.mark.parametrize("invalid", [False, True], ids=["handler-error", "invalid-answer"])
+def test_automatic_approval_failure_keeps_the_interrupted_memory_thread_indexed(tmp_path, recovery, invalid):
+    store = InMemoryActorStateStore()
+
+    def answer(request):
+        if invalid:
+            return {"response": {"approved": "not-a-bool"}}
+        raise RuntimeError("approval offline")
+
+    with AutoOrgLangGraphEngine(_approval_bundle(), _config(tmp_path), actor_store=store) as engine:
+        def submit(key):
+            return engine.submit_external("corr", "Client", "OrderActor", "PayOrder",
+                                          {"order_id": key, "amount_usd": 7}, envelope_id=key)
+
+        if recovery:
+            handoff = engine.submit_external_with_handoff(OrgEnvelope(
+                "B", "corr", "Client", "OrderActor", "PayOrder", {"order_id": "B", "amount_usd": 7}))
+            assert len(handoff.pending) == 1
+        else:
+            assert "__interrupt__" in submit("A")
+        engine.role_task_handler = answer
+        if invalid:
+            with pytest.raises(ValueError, match="approved.*Bool"):
+                engine.recover_pending_outboxes() if recovery else submit("B")
+        else:
+            with pytest.raises(RuntimeError, match="approval offline"):
+                engine.recover_pending_outboxes() if recovery else submit("B")
+        assert "B" in [r["key"] for r in engine.pending_role_task_requests("corr")]
+        batch = store.load_one("OrderActor", "B").pending_batches[0]
+        assert engine._deliveries.gates.find_for_batch("corr", batch["batch_id"]) is not None
+        engine.role_task_handler = None
+        assert engine.recover_pending_outboxes() == 0
+        engine.resume_role_task("corr", {"response": {"approved": True}}, match={"key": "B"})
+        assert store.load_one("OrderActor", "B").state.fields["paid"]
+        if not recovery:
+            assert [r["key"] for r in engine.pending_role_task_requests("corr")] == ["A"]
 
 
 def test_invalid_arguments_and_scalar_fields_fail_before_delivery(tmp_path):

@@ -202,7 +202,10 @@ class DeliveryGraph:
         held = approval = lease = None
         try:
             result = self._graph.invoke(graph_input, config=config)
-            while "__interrupt__" in result and self.role_task_handler is not None:
+            while "__interrupt__" in result:
+                self.gates.track(correlation_id, thread_id, True)
+                if self.role_task_handler is None:
+                    break
                 approval = PendingApproval.from_state(result["pending_role_tasks"][0])
                 lease = None
                 if self._is_stored(approval):
