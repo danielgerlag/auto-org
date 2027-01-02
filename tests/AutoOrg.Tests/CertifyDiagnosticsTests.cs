@@ -13,7 +13,7 @@ public sealed class CertifyDiagnosticsTests
         Assert.Equal(status, actual);
         var output = text.ToString();
         Assert.DoesNotContain("sentinel",output);
-        Assert.DoesNotContain("\u001b",output);
+        Assert.DoesNotContain("\u001b",output, StringComparison.Ordinal);
         return output;
     }
 

@@ -91,7 +91,8 @@ public sealed class RuntimeCertificationFaultTests
                 Assert.True(s!["notRun"]!.GetValue<bool>());
                 Assert.False(s["passed"]!.GetValue<bool>());
             });
-            Assert.Contains("restart failed", output.ToString());
+            Assert.Contains("Restart failed:", output.ToString());
+            Assert.DoesNotContain("stderr:", output.ToString());
         }
         finally { File.Delete(marker); }
     }
