@@ -288,6 +288,7 @@ export default defineConfig({
               { text: 'Quickstart & Wiring', link: '/maf-guide' },
               { text: 'Hosting, Orleans & Mission Control', link: '/sdk/dotnet-hosting' },
               { text: 'Sandboxes & Custom Plugins', link: '/sdk/dotnet-extensibility' },
+              { text: 'Server Plugin SDK', link: '/sdk/server-plugins' },
               {
                 text: 'API Reference',
                 collapsed: true,
