@@ -107,7 +107,7 @@ RULES = (
     (("infra/*",), {"dotnet", "binaries"}),
     (("scripts/verify_orleans.sh",), {"orleans"}),
     (("scripts/*verify_persistence.py", "scripts/verify_memory_interop.*",
-      "scripts/verify_inbox_interop.*"),
+      "scripts/verify_inbox_interop.*", "scripts/verify_actor_takeover.py", "tests/ActorTakeover/*"),
      {"persistence"}),
     (("scripts/*verify_persistence_tla.py",), {"persistence_tla"}),
     (("scripts/*verify_examples.py",), {"dotnet_examples", "python", "snippets"}),
