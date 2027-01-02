@@ -1052,10 +1052,16 @@ public static class OrgBindingsLoader
         if (array && !(section.StartsWith("sandboxes.profiles.", StringComparison.Ordinal)
             && (section.EndsWith(".seed_files", StringComparison.Ordinal) || section.EndsWith(".credentials", StringComparison.Ordinal))))
             throw new OrgBindingsValidationException($"[{section}] cannot be an array of tables.");
-
         if (section == "models") AllowKeys(section, raw, ["tiers"], ["tiers."]);
         else if (section == "judges") AllowKeys(section, raw, ["decision_tiers"], ["decision_tiers."]);
-        else if (section == "server") AllowKeys(section, raw, ServerKeys, ["role_principal.", "role_principals."]);
+        if (IsParentSection(section))
+        {
+            if (raw.Count > 0)
+                throw new OrgBindingsValidationException($"Assignments in [{section}] are not supported. Use a named table such as [{section}.<name>].");
+            return;
+        }
+
+        if (section == "server") AllowKeys(section, raw, ServerKeys, ["role_principal.", "role_principals."]);
         else if (section == "telemetry") AllowKeys(section, raw, ["otlp_endpoint", "service_name", "replay_log"]);
         else if (section == "shadow") AllowKeys(section, raw, ["bundle", "tunables_file", "divergence_log", "sample_rate"]);
         else if (section == "copilot") AllowKeys(section, raw, ["cwd", "github_token", "use_logged_in_user", "cli_path"]);

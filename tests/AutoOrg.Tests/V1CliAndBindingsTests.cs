@@ -224,6 +224,61 @@ public class V1CliAndBindingsTests
         finally { File.Delete(path); }
     }
 
+    [Fact]
+    public void BindingsLoader_AcceptsExplicitParentTablesBeforeNamedBindings()
+    {
+        var parsed = OrgBindingsLoader.Parse("""
+            [models]
+            [models.tiers]
+            [models.tiers.fast]
+            deployment = "model"
+
+            [judges]
+            [judges.decision_tiers]
+            [judges.decision_tiers.fast]
+            deployment = "judge"
+
+            [ingress]
+            [ingress.targets]
+            [ingress.targets.Worker]
+            max_concurrency = 2
+
+            [delivery]
+            [delivery.targets]
+            [delivery.targets.Worker]
+            max_concurrency = 3
+
+            [sandboxes]
+            [sandboxes.profiles]
+            [sandboxes.profiles.dev]
+            image = "test"
+
+            [mcp_server]
+            [mcp_server.tools]
+            [mcp_server.tools.probe]
+            target = "Worker"
+            message = "Ping"
+            sender = "Client"
+            """);
+
+        Assert.Equal("model", parsed.ModelTiers["fast"].Deployment);
+        Assert.Equal("judge", parsed.DecisionTiers["fast"].Deployment);
+        Assert.Equal(2, parsed.Ingress!.Targets!["Worker"].MaxConcurrency);
+        Assert.Equal(3, parsed.Delivery!.Targets!["Worker"].MaxConcurrency);
+        Assert.Equal("test", parsed.Sandboxes!.ProfileMap["dev"].Image);
+        Assert.Equal("Worker", parsed.McpServer!.ToolMap["probe"].Target);
+    }
+
+    [Theory]
+    [InlineData("models.tiers", "fast = { deployment = \"model\" }")]
+    [InlineData("ingress.targets", "Worker = { max_concurrency = 2 }")]
+    [InlineData("sandboxes.profiles", "dev = { image = \"test\" }")]
+    public void BindingsLoader_RejectsUnsupportedAssignmentsInExplicitParentTables(string section, string assignment)
+    {
+        var ex = Assert.Throws<OrgBindingsValidationException>(() => OrgBindingsLoader.Parse($"[{section}]\n{assignment}"));
+        Assert.Contains($"Assignments in [{section}] are not supported", ex.Message);
+    }
+
     [Theory]
     [InlineData("appliance", "garbage [[[ not toml at all", "Invalid TOML at line 1")]
     [InlineData("appliance", "[actors]\nbackend = \"json_dir\"\nthis is not toml [[[[", "Invalid TOML at line 3")]
