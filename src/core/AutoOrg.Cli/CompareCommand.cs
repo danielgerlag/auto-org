@@ -1,5 +1,6 @@
 using System.Diagnostics;
 using System.Globalization;
+using System.Text.Json;
 using System.Text.Json.Nodes;
 using AutoOrg.Verify;
 
@@ -7,18 +8,38 @@ namespace AutoOrg.Cli;
 
 internal static class CompareCommand
 {
-    internal const string Usage = "aorg certify --compare <left> <right> [--seed N] [--count N | --seconds N | --case N] [--timeout-ms N]\n"
+    internal const string Usage = "aorg certify --compare <left> <right> [--seed N] [--count N | --seconds N | --case N] [--timeout-ms N] [--json]\n"
         + "  Each target: --builtin dotnet or --adapter \"<command>\". Orleans requires grain scheduling and snapshots.";
+
+    internal sealed record Result(int Seed, string Limit, int Requested, List<string> Runtimes)
+    {
+        public string Schema => "aorg.compare.v1";
+        public bool Certified => false;
+        public string Status { get; set; } = "incomplete";
+        public int Completed => Coverage.Values.Sum();
+        public SortedDictionary<string, int> Coverage { get; } = new(StringComparer.Ordinal);
+        public long ElapsedMs { get; set; }
+        public int? Case { get; set; }
+        public ScenarioDifference? Difference { get; set; }
+        public string? OriginalPath { get; set; }
+        public string? ReducedPath { get; set; }
+        public int? OriginalSteps { get; set; }
+        public int? ReducedSteps { get; set; }
+        public string? Error { get; set; }
+        public string[] ReplayArgs { get; set; } = [];
+    }
 
     internal static async Task<int> RunAsync(string[] args, TextWriter stdout, TextWriter stderr, CancellationToken ct)
     {
+        var json = args.Contains("--json");
+        if (args.Count(a => a == "--json") > 1) throw new ArgumentException(Usage);
         var targets = new List<string?>();
         var options = new Dictionary<string, int>();
         if (args.Count(x => x == "--compare") != 1) throw new ArgumentException(Usage);
         for (int i = 0; i < args.Length; i++)
         {
             var name = args[i];
-            if (name == "--compare") continue;
+            if (name is "--compare" or "--json") continue;
             var value = args[++i];
             if (name == "--adapter") targets.Add(value);
             else if (name == "--builtin")
@@ -42,68 +63,102 @@ internal static class CompareCommand
             : new StdioRuntimeTckAdapter(command, timeout: timeout);
         static string Quote(string s) => OperatingSystem.IsWindows()
             ? "'" + s.Replace("'", "''") + "'" : "'" + s.Replace("'", "'\\''") + "'";
-        string Replay() => "aorg certify --compare " + string.Join(" ", targets.Select(t => t == null ? "--builtin dotnet" : "--adapter " + Quote(t)))
-            + $" --seed {seed} --case {index} --timeout-ms {timeout.TotalMilliseconds:0}";
-        stdout.WriteLine($"Seed {seed}. Comparing {targets[0] ?? "dotnet"} vs {targets[1] ?? "dotnet"}. Orleans excluded: needs grain scheduling and snapshots.");
-        var coverage = new SortedDictionary<string, int>(StringComparer.Ordinal);
-        try
+        var limit = options.ContainsKey("--case") ? "case" : seconds > 0 ? "seconds" : "count";
+        var result = new Result(seed, limit, limit == "case" ? index : seconds > 0 ? seconds : count, []);
+        var watch = Stopwatch.StartNew();
+        if (!json)
+            stdout.WriteLine($"Seed {seed}. Comparing {targets[0] ?? "dotnet"} vs {targets[1] ?? "dotnet"}. Orleans excluded: needs grain scheduling and snapshots.");
+        var exit = await Execute();
+        result.ElapsedMs = watch.ElapsedMilliseconds;
+        var replay = result.Case ?? (limit == "case" ? result.Requested : (int?)null);
+        result.ReplayArgs = ["certify", "--compare",
+            .. targets.SelectMany(t => t is null ? new[] { "--builtin", "dotnet" } : ["--adapter", t]),
+            "--seed", seed.ToString(CultureInfo.InvariantCulture), replay.HasValue ? "--case" : "--count",
+            (replay ?? result.Completed).ToString(CultureInfo.InvariantCulture),
+            "--timeout-ms", ((int)timeout.TotalMilliseconds).ToString(CultureInfo.InvariantCulture)];
+        if (json)
+            stdout.WriteLine(JsonSerializer.Serialize(result, new JsonSerializerOptions(JsonSerializerDefaults.Web)));
+        else
         {
-            await using var left = Start(targets[0]);
-            await using var right = Start(targets[1]);
-            var runtimes = new HashSet<string>();
-            foreach (var adapter in new[] { left, right })
+            var command = "aorg " + string.Join(" ", result.ReplayArgs.Select((x, i) =>
+                i > 0 && result.ReplayArgs[i - 1] == "--adapter" ? Quote(x) : x));
+            if (result.Status == "agreement")
+                stdout.WriteLine($"Agree: {result.Completed} workflows ({(double)result.ElapsedMs / result.Completed:F1} ms/workflow).");
+            else if (result.Status == "mismatch" && result.Difference is { } d)
             {
-                var hello = await RuntimeCertificationHarness.HelloAsync(adapter, ct);
-                runtimes.Add(hello.Runtime);
-                if (!hello.Capabilities.Contains("run_scenario"))
-                    throw new InvalidDataException($"{hello.Runtime} lacks run_scenario capability");
+                stdout.WriteLine($"Difference in case {result.Case}, step {d.Step}, {d.Field}: left {d.Left}, right {d.Right}.");
+                stdout.WriteLine($"Replay: {command}");
+                stdout.WriteLine($"Saved: {result.OriginalPath}");
+                stdout.WriteLine($"Reduced from {result.OriginalSteps} to {result.ReducedSteps} steps.");
             }
-            async Task<ScenarioDifference?> Compare(ComparisonCase sample)
-            {
-                var dir = Directory.CreateTempSubdirectory("aorg-compare-");
-                try
-                {
-                    var manifest = sample.Manifest();
-                    var request = sample.Request(Path.Combine(dir.FullName, "left"), manifest);
-                    var a = await left.InvokeAsync("run_scenario", request, ct);
-                    var b = await right.InvokeAsync("run_scenario", sample.Request(Path.Combine(dir.FullName, "right"), manifest), ct);
-                    return ScenarioEvidence.Compare(request, a, b, sample.Sidecars != null,
-                        runtimes.Contains("autoorg-langgraph/python") && runtimes.Any(r => r.StartsWith("dotnet-maf-runtime/", StringComparison.Ordinal)));
-                }
-                finally { dir.Delete(true); }
-            }
-            var watch = Stopwatch.StartNew();
-            int completed = 0;
-            while (completed < count && (seconds == 0 || completed == 0 || watch.Elapsed.TotalSeconds < seconds))
-            {
-                ct.ThrowIfCancellationRequested();
-                var sample = ComparisonCase.Generate(seed, index);
-                if (await Compare(sample) is { } difference)
-                {
-                    stdout.WriteLine($"Difference in case {index}, step {difference.Step + 1}, {difference.Field}: left {difference.Left}, right {difference.Right}.");
-                    stdout.WriteLine($"Replay: {Replay()}");
-                    var folder = Directory.CreateTempSubdirectory($"aorg-{seed}-{index}-");
-                    sample.Write(folder.FullName);
-                    stdout.WriteLine($"Saved: {folder.FullName}");
-                    var reduced = await Shrink(sample, difference, Compare, Path.Combine(folder.FullName, "reduced"), stderr, ct);
-                    stdout.WriteLine($"Reduced from {sample.Steps.Count} to {reduced.Steps.Count} steps.");
-                    return 1;
-                }
-                coverage[sample.Family] = coverage.GetValueOrDefault(sample.Family) + 1;
-                completed++;
-                index++;
-            }
-            stdout.WriteLine($"Agree: {completed} workflows ({watch.Elapsed.TotalMilliseconds / completed:F1} ms/workflow).");
-            return 0;
+            else stderr.WriteLine($"Incomplete at case {result.Case}: {result.Error}\nReplay: {command}");
+            stdout.WriteLine("Coverage: " + JsonSerializer.Serialize(result.Coverage));
         }
-        catch (Exception ex) when (ex is not OperationCanceledException)
+        return exit;
+
+        async Task<int> Execute()
         {
-            stderr.WriteLine($"Incomplete at case {index}: {ex.Message}\nReplay: {Replay()}");
-            return 1;
-        }
-        finally
-        {
-            stdout.WriteLine("Coverage: " + System.Text.Json.JsonSerializer.Serialize(coverage));
+            try
+            {
+                await using var left = Start(targets[0]);
+                await using var right = Start(targets[1]);
+                var runtimes = result.Runtimes;
+                foreach (var adapter in new[] { left, right })
+                {
+                    var hello = await RuntimeCertificationHarness.HelloAsync(adapter, ct);
+                    runtimes.Add(hello.Runtime);
+                    if (!hello.Capabilities.Contains("run_scenario"))
+                        throw new InvalidDataException($"{hello.Runtime} lacks run_scenario capability");
+                }
+                async Task<ScenarioDifference?> Compare(ComparisonCase sample)
+                {
+                    var dir = Directory.CreateTempSubdirectory("aorg-compare-");
+                    try
+                    {
+                        var manifest = sample.Manifest();
+                        var request = sample.Request(Path.Combine(dir.FullName, "left"), manifest);
+                        var a = await left.InvokeAsync("run_scenario", request, ct);
+                        var b = await right.InvokeAsync("run_scenario", sample.Request(Path.Combine(dir.FullName, "right"), manifest), ct);
+                        return ScenarioEvidence.Compare(request, a, b, sample.Sidecars != null,
+                            runtimes.Contains("autoorg-langgraph/python") && runtimes.Any(r => r.StartsWith("dotnet-maf-runtime/", StringComparison.Ordinal)));
+                    }
+                    finally { dir.Delete(true); }
+                }
+                watch.Restart();
+                int completed = 0;
+                while (completed < count && (seconds == 0 || completed == 0 || watch.Elapsed.TotalSeconds < seconds))
+                {
+                    ct.ThrowIfCancellationRequested();
+                    var sample = ComparisonCase.Generate(seed, index);
+                    if (await Compare(sample) is { } difference)
+                    {
+                        result.Case = index;
+                        result.Difference = difference with { Step = difference.Step + 1 };
+                        var folder = Directory.CreateTempSubdirectory($"aorg-{seed}-{index}-");
+                        sample.Write(folder.FullName);
+                        result.OriginalPath = folder.FullName;
+                        result.ReducedPath = Path.Combine(folder.FullName, "reduced");
+                        var reduced = await Shrink(sample, difference, Compare, result.ReducedPath, stderr, ct);
+                        result.OriginalSteps = sample.Steps.Count;
+                        result.ReducedSteps = reduced.Steps.Count;
+                        result.Status = "mismatch";
+                        return 1;
+                    }
+                    result.Coverage[sample.Family] = result.Coverage.GetValueOrDefault(sample.Family) + 1;
+                    completed++;
+                    index++;
+                }
+                if (completed == 0 || completed != result.Completed)
+                    throw new InvalidDataException("Missing comparison evidence.");
+                result.Status = "agreement";
+                return 0;
+            }
+            catch (Exception ex)
+            {
+                result.Case = index;
+                result.Error = ex.Message;
+                return ct.IsCancellationRequested ? 130 : 1;
+            }
         }
     }
 

@@ -6,7 +6,6 @@ import json
 import os
 from pathlib import Path
 import random
-import re
 import shlex
 import shutil
 import subprocess
@@ -119,23 +118,21 @@ def workflows(seed, count, directory, report):
     command = ["dotnet", "run", "--no-build", "--project", "src/core/AutoOrg.Cli", "--", "certify",
                "--compare", "--builtin", "dotnet", "--adapter", "python -m autoorg.tck_adapter", "--seed", str(seed)]
     report["workflow_command"] = shlex.join(command + ["--count", str(count)])
-    log = directory / "comparison.log"
+    log = directory / "comparison.json"
     with log.open("w") as output:
-        result = subprocess.run(command + ["--count", str(count)], stdout=output, stderr=subprocess.STDOUT, timeout=900)
-    content = log.read_text()
-    print(content, flush=True)
-    for line in content.splitlines():
-        if line.startswith("Coverage: "):
-            report["workflows"] = json.loads(line.removeprefix("Coverage: "))
-        elif match := re.match(r"(Difference in|Incomplete at) case (\d+)", line):
-            report.update(case=int(match[2]), replay=shlex.join(command + ["--case", match[2]]), detail=line)
-            if match[1] == "Difference in":
-                report["status"] = "mismatch"
-        elif line.startswith("Saved: ") and report["status"] == "mismatch":
-            shutil.copytree(line.removeprefix("Saved: "), directory / "mismatch")
-    return (result.returncode == 0 and f"Agree: {count} workflows" in content
-            and sum(report.get("workflows", {}).values()) == count)
-
+        result = subprocess.run(command + ["--count", str(count), "--json"], stdout=output, timeout=900)
+    data = json.loads(log.read_text())
+    if data.get("schema") != "aorg.compare.v1" or data["seed"] != seed:
+        raise ValueError("Unexpected comparison report")
+    report["workflows"] = data["coverage"]
+    if data["status"] != "agreement":
+        report.update(case=data["case"], replay=shlex.join(command[:6] + data["replayArgs"]),
+                      detail=data.get("difference") or data.get("error"))
+        if data["status"] == "mismatch":
+            shutil.copytree(data["originalPath"], directory / "mismatch")
+            report["status"] = "mismatch"
+    return (result.returncode == 0 and data["status"] == "agreement" and count > 0
+            and data["completed"] == count and sum(data["coverage"].values()) == count)
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)

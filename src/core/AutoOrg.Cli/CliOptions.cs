@@ -42,7 +42,7 @@ internal static class CliOptions
             "shadow-report" => ("--json", "", null),
             "simulate" => ("--json", "--world --runs --seed --bindings", null),
             "certify" when args.Contains("--model") || args.Contains("--replay") => ("--json", "--builtin --adapter --model --depth --replay --timeout-ms", null),
-            "certify" when args.Contains("--compare") => ("--compare", "--builtin --adapter --seed --count --seconds --case --timeout-ms", null),
+            "certify" when args.Contains("--compare") => ("--compare --json", "--builtin --adapter --seed --count --seconds --case --timeout-ms", null),
             "certify" => ("--json", "--builtin --adapter --suite", null),
             "init" => ("", "--target", null),
             "run" => ("--mock-tools --auto-approve", "--bindings --tools-assembly --opt", null),
