@@ -981,7 +981,8 @@ public static class OrgBindingsLoader
 
     private static DocumentSyntax ParseToml(string toml)
     {
-        var document = SyntaxParser.Parse(toml, "bindings.toml", validate: true);
+        var syntax = CommentCarriageReturns(toml);
+        var document = SyntaxParser.Parse(syntax, "bindings.toml", validate: true);
         var problem = document.Diagnostics.FirstOrDefault(d => d.Kind == DiagnosticMessageKind.Error);
         if (problem is not null)
         {
@@ -996,13 +997,57 @@ public static class OrgBindingsLoader
         try
         {
             // Syntax parsing alone does not reject duplicate or conflicting dotted keys/tables.
-            _ = TomlSerializer.Deserialize<TomlTable>(toml);
+            _ = TomlSerializer.Deserialize<TomlTable>(syntax);
         }
         catch (TomlException ex)
         {
             throw new OrgBindingsValidationException($"Invalid TOML: {ex.Message}");
         }
         return document;
+    }
+
+    private static string CommentCarriageReturns(string toml)
+    {
+        if (!toml.Contains('\r')) return toml;
+        char[]? normalized = null;
+        var quote = '\0';
+        var multiline = false;
+        var comment = false;
+        for (var i = 0; i < toml.Length; i++)
+        {
+            var c = toml[i];
+            if (c == '\n') { comment = false; continue; }
+            if (comment)
+            {
+                if (c == '\r' && (i + 1 == toml.Length || toml[i + 1] != '\n'))
+                {
+                    normalized ??= toml.ToCharArray();
+                    normalized[i] = ' ';
+                }
+                continue;
+            }
+            if (quote == '\0')
+            {
+                if (c == '#') comment = true;
+                else if (c is '"' or '\'')
+                {
+                    quote = c;
+                    multiline = i + 2 < toml.Length && toml[i + 1] == c && toml[i + 2] == c;
+                    if (multiline) i += 2;
+                }
+            }
+            else if (quote == '"' && c == '\\' && i + 1 < toml.Length) i++;
+            else if (c == quote)
+            {
+                if (!multiline) quote = '\0';
+                else if (i + 2 < toml.Length && toml[i + 1] == quote && toml[i + 2] == quote)
+                {
+                    while (i < toml.Length && toml[i] == quote) i++;
+                    i--; quote = '\0'; multiline = false;
+                }
+            }
+        }
+        return normalized is null ? toml : new string(normalized);
     }
 
     private static string Slice(string toml, SyntaxNode node) => toml.Substring(node.Span.Offset, node.Span.Length);

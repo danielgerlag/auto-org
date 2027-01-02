@@ -324,6 +324,16 @@ public class V1CliAndBindingsTests
             parsed.ToolBindings["Job"].Args!.Select(a => a.Replace("\r\n", "\n")));
     }
 
+    [Fact]
+    public void BindingsLoader_PreservesHiddenCarriageReturnsInCommentsForConsentDiffs()
+    {
+        var parsed = OrgBindingsLoader.Parse("[actors]\r\nbackend = \"json_dir\" # note\r# more\npath = \"state\"\n");
+        Assert.Equal("json_dir", parsed.Actors!.Backend);
+        Assert.Equal("state", parsed.Actors.Path);
+        var ex = Assert.Throws<OrgBindingsValidationException>(() => OrgBindingsLoader.Parse("[actors]\npath = \"one\rtwo\""));
+        Assert.Contains("Invalid TOML", ex.Message);
+    }
+
     [Theory]
     [InlineData("appliance", "garbage [[[ not toml at all", "Invalid TOML at line 1")]
     [InlineData("appliance", "[actors]\nbackend = \"json_dir\"\nthis is not toml [[[[", "Invalid TOML at line 3")]
