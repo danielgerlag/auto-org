@@ -24,11 +24,12 @@ internal sealed class AdvancedScenarios(Func<int, int> next)
     private void Retry() => Step(new { op = "retry" });
     private void Script(string section, string key, params object[] answers)
         => scripts[section] = new JsonObject { [key] = JsonSerializer.SerializeToNode(answers) };
-    private ComparisonCase Program(string body, string bindings = "", IReadOnlyDictionary<string, string>? files = null)
+    private ComparisonCase Program(string body, string bindings = "", IReadOnlyDictionary<string, string>? files = null,
+        [System.Runtime.CompilerServices.CallerMemberName] string family = "")
     {
         scripts["steps"] = steps;
         return new("org Generated version \"1.0.0\"\nmsg Start(id: Id)\n" + body.ReplaceLineEndings("\n"),
-            bindings.ReplaceLineEndings("\n"), scripts, files, atomic);
+            bindings.ReplaceLineEndings("\n"), scripts, files, atomic) { Family = family };
     }
 
     internal static ComparisonCase? Generate(int slot, Func<int, int> next)

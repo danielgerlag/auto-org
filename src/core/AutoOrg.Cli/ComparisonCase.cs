@@ -9,6 +9,7 @@ namespace AutoOrg.Cli;
 internal sealed record ComparisonCase(string Source, string Bindings, JsonObject Inputs,
     IReadOnlyDictionary<string, string>? Sidecars = null, IReadOnlyDictionary<int, int>? AtomicRanges = null)
 {
+    internal string Family { get; init; } = "Actor";
     internal JsonArray Steps => Inputs["steps"]!.AsArray();
 
     private void WriteBindings(string directory)
