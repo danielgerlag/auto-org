@@ -271,7 +271,7 @@ JSON cannot distinguish `2.0` from `2` or a set from a list, so both runtimes de
 
 **Azure Table turn coordination.** Python uses a renewable lease row per key. .NET requires a single writer.
 
-**Cosmos DB turn coordination.** Python uses a renewable lease document per key. .NET requires a single writer.
+**Cosmos DB turn coordination.** .NET and Python share a renewable `_etag` lease document per actor key. Use a single write region and the same `/pk` partition scheme so the actor and lease participate in one transactional batch.
 
 For shared writers, every participant must use the same per-key lease protocol. Keep a single writer during upgrades until every writer supports it. The lease lasts 30 seconds and renews during a turn. The state and pending outbox update must commit in the same partition transaction as the conditional lease renewal. In custom .NET hosts, open the turn with `OpenTurnAsync` before loading state and commit through the returned `IActorTurn`. Direct administrative writes bypass the turn. After lease loss, start a new turn and reload state. Keep clocks synchronized and reserve write access to lease records for the runtime.
 
