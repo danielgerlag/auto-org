@@ -529,6 +529,7 @@ internal sealed class OrgMounts(
         var m = await BuildMountedOrgAsync(record, startCt).ConfigureAwait(false);
         try
         {
+            await FileStoreStartup.CheckAsync(m.Engine.Files, app.Logger, startCt, m.OrgId).ConfigureAwait(false);
             if (previous?.RoleTasks.Deferred is { } oldInbox && previous.Record.ToolMode == record.ToolMode && m.RoleTasks.Deferred is { } inbox)
                 await inbox.ApplyChangesFromAsync(oldInbox, startCt).ConfigureAwait(false);
             if (_desktop is null) await m.Engine.RecoverStaleDistributedOutboxesAsync(TimeSpan.Zero, startCt).ConfigureAwait(false);

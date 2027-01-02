@@ -118,7 +118,7 @@ Messages, role tasks, tools, and extern functions may declare `File`, `File?`/`O
 
 ```toml
 [files]
-backend = "local"                 # "in_memory" (default) | "local" | "azure_blob"
+backend = "local"                 # "in_memory" (default) | "local" | "s3" | "gcs" | "azure_blob"
 path = "./.aorg-files"
 max_bytes = 26214400              # 25 MiB per uploaded file (413 when exceeded)
 max_model_bytes = 10485760        # 10 MiB per file inlined to multimodal model turns
@@ -129,6 +129,8 @@ allowed_media_types = ["application/pdf", "image/*", "text/*"]
 - **Out-of-band upload & download:**
   - `POST /v1/files` (or `/v1/orgs/{orgId}/files` in API mode) accepts either a raw binary stream (`Content-Type` + optional `X-Filename` / `?filename=...`) or `multipart/form-data` and returns `201 Created` with the `OrgFile` descriptor.
   - `GET /v1/files/{fileId}` (or `/v1/orgs/{orgId}/files/{fileId}`) streams bytes back with `Content-Type`, `ETag: "<sha256>"`, and `X-Content-Type-Options: nosniff`.
+  - Uploads above `max_bytes` return `413` with `code: "file_too_large"`, including bodies above Kestrel's default 30 MB limit. Raising `max_bytes` above 30 MB also permits larger uploads.
+  - An S3 bucket is checked at startup; failures are logged as warnings without preventing the server from starting. S3 failures (including missing buckets, invalid credentials, and denied access) return `503` with `code: "store_unavailable"` on upload and download when detected before the response starts; only a missing file in an available bucket returns `404`. A failure after download headers are sent cannot change the HTTP status.
 - **Single-request multipart ingress:** `POST /v1/ingress/{target}/{msgType}` (and `/v1/orgs/{orgId}/ingress/{target}/{msgType}`) also accepts `multipart/form-data` with an `envelope` JSON part (still capped at 1 MiB) plus file parts named after `File` / `List<File>` fields; files are streamed into `[files]` and their descriptors merged into `payload` before delivery.
 - **Agent multimodal grounding & creation:** Agents receiving `File`/`List<File>` fields automatically receive native provider blocks (images/PDFs via M.E.AI `DataContent`, Bedrock Converse `image`/`document`, Vertex `inline_data`, OpenAI/Foundry `image_url`/`file`) and inline UTF-8 text for text media types. Agents that emit messages containing `File` fields automatically gain a built-in `create_file(filename, media_type, content)` tool for UTF-8 text outputs, and emitted `File` handles are pinned to the correlation's known files.
 

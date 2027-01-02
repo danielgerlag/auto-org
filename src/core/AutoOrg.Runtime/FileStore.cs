@@ -11,12 +11,18 @@ public enum FileStoreErrorKind
     InvalidRequest,
     TooLarge,
     UnsupportedMediaType,
-    NotFound
+    NotFound,
+    Unavailable
 }
 
-public sealed class FileStoreException(FileStoreErrorKind kind, string message) : Exception(message)
+public sealed class FileStoreException : Exception
 {
-    public FileStoreErrorKind Kind { get; } = kind;
+    public FileStoreException(FileStoreErrorKind kind, string message) : this(kind, message, null) { }
+
+    public FileStoreException(FileStoreErrorKind kind, string message, Exception? innerException) : base(message, innerException)
+        => Kind = kind;
+
+    public FileStoreErrorKind Kind { get; }
 }
 
 /// <summary>
@@ -36,6 +42,12 @@ public interface IFileStore
     Task<(OrgFile Descriptor, Stream Content)?> OpenReadAsync(string scope, string fileId, CancellationToken ct = default);
     Task<(OrgFile Descriptor, byte[] Bytes)?> ReadBytesAsync(string scope, string fileId, long? maxBytes = null, CancellationToken ct = default);
     Task<bool> DeleteAsync(string scope, string fileId, CancellationToken ct = default);
+}
+
+/// <summary>Optional startup probe for stores whose configuration or credentials can prevent every operation.</summary>
+public interface IFileStoreStartupCheck
+{
+    Task CheckAvailabilityAsync(CancellationToken ct = default);
 }
 
 public static class FileStoreGuards
@@ -404,8 +416,10 @@ public static class FileStoreFactory
             "local" or "file" or "filesystem" => new LocalFileStore(
                 ResolvePath(cfg.Path ?? ".aorg-files", baseDirectory),
                 cfg.MaxBytes, cfg.MaxModelBytes, ttl, cfg.AllowedMediaTypes),
+            "s3" or "gcs" or "azure_blob" => throw new NotSupportedException(
+                $"File store plugin '{backend}' is not installed. Install it with 'aorg-server plugin install <package> --plugin-dir <dir>'."),
             _ => throw new NotSupportedException(
-                $".NET host: unknown [files].backend '{cfg.Backend}'. Built-in backends: 'in_memory', 'local' (register cloud plugins such as GcsPersistence for 'gcs', S3Persistence for 's3', or AzureStoragePersistence for 'azure_blob').")
+                $".NET host: unknown [files].backend '{cfg.Backend}'. Built-in backends: 'in_memory', 'local'; file store plugins: 's3', 'gcs', 'azure_blob'.")
         };
     }
 
