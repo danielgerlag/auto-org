@@ -1,7 +1,10 @@
+using System.Diagnostics;
+using System.Net;
 using System.Text.Json;
 using AutoOrg.Cli;
 using AutoOrg.Core;
 using AutoOrg.Runtime;
+using AutoOrg.Server;
 using AutoOrg.Verify;
 
 namespace AutoOrg.Tests;
@@ -98,6 +101,198 @@ public class V1CliAndBindingsTests
         {
             if (Directory.Exists(tmpRoot)) Directory.Delete(tmpRoot, recursive: true);
         }
+    }
+
+    [Theory]
+    [InlineData("garbage [[[ not toml at all", "line 1")]
+    [InlineData("[actors]\nbackend = \"json_dir\"\nthis is not toml [[[[", "line 3")]
+    [InlineData("[actors]\nbackend = \"json_dir\n", "line 2")]
+    [InlineData("[actors]\nbackend = \"json_dir\"\nbackend = \"in_memory\"", "backend")]
+    [InlineData("[actors]\nbackend = \"json_dir\"\n[actors]\npath = \"state\"", "actors")]
+    public void BindingsLoader_RejectsInvalidTomlWithLocation(string toml, string expected)
+    {
+        var ex = Assert.Throws<OrgBindingsValidationException>(() => OrgBindingsLoader.Parse(toml));
+        Assert.Contains("Invalid TOML", ex.Message);
+        Assert.Contains(expected, ex.Message);
+    }
+
+    [Theory]
+    [InlineData("[actors]\nbackend = \"json_dir\"\npathh = \"./state\"", "actors", "pathh", "path")]
+    [InlineData("[actors]\nbackend = \"in_memory\"\npathh = \"./state\"", "actors", "pathh", "path")]
+    [InlineData("[actors]\nbackend = \"postgres\"\nconection_string = \"abc\"", "actors", "conection_string", "connection_string")]
+    [InlineData("[actors]\nbackend = \"${AORG_TEST_ACTOR_BACKEND}\"\npathh = \"state\"", "actors", "pathh", "path")]
+    [InlineData("[server]\nadmin_apikey = \"do-not-log-this\"", "server", "admin_apikey", "admin_api_key")]
+    [InlineData("[tools.Payout]\nbackend = \"http\"\nheadeer.Authorization = \"secret\"", "tools.Payout", "headeer.Authorization", "header.<name>")]
+    [InlineData("[externs.Discount]\nbackned = \"http\"", "externs.Discount", "backned", "backend")]
+    [InlineData("[telemetry]\nreplay_path = \"trace\"", "telemetry", "replay_path", "replay_log")]
+    [InlineData("[skills.Safety]\nsouce = \"skill.md\"", "skills.Safety", "souce", "source")]
+    [InlineData("[threads.compaction]\ntrigger_tokes = 10", "threads.compaction", "trigger_tokes", "trigger_tokens")]
+    [InlineData("[models]\ntier = \"wrong\"", "models", "tier", "tiers")]
+    public void BindingsLoader_RejectsUnknownFixedKeys(string toml, string section, string key, string expected)
+    {
+        var ex = Assert.Throws<OrgBindingsValidationException>(() => OrgBindingsLoader.Parse(toml,
+            new Dictionary<string, string> { ["AORG_TEST_ACTOR_BACKEND"] = "json_dir" }));
+        Assert.Contains($"Unknown key '{key}' in [{section}]", ex.Message);
+        Assert.Contains(expected, ex.Message);
+        Assert.DoesNotContain("do-not-log-this", ex.Message);
+    }
+
+    [Fact]
+    public void BindingsLoader_KeepsProviderAndBackendOptionBagsAndValidToml()
+    {
+        const string toml = """
+            [my_provider]
+            custom_option = "provider value # still text"
+
+            [models.tiers."tier.with.dot"]
+            provider = "my_provider"
+            deployment = "model"
+            future_option = "model option"
+
+            [actors]
+            backend = "custom_actor"
+            pathh = "deliberately owned by the plugin"
+
+            [memories."Agent.notes"]
+            backend = "custom_memory"
+            plugin_option = "memory option"
+
+            [threads]
+            backend = "custom_threads"
+            plugin_option = "thread option"
+
+            [sandboxes]
+            backend = "custom_sandbox"
+            plugin_option = "sandbox option"
+
+            [tools.Job]
+            backend = "cli"
+            command = "echo"
+            args = [
+              "one", # a comment in a valid TOML array
+              "two",
+            ]
+            header."X-Custom" = "value # still text"
+
+            [server]
+            role_principal.Reviewer = "one, two"
+            [server.role_principals]
+            Writer = "three"
+
+            [tunables]
+            "Gate#0" = 0.72
+            """;
+        var parsed = OrgBindingsLoader.Parse(toml);
+        Assert.Equal("provider value # still text", parsed.ProviderValue("my_provider", "custom_option"));
+        Assert.Equal("model", parsed.ModelTiers["tier.with.dot"].Deployment);
+        Assert.Equal("deliberately owned by the plugin", parsed.Actors!.Options!["pathh"]);
+        Assert.Equal("memory option", parsed.MemoryBindings["Agent.notes"].Options!["plugin_option"]);
+        Assert.Equal("thread option", parsed.Threads!.Options!["plugin_option"]);
+        Assert.Equal("sandbox option", parsed.Sandboxes!.Options!["plugin_option"]);
+        Assert.Equal(["one", "two"], parsed.ToolBindings["Job"].Args);
+        Assert.Equal("value # still text", parsed.ToolBindings["Job"].Headers!["X-Custom"]);
+        Assert.Equal(["one", "two"], parsed.Server!.RolePrincipals!["Reviewer"]);
+        Assert.Equal(["three"], parsed.Server.RolePrincipals!["Writer"]);
+        Assert.Equal(0.72, parsed.Tunables["Gate#0"]);
+    }
+
+    [Fact]
+    public void BindingsLoader_ValidKnownActorOptionsAndFileErrorContext()
+    {
+        var parsed = OrgBindingsLoader.Parse("""
+            [actors]
+            backend = "postgres"
+            host = "db"
+            port = 5432
+            database = "org"
+            username = "app"
+            password = "test"
+            password_refresh_sec = 60
+            max_pool_size = 24
+            """);
+        Assert.Equal("db", parsed.Actors!.Options!["host"]);
+        Assert.Equal("5432", parsed.Actors.Options!["port"]);
+
+        var path = Path.Combine(Path.GetTempPath(), $"aorg-bindings-{Guid.NewGuid():N}.toml");
+        try
+        {
+            File.WriteAllText(path, "[actors]\npathh = \"state\"\n");
+            var ex = Assert.Throws<OrgBindingsValidationException>(() => OrgBindingsLoader.LoadFile(path));
+            Assert.Contains(path, ex.Message);
+            Assert.Contains("Unknown key 'pathh' in [actors]", ex.Message);
+        }
+        finally { File.Delete(path); }
+    }
+
+    [Theory]
+    [InlineData("appliance", "garbage [[[ not toml at all", "Invalid TOML at line 1")]
+    [InlineData("appliance", "[actors]\nbackend = \"json_dir\"\nthis is not toml [[[[", "Invalid TOML at line 3")]
+    [InlineData("appliance", "[actors]\nbackend = \"json_dir\"\npathh = \"./state\"", "Unknown key 'pathh' in [actors]")]
+    [InlineData("api", "[server]\nadmin_role = \"ops\"\nthis is not toml [[[[", "Invalid TOML at line 3")]
+    [InlineData("api", "[actors]\nbackend = \"json_dir\"\npathh = \"./state\"", "Unknown key 'pathh' in [actors]")]
+    public async Task Server_InvalidBindingsFailsStartupWithNonzeroExit(string mode, string toml, string expected)
+    {
+        var dir = Directory.CreateDirectory(Path.Combine(Path.GetTempPath(), $"aorg-startup-bindings-{Guid.NewGuid():N}"));
+        try
+        {
+            var spec = Path.Combine(dir.FullName, "org.aorg");
+            var bindings = Path.Combine(dir.FullName, "bindings.toml");
+            await File.WriteAllTextAsync(spec, """org StartupOrg version "1.0.0" """);
+            await File.WriteAllTextAsync(bindings, toml);
+            var start = new ProcessStartInfo("dotnet")
+            {
+                WorkingDirectory = dir.FullName, UseShellExecute = false, RedirectStandardOutput = true, RedirectStandardError = true
+            };
+            foreach (var arg in new[] { Path.Combine(AppContext.BaseDirectory, "aorg-server.dll"), "--mode", mode, "--spec", spec, "--bindings", bindings, "--port", GetFreePort().ToString() })
+                start.ArgumentList.Add(arg);
+            foreach (var name in new[] { "AORG_MODE", "AORG_SPEC", "AORG_BUNDLE", "AORG_BINDINGS", "AORG_CLUSTER", "AORG_PROOF_POLICY" })
+                start.Environment.Remove(name);
+            start.Environment["AORG_STARTUP_RETRY_SEC"] = "0";
+            start.Environment["POD_IP"] = "127.0.0.1";
+            using var process = Process.Start(start)!;
+            var output = process.StandardOutput.ReadToEndAsync();
+            var error = process.StandardError.ReadToEndAsync();
+            try
+            {
+                using var limit = new CancellationTokenSource(TimeSpan.FromSeconds(20));
+                await process.WaitForExitAsync(limit.Token);
+            }
+            finally
+            {
+                if (!process.HasExited) process.Kill(entireProcessTree: true);
+            }
+            Assert.Equal(1, process.ExitCode);
+            var stdout = await output;
+            var stderr = await error;
+            Assert.Contains($"Invalid bindings file '{bindings}'", stderr);
+            Assert.Contains(expected, stderr);
+            Assert.DoesNotContain("listening on", stdout);
+        }
+        finally { dir.Delete(recursive: true); }
+    }
+
+    [Fact]
+    public async Task Server_ValidActorBindingsStartAndUseConfiguredDirectory()
+    {
+        var dir = Directory.CreateDirectory(Path.Combine(Path.GetTempPath(), $"aorg-valid-bindings-{Guid.NewGuid():N}"));
+        try
+        {
+            var spec = Path.Combine(dir.FullName, "org.aorg");
+            var bindings = Path.Combine(dir.FullName, "bindings.toml");
+            await File.WriteAllTextAsync(spec, """org StartupOrg version "1.0.0" """);
+            await File.WriteAllTextAsync(bindings, "[actors]\nbackend = \"json_dir\"\npath = \"state\"\n");
+            var port = GetFreePort();
+            await using var server = await ApplianceHostBuilder.BuildAsync(new AutoOrgServerOptions
+            {
+                SpecPath = spec, BindingsPath = bindings, BindHost = "127.0.0.1", Port = port
+            });
+            await server.App.StartAsync();
+            using var client = new HttpClient { BaseAddress = new Uri($"http://127.0.0.1:{port}") };
+            Assert.Equal(HttpStatusCode.OK, (await client.GetAsync("/healthz")).StatusCode);
+            Assert.True(Directory.Exists(Path.Combine(dir.FullName, "state")));
+            await server.App.StopAsync();
+        }
+        finally { dir.Delete(recursive: true); }
     }
 
     [Fact]

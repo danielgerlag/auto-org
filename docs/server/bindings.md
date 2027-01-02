@@ -9,6 +9,8 @@ Bind tools, `extern`s, storage, ingress security, webhook egress, and human role
 
 ## Declarative TOML bindings (`aorg.<env>.toml`)
 
+`aorg-server --bindings <path>` refuses invalid TOML before starting and exits nonzero; the error includes the file and, for syntax errors, the line and column. Unknown keys in fixed sections (such as `[server]`, `[tools.<name>]` and `[actors]` with a built-in backend) are errors too. Model-provider sections and plugin/backend option bags remain extensible. For example, `[actors] backend = "json_dir"` accepts `path`; `pathh` is an error instead of silently using the default actor directory.
+
 ```toml
 [actors]
 backend = "postgres"
