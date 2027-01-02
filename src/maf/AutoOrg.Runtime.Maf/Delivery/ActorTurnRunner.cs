@@ -117,14 +117,18 @@ internal sealed class ActorTurnRunner(
         if (await DecideStatelessAsync(actor.Name, env, context, ct).ConfigureAwait(false) is not var (step, batch, elapsedMs)) return false;
         ct.ThrowIfCancellationRequested();
         OnExecuted?.Invoke(env.CorrelationId, actor.Name, OrgStepKernel.StatelessKey, env.MsgType, step.GetType().Name);
-        log.FinishedStateless(env, actor.Name, step, elapsedMs);
         if (batch is { } committed)
         {
-            await deliver(committed).ConfigureAwait(false);
+            try { await deliver(committed).ConfigureAwait(false); }
+            finally { if (!ct.IsCancellationRequested) log.FinishedStateless(env, actor.Name, step, elapsedMs); }
+            ct.ThrowIfCancellationRequested();
             context.Handoff?.Report(env.EnvelopeId, InboxOutcome.StatelessCompleted);
         }
-        else if (step is GuardBlocked)
-            context.Handoff?.Report(env.EnvelopeId, InboxOutcome.GuardBlocked);
+        else
+        {
+            log.FinishedStateless(env, actor.Name, step, elapsedMs);
+            if (step is GuardBlocked) context.Handoff?.Report(env.EnvelopeId, InboxOutcome.GuardBlocked);
+        }
         ThrowIfViolated(step);
         return true;
     }

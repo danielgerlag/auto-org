@@ -65,10 +65,11 @@ public sealed class OrgFabricEngineDisposalTests
         }
     }
 
-    private static OrgFabricEngine Engine(BlockingExtern externs, string source = Source, IReminderStore? reminders = null)
+    private static OrgFabricEngine Engine(BlockingExtern externs, string source = Source, IReminderStore? reminders = null,
+        IEnumerable<IOrgToolAdapter>? tools = null)
         => new(OrgBundle.Build(AorgParser.Parse(source), source), ProofPolicy.UnsafeUnverified,
             new OrgRuntimeConfig(new Dictionary<string, ModelTierBinding>(), new Dictionary<string, DecisionTierBinding>()),
-            [], new AutoRespondRoleTaskHandler(), externDispatcher: externs, reminderStore: reminders);
+            tools ?? [], new AutoRespondRoleTaskHandler(), externDispatcher: externs, reminderStore: reminders);
 
     private static Dictionary<string, object?> Payload(string key, int n) => new() { ["id"] = key, ["n"] = n };
 
@@ -451,5 +452,140 @@ public sealed class OrgFabricEngineDisposalTests
             Assert.Single(await reminders.ListActiveAsync());
         }
         finally { gate.Release.TrySetResult(); }
+    }
+
+    private sealed class BlockingTool(Gate gate) : IOrgToolAdapter
+    {
+        public string ToolName => "Late";
+
+        public async Task<object?> InvokeAsync(string opName, OrgCallContext ctx, IReadOnlyDictionary<string, object?> args, CancellationToken ct = default)
+        {
+            using var registration = ct.Register(() => gate.Cancelled.TrySetResult());
+            gate.Entered.TrySetResult();
+            await gate.Release.Task.ConfigureAwait(false);
+            if (ct.IsCancellationRequested) gate.Cancelled.TrySetResult();
+            return "ok";
+        }
+    }
+
+    [Fact]
+    public async Task StatelessLateTool_DoesNotWriteMemoryOrReportCompletion()
+    {
+        const string source = """
+            org Disposal
+              msg Work(id: Id)
+              memory Audit: log Internal
+              group Writers { Audit: append }
+              irreversible tool Late { call() -> Str }
+              stateless actor Direct {
+                memory Writers
+                on m: Work from Client {
+                  call Late.call()
+                  append Audit("late")
+                }
+              }
+            """;
+        var gate = new Gate(1, ignoresCancellation: true);
+        await using var engine = Engine(new BlockingExtern(), source, tools: [new BlockingTool(gate)]);
+        var turn = engine.SubmitExternalWithHandoffAsync(new OrgEnvelope("e1", "K", "Client", "Direct", "Work",
+            new Dictionary<string, object?> { ["id"] = "K" }));
+        await gate.Entered.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        var disposal = engine.DisposeAsync().AsTask();
+        try
+        {
+            await gate.Cancelled.Task.WaitAsync(TimeSpan.FromSeconds(10));
+            await disposal.WaitAsync(TimeSpan.FromSeconds(5));
+            gate.Release.TrySetResult();
+            await Assert.ThrowsAnyAsync<OperationCanceledException>(() => turn.WaitAsync(TimeSpan.FromSeconds(5)));
+            Assert.Empty(engine.Memory.PeekCanonical("Audit"));
+            Assert.DoesNotContain(engine.FlightLog, f => f.EventKind == "ACTOR_TURN");
+        }
+        finally { gate.Release.TrySetResult(); }
+    }
+
+    [Fact]
+    public async Task ReminderBatch_DoesNotDispatchLaterTicksAfterAnIgnoredCancellation()
+    {
+        var reminders = new InMemoryReminderStore();
+        await reminders.ScheduleAsync("Worker", "A", "nudge", "A", TimeSpan.Zero);
+        await reminders.ScheduleAsync("Worker", "B", "nudge", "B", TimeSpan.Zero);
+        var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var cancelled = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var calls = new ConcurrentQueue<string>();
+        var scheduler = new ReminderScheduler(reminders, async (tick, ct) =>
+        {
+            calls.Enqueue(tick.Key);
+            if (calls.Count == 1)
+            {
+                using var registration = ct.Register(() => cancelled.TrySetResult());
+                entered.TrySetResult();
+                await release.Task.ConfigureAwait(false);
+                if (ct.IsCancellationRequested) cancelled.TrySetResult();
+            }
+        }, drainTimeout: TimeSpan.Zero);
+        await using var cleanup = scheduler;
+        await entered.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        var stopping = scheduler.DisposeAsync().AsTask();
+        try
+        {
+            await stopping.WaitAsync(TimeSpan.FromSeconds(5));
+            await cancelled.Task.WaitAsync(TimeSpan.FromSeconds(5));
+            release.TrySetResult();
+            Assert.Single(calls);
+            Assert.Equal(2, (await reminders.ListActiveAsync()).Count);
+        }
+        finally { release.TrySetResult(); }
+    }
+
+    private sealed class CompletingReminderStore : IReminderStore
+    {
+        public InMemoryReminderStore Inner { get; } = new();
+        public TaskCompletionSource Entered { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        public TaskCompletionSource Release { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        public Task ScheduleAsync(string actorName, string key, string reminderName, string correlationId, TimeSpan after, TimeSpan? every = null, CancellationToken ct = default)
+            => Inner.ScheduleAsync(actorName, key, reminderName, correlationId, after, every, ct);
+        public Task CancelAsync(string actorName, string key, string reminderName, CancellationToken ct = default)
+            => Inner.CancelAsync(actorName, key, reminderName, ct);
+        public Task<DateTimeOffset?> PeekNextDueAsync(string? actorPrefix = null, CancellationToken ct = default)
+            => Inner.PeekNextDueAsync(actorPrefix, ct);
+        public Task<IReadOnlyList<DueReminderTick>> ClaimDueAsync(string? actorPrefix = null, CancellationToken ct = default)
+            => Inner.ClaimDueAsync(actorPrefix, ct);
+        public Task<IReadOnlyList<ScheduledReminderInfo>> ListActiveAsync(string? actorPrefix = null, CancellationToken ct = default)
+            => Inner.ListActiveAsync(actorPrefix, ct);
+        public Task StartWakeupListenerAsync(Action<DateTimeOffset?> onEarlierDue, CancellationToken ct = default)
+            => Inner.StartWakeupListenerAsync(onEarlierDue, ct);
+        public async Task CompleteAsync(DueReminderTick tick, CancellationToken ct = default)
+        {
+            Entered.TrySetResult();
+            await Release.Task.WaitAsync(ct).ConfigureAwait(false);
+            await Inner.CompleteAsync(tick, ct).ConfigureAwait(false);
+        }
+    }
+
+    [Fact]
+    public async Task ReminderAcknowledgement_IsPartOfEngineShutdownDrain()
+    {
+        const string source = """
+            org Disposal
+              actor Worker[id: Id] {
+                state { last: Int = 0 }
+                on reminder nudge { last = 1 }
+              }
+            """;
+        var reminders = new CompletingReminderStore();
+        await using var engine = Engine(new BlockingExtern(), source, reminders);
+        await reminders.ScheduleAsync("Worker", "K", "nudge", "K", TimeSpan.Zero);
+        await reminders.Entered.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        var stopping = engine.DisposeAsync().AsTask();
+        try
+        {
+            Assert.False(stopping.IsCompleted);
+            reminders.Release.TrySetResult();
+            await stopping.WaitAsync(TimeSpan.FromSeconds(5));
+            Assert.Equal(1, engine.GetActorState("Worker", "K")!["last"]);
+            Assert.Empty(await reminders.ListActiveAsync());
+        }
+        finally { reminders.Release.TrySetResult(); }
     }
 }

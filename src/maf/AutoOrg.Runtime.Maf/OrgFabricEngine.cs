@@ -390,7 +390,8 @@ public sealed class OrgFabricEngine : IOrgIngressEngine, IOutboxStatsSource, IAs
         {
             if (_disposed && !allowClosing) throw new ObjectDisposedException(nameof(OrgFabricEngine));
             if (_shutdownComplete) return;
-            ReminderDispatcher ??= new ReminderScheduler(Reminders, DispatchReminderTickAsync, TimeProvider, drainTimeout: TimeSpan.Zero);
+            ReminderDispatcher ??= new ReminderScheduler(Reminders, DispatchReminderWithAcknowledgementAsync, TimeProvider,
+                drainTimeout: TimeSpan.Zero, acknowledge: false);
         }
     }
 
@@ -1026,6 +1027,12 @@ public sealed class OrgFabricEngine : IOrgIngressEngine, IOutboxStatsSource, IAs
         var envId = $"rem_{tick.ActorName}_{tick.Key}_{tick.ReminderName}_{schedTag}{tick.TickSeq}";
         return SubmitScheduledAsync(tick.CorrelationId, OrgStepKernel.ReminderSender, tick.ActorName,
             OrgStepKernel.ReminderMsgType(tick.ReminderName), payload, envId, ct);
+    }
+
+    private async Task DispatchReminderWithAcknowledgementAsync(DueReminderTick tick, CancellationToken ct)
+    {
+        using var delivery = EnterDelivery(ct, allowClosing: true);
+        await ReminderScheduler.DispatchTickAsync(Reminders, DispatchReminderTickAsync, tick, delivery.Token).ConfigureAwait(false);
     }
 
     private Task DispatchTimerFireAsync(ScheduledTimerFire fire, CancellationToken ct)
