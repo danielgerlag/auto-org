@@ -1,3 +1,4 @@
+using AutoOrg.Plugin.Sdk;
 using AutoOrg.Core;
 
 namespace AutoOrg.Runtime;
@@ -9,10 +10,22 @@ public interface IRuntimePlugin
 }
 
 /// <summary>Per-host providers. Populate before constructing the engine.</summary>
-public class RuntimeProviders
+public class RuntimeProviders : IRuntimeRegistrar
 {
     /// <summary>Compatibility adapter for embedded hosts using static factories.</summary>
     public static RuntimeProviders Global { get; } = new();
+
+    internal List<IPluginLifecycle> Lifecycles { get; } = [];
+
+    /// <summary>Register a resource owned by this server host, in startup order.</summary>
+    public void RegisterLifecycle(IPluginLifecycle lifecycle)
+    {
+        ArgumentNullException.ThrowIfNull(lifecycle);
+        if (this == Global) throw new InvalidOperationException("Plugin lifecycles require a scoped registry.");
+        if (Lifecycles.Contains(lifecycle, ReferenceEqualityComparer.Instance))
+            throw new InvalidOperationException("Plugin lifecycle already registered.");
+        Lifecycles.Add(lifecycle);
+    }
 
     private readonly HashSet<string> _exports = new(StringComparer.Ordinal);
     public IEnumerable<string> Exports => _exports.Order(StringComparer.Ordinal);

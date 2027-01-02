@@ -1,3 +1,5 @@
+using Microsoft.Extensions.DependencyInjection;
+using Microsoft.AspNetCore.Builder;
 using AutoOrg.Core;
 using System.Net.Http.Json;
 using AutoOrg.Runtime.Maf;
@@ -20,7 +22,8 @@ public sealed class PluginPackageTests : IDisposable
     public void Dispose() => _temp.Delete(true);
 
     private string Package(string id = "sample", int contract = 1, string entry = "AutoOrg.Tests.dll",
-        bool deps = true, string? extra = null, string? export = null, int schema = 2)
+        bool deps = true, string? extra = null, string? export = null, int schema = 2, Type? entryType = null,
+        Dictionary<string, string[]>? requires = null)
     {
         using (var zip = ZipFile.Open(Archive, ZipArchiveMode.Create))
         {
@@ -29,8 +32,8 @@ public sealed class PluginPackageTests : IDisposable
                 {
                     schemaVersion = schema,
                     exports = export is null ? new[] { "messaging:fixture", "messaging:mapping-test" } : new[] { export },
-                    entryType = export is null ? null : typeof(CustomMemory).FullName,
-                    contractVersion = contract, id, version = "1.0.0", entryAssembly = entry
+                    entryType = export is null ? null : (entryType ?? typeof(CustomMemory)).FullName,
+                    requires, contractVersion = contract, id, version = "1.0.0", entryAssembly = entry
                 });
             zip.CreateEntryFromFile(typeof(PluginPackageTests).Assembly.Location, "AutoOrg.Tests.dll");
             if (deps)
@@ -125,6 +128,44 @@ public sealed class PluginPackageTests : IDisposable
         Assert.Contains("memory:postgres_log", selected.Exports);
         Assert.Contains("inbox:postgres", selected.Exports);
         Assert.DoesNotContain("sandbox:docker", selected.Exports);
+    }
+
+    private sealed class CustomFailure : System.Data.Common.DbException
+    {
+        public override string SqlState => "XX999";
+    }
+
+    [Fact]
+    public async Task InstalledStorageClassifiesErrorsOnlyInItsOwnHost()
+    {
+        PluginPackages.Install(Root, Archive, Package(export: "storage:custom", entryType: typeof(PluginLifetimeTests.Storage)));
+        var options = new AutoOrgServerOptions
+        {
+            Mode = "api", BindHost = "127.0.0.1", ClusterMode = "none", PluginDirectory = Root
+        };
+        var failure = new CustomFailure();
+        Assert.False(StoreErrorHttp.IsTransientStoreError(failure, out _));
+        await using var server = await ApplianceHostBuilder.BuildAsync(options);
+        server.App.Urls.Clear();
+        server.App.Urls.Add("http://127.0.0.1:0");
+        server.App.MapGet("/storage-error", () => { throw new AggregateException(failure); });
+        await server.App.StartAsync();
+        using var client = new HttpClient { BaseAddress = new Uri(server.App.Urls.Single()) };
+        using var response = await client.GetAsync("/storage-error");
+        Assert.Equal(System.Net.HttpStatusCode.ServiceUnavailable, response.StatusCode);
+        Assert.Equal(TimeSpan.FromSeconds(1), response.Headers.RetryAfter?.Delta);
+        Assert.Contains(StoreErrorHttp.StoreUnavailableCode, await response.Content.ReadAsStringAsync());
+        Assert.False(StoreErrorHttp.IsTransientStoreError(failure, out _));
+        var running = server.App.Services.GetRequiredService<ServerProviders>();
+        var another = ServerPlugins.Load(Root);
+        Assert.Same(running.Storage["custom"].GetType(), another.Storage["custom"].GetType());
+        Assert.NotSame(running.Storage["custom"], another.Storage["custom"]);
+        Assert.False(StoreErrorHttp.IsTransientStoreError(failure, out _, another));
+        var attempts = 0;
+        var result = await StartupRetry.RunWithPluginsAsync(_ => ++attempts == 1
+            ? Task.FromException<int>(failure) : Task.FromResult(attempts),
+            TimeSpan.FromMinutes(1), TextWriter.Null, () => running, delay: (_, _) => Task.CompletedTask);
+        Assert.Equal(2, result);
     }
 
     public sealed class CustomMemory : IAutoOrgPlugin
@@ -261,6 +302,77 @@ public sealed class PluginPackageTests : IDisposable
         Assert.DoesNotContain("memory:sample_kv", ServerPlugins.Load(Root, config).Exports);
         Assert.Throws<OrgBindingsValidationException>(() => ServerPlugins.Load(Root, selected));
         Assert.Equal(1, PluginCommands.Run(["verify", "--all", "--plugin-dir", Root], writer, writer));
+    }
+
+    [Fact]
+    public void InstallRejectsAnotherOwnerOfAnInstalledExport()
+    {
+        PluginPackages.Install(Root, Archive, Package(export: "memory:sample_kv"));
+        File.Delete(Archive);
+        var hash = Package(id: "other", export: "memory:SAMPLE_KV");
+        var error = Assert.Throws<InvalidDataException>(() => PluginPackages.Install(Root, Archive, hash));
+        Assert.Contains("'sample'", error.Message);
+        Assert.Contains("'other'", error.Message);
+        Assert.Equal("sample", Path.GetFileName(Assert.Single(Directory.EnumerateFileSystemEntries(Root))));
+    }
+
+    [Theory]
+    [InlineData("memory:unknown", "model:vertex")]
+    [InlineData("memory:sample_kv", "unknown:vertex")]
+    [InlineData("memory:sample_kv", "memory:SAMPLE_KV")]
+    public void InvalidDependencyDoesNotCommit(string export, string dependency)
+    {
+        var hash = Package(export: "memory:sample_kv", requires: new() { [export] = [dependency] });
+        Assert.Throws<InvalidDataException>(() => PluginPackages.Install(Root, Archive, hash));
+        Assert.Empty(Directory.EnumerateFileSystemEntries(Root));
+    }
+
+    [Fact]
+    public void InstalledExportSelectsInstalledAndBundledDependencies()
+    {
+        PluginPackages.Install(Root, Archive, Package(export: "memory:sample_kv",
+            requires: new() { ["memory:sample_kv"] = ["storage:custom"] }));
+        File.Delete(Archive);
+        PluginPackages.Install(Root, Archive, Package(id: "storage", export: "storage:custom",
+            entryType: typeof(PluginLifetimeTests.Storage),
+            requires: new() { ["storage:custom"] = ["model:vertex"] }));
+        var config = new OrgRuntimeConfig(new Dictionary<string, ModelTierBinding>(),
+            new Dictionary<string, DecisionTierBinding>(),
+            MemoryBindings: new Dictionary<string, MemoryBindingEntry> { ["board"] = new("sample_kv") });
+        var loaded = ServerPlugins.Load(Root, config);
+        Assert.Contains("storage:custom", loaded.Exports);
+        Assert.Equal("vertex", Assert.Single(loaded.Models).Name);
+    }
+
+    [Fact]
+    public void ResolveOnlyFollowsDependenciesOfSelectedExportsInRegistrationOrder()
+    {
+        var local = ServerPlugins.Bundled.Single(p => p.Id == "local");
+        var foundry = ServerPlugins.Bundled.Single(p => p.Id == "foundry");
+        var consumer = new PluginManifest(2, 1, "consumer", "1.0.0", "Consumer.dll", ["memory:custom"],
+            Requires: new() { ["memory:custom"] = ["memory:foundry_embeddings"] });
+        PluginManifest[] packages = [consumer, local, foundry];
+        var selected = new HashSet<string> { "memory:in_memory" };
+        Assert.Equal(local, Assert.Single(PluginCatalog.Resolve(packages, selected)));
+        selected.Add("memory:custom");
+        Assert.Equal(["foundry", "local", "consumer"], PluginCatalog.Resolve(packages, selected).Select(p => p.Id));
+        Assert.Contains("model:foundry", Assert.Throws<InvalidDataException>(
+            () => PluginCatalog.Resolve([consumer, local], selected)).Message);
+        var cyclic = foundry with { Requires = new() { ["model:foundry"] = ["memory:custom"] } };
+        Assert.Contains("cycle", Assert.Throws<InvalidDataException>(
+            () => PluginCatalog.Resolve([consumer, local, cyclic], null)).Message);
+    }
+
+    [Fact]
+    public void LegacyPackagesRetainTheirImplicitDependencies()
+    {
+        var json = """
+            {"schemaVersion":2,"contractVersion":1,"id":"pgvector","version":"1.0.0",
+             "entryAssembly":"Pgvector.dll","entryType":"Pgvector.Plugin","exports":["memory:postgres_pgvector"]}
+            """;
+        using var stream = new MemoryStream(System.Text.Encoding.UTF8.GetBytes(json));
+        var manifest = PluginPackages.Parse(stream, "pgvector");
+        Assert.Equal("model:foundry", Assert.Single(manifest.Requires!["memory:postgres_pgvector"]));
     }
 
     [Theory]

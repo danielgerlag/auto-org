@@ -11,17 +11,23 @@ internal static class HostedHost
     private static readonly string[] ServerKeys =
         ["OPENROUTER_API_KEY", "OPENROUTER_BASE_URL", "OPENROUTER_SITE_URL", "OPENROUTER_APP_NAME", "GITHUB_COPILOT_TOKEN", "FOUNDRY_API_KEY", "FOUNDRY_ENDPOINT"];
 
-    private static async Task<HostedServer> OpenAsync(string? pluginDirectory = null)
+    private static async Task<HostedServer> OpenAsync(PluginLifetime lifetime, string? pluginDirectory = null)
     {
         var options = HostedOptions.Read(Environment.GetEnvironmentVariable, pluginDirectory);
+        await lifetime.StartAsync(options.Plugins, CancellationToken.None).ConfigureAwait(false);
         var budget = StartupRetry.BudgetFromEnvironment(Environment.GetEnvironmentVariable("AORG_STARTUP_RETRY_SEC"));
-        try { return await StartupRetry.RunAsync(_ => Task.FromResult(new HostedServer(options)), budget, Console.Error).ConfigureAwait(false); }
+        try
+        {
+            return await StartupRetry.RunWithPluginsAsync(_ => Task.FromResult(new HostedServer(options) { PluginsStarted = true }),
+                budget, Console.Error, () => options.Plugins).ConfigureAwait(false);
+        }
         catch (Exception ex) when (ex is System.Data.Common.DbException or TimeoutException) { throw new InvalidOperationException($"The database can't be used: {ex.Message}"); }
     }
 
     public static async Task<int> RunAsync(bool listRoutes, string? pluginDirectory = null)
     {
-        var hosted = await OpenAsync(pluginDirectory).ConfigureAwait(false);
+        await using var lifetime = new PluginLifetime();
+        var hosted = await OpenAsync(lifetime, pluginDirectory).ConfigureAwait(false);
         foreach (var name in ServerKeys) Environment.SetEnvironmentVariable(name, null);
         var output = Console.Out;
         Console.SetOut(SecretRedactor.Wrap(listRoutes ? Console.Error : Console.Out, hosted.RedactForLog));
@@ -51,13 +57,15 @@ internal static class HostedHost
 
     public static async Task<int> ListUsersAsync()
     {
-        foreach (var person in (await OpenAsync().ConfigureAwait(false)).People()) Console.WriteLine($"{person.Subject}\t{person.Name}\t{person.Issuer}");
+        await using var lifetime = new PluginLifetime();
+        foreach (var person in (await OpenAsync(lifetime).ConfigureAwait(false)).People()) Console.WriteLine($"{person.Subject}\t{person.Name}\t{person.Issuer}");
         return 0;
     }
 
     public static async Task<int> ResetAsync(string user, bool confirmed)
     {
-        var hosted = await OpenAsync().ConfigureAwait(false);
+        await using var lifetime = new PluginLifetime();
+        var hosted = await OpenAsync(lifetime).ConfigureAwait(false);
         var found = hosted.People().Where(p => p.Subject == user).ToList();
         if (found.Count != 1)
         {

@@ -1,3 +1,5 @@
+using AutoOrg.Plugin.Abstractions;
+using Microsoft.Extensions.DependencyInjection;
 using System.Globalization;
 using System.Net.Sockets;
 using AutoOrg.Runtime;
@@ -18,6 +20,12 @@ public static class StoreErrorHttp
     public const string StoreUnavailableMessage = "The store is temporarily unavailable.";
 
     public static bool IsTransientStoreError(Exception ex, out int retryAfterSeconds)
+        => IsTransientStoreError(ex, out retryAfterSeconds, null);
+
+    internal static bool IsTransientStoreError(HttpContext context, Exception ex, out int retryAfterSeconds)
+        => IsTransientStoreError(ex, out retryAfterSeconds, context.RequestServices?.GetService<ServerProviders>());
+
+    internal static bool IsTransientStoreError(Exception ex, out int retryAfterSeconds, ServerProviders? plugins)
     {
         retryAfterSeconds = 1;
         var stack = new Stack<Exception>();
@@ -32,7 +40,7 @@ public static class StoreErrorHttp
                     return true;
                 case FileInUseException:
                     return true;
-                case System.Data.Common.DbException db when ServerPlugins.StorageProviders.Any(p => p.IsTransient(db))
+                case System.Data.Common.DbException db when (plugins?.Storage.Values ?? ServerPlugins.StorageProviders).Any(p => p.IsTransient(db))
                     || (db.SqlState is null && db.IsTransient):
                 case SocketException:
                 case TimeoutException:
@@ -82,7 +90,7 @@ public static class StoreErrorHttp
             }
             catch (Exception ex) when (!ctx.Response.HasStarted)
             {
-                if (IsTransientStoreError(ex, out var retryAfter))
+                if (IsTransientStoreError(ctx, ex, out var retryAfter))
                 {
                     app.Logger.LogWarning(ex, "Transient store error handling {Method} {Path}", ctx.Request.Method, ctx.Request.Path);
                     ctx.Response.StatusCode = StatusCodes.Status503ServiceUnavailable;

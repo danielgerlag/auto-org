@@ -2,6 +2,7 @@
 
   <ItemGroup>
     <ProjectReference Include="..\AutoOrg.Core\AutoOrg.Core.csproj" />
+    <ProjectReference Include="../AutoOrg.Plugin.Sdk/AutoOrg.Plugin.Sdk.csproj" />
     <InternalsVisibleTo Include="AutoOrg.Tests" />
     <InternalsVisibleTo Include="AutoOrg.Runtime.Maf" />
     <InternalsVisibleTo Include="AutoOrg.Runtime.Orleans" />

@@ -36,10 +36,11 @@ class PluginPackagingTests(unittest.TestCase):
             schemas = Path(output) / "schemas.json"
             schemas.write_text('{"memory:kv": {"type": "object"}}')
             self.package(output, "Board", "--export", "memory:kv", "--entry-type", "Board.Plugin",
-                         "--schemas", str(schemas))
+                         "--schemas", str(schemas), "--require", "memory:kv=model:foundry")
             with zipfile.ZipFile(Path(output) / "aorg-plugin-sample-1.2.3.zip") as archive:
                 manifest = json.loads(archive.read("plugin.json"))
                 self.assertEqual(2, manifest["schemaVersion"])
+                self.assertEqual({"memory:kv": ["model:foundry"]}, manifest["requires"])
                 self.assertEqual(["memory:kv"], manifest["exports"])
                 self.assertEqual("Board.Plugin", manifest["entryType"])
                 self.assertEqual({"memory:kv": {"type": "object"}}, manifest["schemas"])
@@ -47,7 +48,11 @@ class PluginPackagingTests(unittest.TestCase):
     def test_rejects_inconsistent_exports(self):
         with tempfile.TemporaryDirectory() as output, contextlib.redirect_stderr(io.StringIO()):
             for args in [(), ("--export", "memory:kv"), ("--entry-type", "Board"),
-                         ("--export", "messaging:a", "--export", "messaging:a")]:
+                         ("--export", "messaging:a", "--export", "messaging:a"),
+                         ("--export", "messaging:a", "--require", "messaging:b=model:test"),
+                         ("--export", "messaging:a", "--require", "messaging:a=messaging:a"),
+                         ("--export", "messaging:a", "--require", "messaging:a=model:test",
+                          "--require", "messaging:a=model:TEST")]:
                 with self.assertRaises(SystemExit):
                     self.package(output, "Board", *args)
 

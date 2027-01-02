@@ -1,0 +1,19 @@
+{
+  "$schema": "http://json.schemastore.org/template",
+  "author": "Daniel Gerlag",
+  "identity": "AutoOrg.Plugin.Runtime",
+  "name": "AutoOrg runtime plugin with conformance checks",
+  "shortName": "autoorg-plugin",
+  "sourceName": "SamplePlugin",
+  "preferNameDirectory": true,
+  "tags": { "language": "C#", "type": "project" },
+  "symbols": {
+    "runtime-version": {
+      "type": "parameter",
+      "datatype": "text",
+      "description": "AutoOrg.Runtime version matching your server release",
+      "isRequired": true,
+      "replaces": "RUNTIME_VERSION"
+    }
+  }
+}

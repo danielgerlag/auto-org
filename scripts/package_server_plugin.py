@@ -26,7 +26,9 @@ def main():
     parser.add_argument("--version", required=True)
     parser.add_argument("--output", type=Path, default=Path("dist-release"))
     parser.add_argument("--export", dest="exports", action="append", required=True, help="kind:name (repeat for each export)")
-    parser.add_argument("--entry-type", help="Fully qualified IAutoOrgPlugin type")
+    parser.add_argument("--require", action="append", default=[], metavar="EXPORT=DEPENDENCY",
+                        help="require another package's capability for one export (repeatable)")
+    parser.add_argument("--entry-type", help="Fully qualified plugin entry type")
     parser.add_argument("--schemas", type=Path, help="JSON object mapping exports to binding schemas")
     args = parser.parse_args()
     schemas = None
@@ -36,11 +38,21 @@ def main():
             key not in args.exports or not isinstance(value, dict) for key, value in schemas.items()
         ):
             parser.error("--schemas must map declared exports to schema objects")
-    if len({e.lower() for e in args.exports}) != len(args.exports) or any(
-        not re.fullmatch(r"(storage|messaging|memory|model|sandbox|actor|thread|file|inbox|reminder):[a-zA-Z0-9_.-]+", e)
+    capability = re.compile(r"(storage|messaging|memory|model|sandbox|actor|thread|file|inbox|reminder):[a-zA-Z0-9_.-]+")
+    exports = {e.lower() for e in args.exports}
+    if len(exports) != len(args.exports) or any(
+        not capability.fullmatch(e)
         or (not args.entry_type and not e.startswith("messaging:")) for e in args.exports
     ):
         parser.error("invalid or duplicate exports (non-messaging plugins require --entry-type)")
+    requires = {}
+    for requirement in args.require:
+        export, _, dependency = requirement.partition("=")
+        if (export not in args.exports or not capability.fullmatch(dependency)
+                or dependency.lower() in exports
+                or dependency.lower() in {d.lower() for d in requires.get(export, [])}):
+            parser.error("--require expects a declared export and a unique external capability")
+        requires.setdefault(export, []).append(dependency)
     if not re.fullmatch(r"[a-z0-9][a-z0-9-]{0,63}", args.id) or not portable_path(args.id):
         parser.error("expected a lowercase plugin id")
     if not re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?", args.version):
@@ -74,6 +86,8 @@ def main():
         }
         if args.entry_type:
             manifest["entryType"] = args.entry_type
+        if requires:
+            manifest["requires"] = requires
         if schemas is not None:
             manifest["schemas"] = schemas
         metadata = json.dumps(manifest, allow_nan=False).encode()

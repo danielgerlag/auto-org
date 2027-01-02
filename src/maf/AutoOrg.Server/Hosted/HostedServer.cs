@@ -35,6 +35,7 @@ internal sealed class HostedServer
     /// </summary>
     public string DecisionKey { get; }
 
+    internal bool PluginsStarted { get; init; }
     public HostedOptions Options { get; }
     public IHostedAccountStore Database { get; }
     public HostedAccess Access { get; }

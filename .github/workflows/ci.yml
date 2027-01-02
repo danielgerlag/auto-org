@@ -231,6 +231,8 @@ jobs:
           mkdir -p dist-nuget
           for proj in \
             src/core/AutoOrg.Core/AutoOrg.Core.csproj \
+            src/core/AutoOrg.Plugin.Sdk/AutoOrg.Plugin.Sdk.csproj \
+            src/core/AutoOrg.Plugin.Templates/AutoOrg.Plugin.Templates.csproj \
             src/core/AutoOrg.Runtime/AutoOrg.Runtime.csproj \
             src/core/AutoOrg.Verify/AutoOrg.Verify.csproj \
             src/core/AutoOrg.Visualizer/AutoOrg.Visualizer.csproj \
@@ -261,6 +263,9 @@ jobs:
             dotnet pack "$proj" -c Release -o dist-nuget
           done
           ls -la dist-nuget
+
+      - name: Build and verify a plugin from the packed template and SDK
+        run: bash scripts/check_plugin_sdk.sh
 
       - name: Check portable server plugins
         run: python -m unittest discover -s scripts -p 'test_package_server_plugin.py' -v
