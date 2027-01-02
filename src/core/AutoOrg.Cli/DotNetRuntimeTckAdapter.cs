@@ -58,6 +58,8 @@ public partial class DotNetRuntimeTckAdapter : IRuntimeTckAdapter
                 {
                     ["runtime"] = "dotnet-maf-runtime/10.0",
                     ["protocolVersion"] = RuntimeCertificationHarness.ProtocolVersion,
+                    ["runtimeVersion"] = Environment.Version.ToString(),
+                    ["scenarioStorage"] = "memory",
                     ["capabilities"] = new JsonArray("bundle", "kernel", "hot_swap", "crash_recovery", "memory", "bindings", "crypto", "shadow", "topology", "budget", "migration", "actor_features", "ingress_inbox", "internal_delivery", "sandboxes", "runtime_events", "run_scenario", "run_model", "handoff_postgres")
                 }),
                 "run_recovery" => await RecoveryAsync(p, ct),

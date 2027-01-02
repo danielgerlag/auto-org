@@ -168,6 +168,8 @@ def handle_tck_request(
         return {
             "runtime": runtime_name,
             "protocolVersion": "4.0",
+            "runtimeVersion": sys.version.split()[0],
+            "scenarioStorage": "memory",
             "capabilities": ["bundle", "kernel", "hot_swap", "crash_recovery", "memory", "bindings", "crypto", "shadow", "topology", "budget", "migration", "actor_features", "ingress_inbox", "internal_delivery", "sandboxes", "runtime_events"]
                             + (["handoff_postgres"] if handoff_postgres else [])
                             + (["run_scenario"] if engine_factory is not None else [])

@@ -191,6 +191,25 @@ public sealed class StdioRuntimeTckAdapter : IRuntimeTckAdapter
         }
     }
 
+    public (double CpuMs, long PeakBytes)? Resources()
+    {
+        try
+        {
+            _proc.Refresh();
+            return (_proc.TotalProcessorTime.TotalMilliseconds, _proc.PeakWorkingSet64);
+        }
+        catch (Exception ex) when (ex is InvalidOperationException or NotSupportedException or System.ComponentModel.Win32Exception)
+        {
+            return null;
+        }
+    }
+
+    public async Task InterruptAsync()
+    {
+        await StopAsync().ConfigureAwait(false);
+        if (!_proc.HasExited) throw new InvalidOperationException("Worker did not stop.");
+    }
+
     internal async Task<string> StopAsync()
     {
         try
@@ -522,6 +541,11 @@ public static partial class RuntimeCertificationHarness
     public static async Task<(string Runtime, HashSet<string> Capabilities)> HelloAsync(IRuntimeTckAdapter adapter, CancellationToken ct)
     {
         var hello = await adapter.InvokeAsync("hello", new JsonObject(), ct).ConfigureAwait(false);
+        return ValidateHello(hello);
+    }
+
+    public static (string Runtime, HashSet<string> Capabilities) ValidateHello(TckResponse hello)
+    {
         if (!hello.Ok) throw new InvalidOperationException($"TCK hello failed: {hello.Describe()}");
         var version = hello.Result?["protocolVersion"]?.ToString();
         if (hello.Result?["protocolVersion"] is not JsonValue v || !v.TryGetValue<string>(out var text) || text != ProtocolVersion)
