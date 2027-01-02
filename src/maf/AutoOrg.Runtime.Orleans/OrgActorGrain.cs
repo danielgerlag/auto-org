@@ -881,7 +881,8 @@ public abstract class OrgActorGrainBase(
             return;
         }
         // A dead tool or external output can only be released by an operator. Don't poll its followers every 50 ms.
-        var due = storage.State.PendingOutbox.Where(i => !i.TurnCallsTool || storage.State.HeldToolItemId is null)
+        var due = storage.State.PendingOutbox.Where(i => (!i.TurnCallsTool || storage.State.HeldToolItemId is null)
+                && (!IsExternal(i) || storage.State.HeldExternalItemId is null))
             .Min(i => i.NextAttemptAtUtc);
         if (due is null && (storage.State.HeldToolItemId is not null || storage.State.HeldExternalItemId is not null)) return;
         var wait = due - now ?? TimeSpan.Zero;

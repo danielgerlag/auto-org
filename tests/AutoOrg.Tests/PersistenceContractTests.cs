@@ -143,6 +143,41 @@ public sealed class PersistenceContractTests : IDisposable
         Assert.Equal(second.BatchId, (await store.LoadToolBatchHeadAsync(actorName, "k", Actor, second.BatchId))!.BatchId);
         await store.AcknowledgeAsync(actorName, "k", second.BatchId);
         await AssertRetryTimes(store, actorName);
+        await AssertExternalOutputHeads(store, actorName);
+    }
+
+    private static async Task AssertExternalOutputHeads(IActorStateStore store, string actorName)
+    {
+        ActorDeliveryBatch Mixed(string id) => Batch(id) with
+        {
+            Effects = [new ActorDeliveryEffect(id + "-tool", new InvokeIrreversibleToolOutbox(id, "Log", "write", new Dictionary<string, object?>())),
+                new ActorDeliveryEffect(id + "-output", new EmitMessageOutbox("External", "Changed", new()),
+                    new OrgEnvelope(id + "-env", "c", "Counter", "External", "Changed", new Dictionary<string, object?>()))]
+        };
+        var (a, b) = (Mixed("output-a"), Mixed("output-b"));
+        const string key = "output-order";
+        await store.CommitAsync(actorName, key, State(1), a);
+        await store.CommitAsync(actorName, key, State(2), b);
+        async Task<string?> Head(string id) => (await store.LoadExternalOutputBatchHeadAsync(actorName, key, Actor, id))?.BatchId;
+        Assert.Equal(a.BatchId, await Head(a.BatchId));
+        Assert.Equal(a.BatchId, await Head(b.BatchId));
+        Assert.Null(await Head("missing"));
+        await store.RecordBatchFailureAsync(actorName, key, a.BatchId, new BatchFailure("tool failed", DateTimeOffset.UtcNow, DateTimeOffset.UtcNow.AddHours(1)));
+        Assert.Equal(a.BatchId, await Head(a.BatchId));
+        Assert.Equal(b.BatchId, await Head(b.BatchId));
+        Assert.True(await store.TryClaimBatchAsync(actorName, key, a.BatchId, "owner", TimeSpan.FromMinutes(1)));
+        Assert.True(await store.TryCheckpointBatchAsync(actorName, key, a.BatchId, "owner", 1));
+        Assert.Equal(a.BatchId, await Head(b.BatchId));
+        await store.ReleaseBatchClaimAsync(actorName, key, a.BatchId, "owner");
+        await store.RecordBatchFailureAsync(actorName, key, a.BatchId, new BatchFailure("output failed", DateTimeOffset.UtcNow, null, Effect: 1));
+        Assert.Equal(a.BatchId, await Head(b.BatchId));
+        Assert.Null(await Head(a.BatchId));
+        await store.AcknowledgeAsync(actorName, key, a.BatchId);
+        Assert.Equal(b.BatchId, await Head(b.BatchId));
+        Assert.True(await store.TryClaimBatchAsync(actorName, key, b.BatchId, "owner", TimeSpan.FromMinutes(1)));
+        Assert.True(await store.TryCheckpointBatchAsync(actorName, key, b.BatchId, "owner", 2));
+        Assert.Equal(b.BatchId, await Head(b.BatchId));
+        await store.AcknowledgeAsync(actorName, key, b.BatchId);
     }
 
     /// <summary>The next attempt's time is stored with the batch, so recovery on any replica waits for it.</summary>

@@ -239,7 +239,12 @@ public interface IActorStateStore
     {
         var requested = pending.FirstOrDefault(b => b.BatchId == batchId && !b.Dead);
         if (requested is null || !requested.HasPendingExternalOutput()) return requested;
-        return pending.FirstOrDefault(b => b.OrdersExternalOutput()) ?? requested;
+        foreach (var batch in pending)
+        {
+            if (batch.BatchId == batchId) break;
+            if (batch.OrdersExternalOutput()) return batch;
+        }
+        return requested;
     }
 
     /// <summary>

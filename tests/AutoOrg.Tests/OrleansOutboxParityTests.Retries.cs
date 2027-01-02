@@ -24,8 +24,13 @@ public sealed partial class OrleansOutboxParityTests
     {
         private readonly DateTimeOffset _start = DateTimeOffset.UtcNow;
         private long _elapsed;
+        public int Reads;
         public TimeSpan Elapsed { get => TimeSpan.FromTicks(Interlocked.Read(ref _elapsed)); set => Interlocked.Exchange(ref _elapsed, value.Ticks); }
-        public override DateTimeOffset GetUtcNow() => _start + Elapsed;
+        public override DateTimeOffset GetUtcNow()
+        {
+            Interlocked.Increment(ref Reads);
+            return _start + Elapsed;
+        }
         public void MoveTo(DateTimeOffset time) => Elapsed = time - _start;
     }
 
@@ -35,6 +40,8 @@ public sealed partial class OrleansOutboxParityTests
         private readonly ConcurrentDictionary<string, string> _states = new();
         public Func<Task>? NextWrite { get; set; }
         public Exception? WriteError { get; set; }
+
+        public void Seed(GrainId grainId, OrleansActorRecord state) => _states[$"orgActor/{grainId}"] = JsonSerializer.Serialize(state);
 
         public Task ReadStateAsync<T>(string stateName, GrainId grainId, IGrainState<T> grainState)
         {
@@ -340,6 +347,36 @@ public sealed partial class OrleansOutboxParityTests
         Assert.Equal(["first", "second", "third"], seen.ToArray());
         Assert.Equal(["first", "first", "second", "third"], broker.Keys.ToArray());
         Assert.Equal(broker.Ids.ElementAt(0), broker.Ids.ElementAt(1));
+    }
+
+    [Fact]
+    public async Task ADeadExternalOutputDoesNotPollAnOverdueFollower()
+    {
+        var clock = new Clock();
+        var storage = new CopyingStorage();
+        await using var silo = await FlowSilo.StartAsync(null, storage, clock);
+        var grain = silo.Grain("Desk", "K");
+        var held = Guid.NewGuid();
+        PendingOutboxItemDto Item(string id, Guid itemId) => new()
+        {
+            Kind = "emit", TargetOrTool = "External", OpOrMsgType = "Done", ArgsJson = new() { ["id"] = "\"K\"" },
+            TurnEnvelopeId = id, CorrelationId = id, ItemId = itemId
+        };
+        var follower = Item("follower", Guid.NewGuid());
+        follower.NextAttemptAtUtc = clock.GetUtcNow().AddMinutes(-1);
+        storage.Seed(grain.GetGrainId(), new OrleansActorRecord
+        {
+            Initialized = true, FieldsJson = new() { ["sent"] = "0", ["expired"] = "false" },
+            HeldExternalItemId = held, DeadOutbox = [Item("head", held)], PendingOutbox = [follower]
+        });
+        await Assert.ThrowsAsync<OutboxWaitingException>(() => grain.FlushPendingOutboxAsync());
+        var reads = Volatile.Read(ref clock.Reads);
+        await Task.Delay(350);
+        Assert.InRange(Volatile.Read(ref clock.Reads) - reads, 0, 2);
+        Assert.Equal(follower.ItemId, Assert.Single((await grain.InspectStateAsync()).PendingOutbox).ItemId);
+        Assert.Equal(OutboxItemChange.Done, (await grain.ReleaseDeadToolHoldAsync(held)).Change);
+        await grain.FlushPendingOutboxAsync();
+        Assert.Single(silo.Engine.GetExternalOutputs());
     }
 
     /// <summary>Receivers of outputs must recognize repeated messages anyway, so no one has to confirm a late one.</summary>

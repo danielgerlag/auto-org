@@ -792,20 +792,46 @@ public sealed class PostgresActorStateStore : IActorStateStore
     public async Task<ActorDeliveryBatch?> LoadExternalOutputBatchHeadAsync(
         string actorName, string key, ActorDecl actor, string batchId, CancellationToken ct = default)
     {
-        // Project the pending batches, not the actor's processed-ID history. The same snapshot decides both existence and head.
+        // Select only the requested batch or its first qualifying predecessor from one snapshot.
         await using var conn = await _db.OpenConnectionAsync(ct).ConfigureAwait(false);
         await using var cmd = new NpgsqlCommand("""
-            SELECT (payload_json->'pending_batches')::text
-            FROM autoorg_actors
-            WHERE actor_name = @a AND actor_key = @k
+            WITH pending AS (
+                SELECT b, pos,
+                       COALESCE((b->>'delivered_through')::int, 0) AS delivered,
+                       GREATEST(COALESCE((b->>'delivered_through')::int, 0),
+                                COALESCE((b->>'failed_effect')::int, 0)) AS current_index,
+                       COALESCE((b->>'dead')::boolean, false) AS dead
+                FROM autoorg_actors,
+                     jsonb_array_elements(payload_json->'pending_batches') WITH ORDINALITY AS p(b, pos)
+                WHERE actor_name = @a AND actor_key = @k
+            ), requested AS (
+                SELECT * FROM pending WHERE b->>'batch_id' = @id AND NOT dead LIMIT 1
+            ), head AS (
+                SELECT p.b, p.pos FROM pending p, requested r
+                WHERE p.pos <= r.pos
+                  AND EXISTS (
+                      SELECT 1 FROM jsonb_array_elements(p.b->'effects') WITH ORDINALITY AS e(effect, ordinal)
+                      WHERE ordinal > p.delivered
+                        AND effect->>'kind' = 'emit' AND effect->'envelope'->>'target' = 'External')
+                  AND ((p.b->'effects'->p.current_index->>'kind' = 'emit'
+                        AND p.b->'effects'->p.current_index->'envelope'->>'target' = 'External')
+                       OR (NOT p.dead AND p.b->>'first_failed_at_utc' IS NULL))
+                ORDER BY p.pos LIMIT 1
+            )
+            SELECT p.b::text FROM pending p, requested r
+            WHERE p.pos = CASE
+                WHEN EXISTS (
+                    SELECT 1 FROM jsonb_array_elements(r.b->'effects') WITH ORDINALITY AS e(effect, ordinal)
+                    WHERE ordinal > r.delivered
+                      AND effect->>'kind' = 'emit' AND effect->'envelope'->>'target' = 'External')
+                THEN COALESCE((SELECT pos FROM head), r.pos)
+                ELSE r.pos END
             """, conn);
         cmd.Parameters.AddWithValue("a", actorName);
         cmd.Parameters.AddWithValue("k", key);
+        cmd.Parameters.AddWithValue("id", batchId);
         var raw = await cmd.ExecuteScalarAsync(ct).ConfigureAwait(false) as string;
-        if (string.IsNullOrWhiteSpace(raw)) return null;
-        using var json = JsonDocument.Parse(raw);
-        var pending = json.RootElement.EnumerateArray().Select(b => ActorStateCodec.DeserializeBatch(b.GetRawText())).ToArray();
-        return IActorStateStore.FindExternalOutputBatchHead(pending, batchId);
+        return string.IsNullOrWhiteSpace(raw) ? null : ActorStateCodec.DeserializeBatch(raw);
     }
 
     public async Task<IAsyncDisposable> AcquireDistributedLockAsync(

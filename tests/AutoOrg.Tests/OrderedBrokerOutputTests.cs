@@ -21,6 +21,25 @@ public sealed class OrderedBrokerOutputTests : IDisposable
         }
         """;
 
+    private static OrgBundle MixedBundle(bool everyTurnCallsTool)
+    {
+        var source = $$"""
+            org StressOrders version "1.0"
+            msg OrderReceived(order_id: Id, seq: Int)
+            msg OrderConfirmed(order_id: Id, seq: Int, count: Int)
+            irreversible tool Log { write(n: Int) -> Str }
+            actor OrderManager[order_id: Id] {
+              state { count = 0 }
+              on m: OrderReceived from Client {
+                count = count + 1
+                if {{(everyTurnCallsTool ? "m.seq > 0" : "m.seq == 1")}} { call Log.write(m.seq) }
+                emit OrderConfirmed(m.order_id, m.seq, count) -> External
+              }
+            }
+            """;
+        return OrgBundle.Build(AorgParser.Parse(source), source, new ProofAttestation("dev_bfs", true, 1, 1, [], "test"));
+    }
+
     private readonly DirectoryInfo _directory = Directory.CreateTempSubdirectory("aorg-broker-order-");
     private readonly OrgBundle _bundle = OrgBundle.Build(AorgParser.Parse(Source), Source,
         new ProofAttestation("dev_bfs", true, 1, 1, [], "test"));
@@ -28,6 +47,16 @@ public sealed class OrderedBrokerOutputTests : IDisposable
     public void Dispose() => _directory.Delete(recursive: true);
 
     private sealed record Sent(string Key, int Seq, int Count, string Id);
+
+    private sealed class Log(Func<int, CancellationToken, Task> write) : IOrgToolAdapter
+    {
+        public string ToolName => "Log";
+        public async Task<object?> InvokeAsync(string opName, OrgCallContext ctx, IReadOnlyDictionary<string, object?> args, CancellationToken ct = default)
+        {
+            await write(Convert.ToInt32(args["n"]), ct);
+            return "ok";
+        }
+    }
 
     private sealed class Broker(string name) : IMessagingProviderFactory, IMessagingProvider
     {
@@ -72,7 +101,7 @@ public sealed class OrderedBrokerOutputTests : IDisposable
         public ValueTask DisposeAsync() => ValueTask.CompletedTask;
     }
 
-    private OrgRuntimeConfig Config(string provider) => OrgRuntimeConfig.FromParsed(OrgBindingsLoader.Parse($$"""
+    private OrgRuntimeConfig Config(string provider, OrgBundle? bundle = null) => OrgRuntimeConfig.FromParsed(OrgBindingsLoader.Parse($$"""
         [actors]
         backend = "json_dir"
         [messaging.bus]
@@ -86,14 +115,14 @@ public sealed class OrderedBrokerOutputTests : IDisposable
         connection = "bus"
         message = "OrderConfirmed"
         key = "payload.order_id"
-        """), _bundle.Spec, _directory.FullName);
+        """), (bundle ?? _bundle).Spec, _directory.FullName);
 
-    private Task<MessagingHost> Open(string provider, Broker broker, OrgRuntimeConfig config)
-        => MessagingHost.OpenAsync(_bundle.Spec, config.Messaging!,
+    private Task<MessagingHost> Open(string provider, Broker broker, OrgRuntimeConfig config, OrgBundle? bundle = null)
+        => MessagingHost.OpenAsync((bundle ?? _bundle).Spec, config.Messaging!,
             new Dictionary<string, IMessagingProviderFactory> { [provider] = broker });
 
-    private OrgFabricEngine Engine(MessagingHost host, OrgRuntimeConfig config)
-        => new(host, _bundle, ProofPolicy.DevBfs, config, [], new AutoRespondRoleTaskHandler());
+    private OrgFabricEngine Engine(MessagingHost host, OrgRuntimeConfig config, OrgBundle? bundle = null, Log? log = null)
+        => new(host, bundle ?? _bundle, ProofPolicy.DevBfs, config, log is null ? [] : [log], new AutoRespondRoleTaskHandler());
 
     private static OrgEnvelope Input(int seq, string key = "A") => new($"{key}-{seq}", $"{key}-{seq}", "Client", "OrderManager",
         "OrderReceived", new Dictionary<string, object?> { ["order_id"] = key, ["seq"] = seq });
@@ -205,5 +234,65 @@ public sealed class OrderedBrokerOutputTests : IDisposable
         Assert.Equal(2, await engine.RecoverPendingOutboxesAsync(ct));
         Assert.Equal([1, 2], broker.Confirmed.Select(s => s.Seq));
         Assert.Equal(broker.Attempts.First().Id, broker.Attempts.ElementAt(1).Id);
+    }
+
+    [Fact]
+    public async Task RecoveredToolProgressFencesAPureOutputFollowerBeforeTheBrokerConfirms()
+    {
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+        var ct = timeout.Token;
+        var bundle = MixedBundle(everyTurnCallsTool: false);
+        var config = Config("kafka", bundle);
+        var broker = new Broker("kafka") { HoldFirst = true };
+        var calls = 0;
+        var log = new Log((_, _) => Interlocked.Increment(ref calls) == 1
+            ? Task.FromException(new IOException("tool not confirmed")) : Task.CompletedTask);
+        await using var host = await Open("kafka", broker, config, bundle);
+        await using var engine = Engine(host, config, bundle, log);
+        engine.OutboxRetry = OutboxRetryTests.WithoutWaiting(3);
+        engine.InternalDelivery.AutomaticDeferredRetries = false;
+        var first = await engine.SubmitExternalWithHandoffAsync(Input(1), ct);
+        Assert.IsType<IOException>(await Record.ExceptionAsync(() => engine.DeliverPendingAsync(first, ct)));
+        var sending = engine.DeliverPendingAsync(first, ct);
+        await broker.First.Task.WaitAsync(ct);
+        try
+        {
+            var stored = (await engine.ActorStore.LoadOneAsync("OrderManager", "A", bundle.Spec.Actors[0], ct))!.PendingBatches.Single();
+            Assert.Equal(1, stored.DeliveredThrough);
+            Assert.Null(stored.FirstFailedAtUtc);
+            var second = await engine.SubmitExternalWithHandoffAsync(Input(2), ct);
+            Assert.False(await engine.DeliverPendingAsync(second, ct));
+            Assert.Equal([1], broker.Attempts.Select(s => s.Seq));
+        }
+        finally { broker.Release.TrySetResult(); }
+        Assert.True(await sending);
+        Assert.Equal(1, await engine.RecoverPendingOutboxesAsync(ct));
+        Assert.Equal([1, 2], broker.Confirmed.Select(s => s.Seq));
+        Assert.Equal(2, calls);
+    }
+
+    [Fact]
+    public async Task AFailedToolBatchDoesNotChooseALaterToolBatchAsItsOutputHead()
+    {
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+        var ct = timeout.Token;
+        var bundle = MixedBundle(everyTurnCallsTool: true);
+        var config = Config("amqp", bundle);
+        var broker = new Broker("amqp");
+        var calls = 0;
+        var log = new Log((_, _) => Interlocked.Increment(ref calls) == 1
+            ? Task.FromException(new IOException("tool not confirmed")) : Task.CompletedTask);
+        await using var host = await Open("amqp", broker, config, bundle);
+        await using var engine = Engine(host, config, bundle, log);
+        engine.OutboxRetry = OutboxRetryTests.WithoutWaiting(3);
+        engine.InternalDelivery.AutomaticDeferredRetries = false;
+        var first = await engine.SubmitExternalWithHandoffAsync(Input(1), ct);
+        Assert.IsType<IOException>(await Record.ExceptionAsync(() => engine.DeliverPendingAsync(first, ct)));
+        var second = await engine.SubmitExternalWithHandoffAsync(Input(2), ct);
+        Assert.False(await engine.DeliverPendingAsync(second, ct));
+        Assert.True(await engine.DeliverPendingAsync(first, ct));
+        Assert.True(await engine.DeliverPendingAsync(second, ct));
+        Assert.Equal([1, 2], broker.Confirmed.Select(s => s.Seq));
+        Assert.Equal(3, calls);
     }
 }

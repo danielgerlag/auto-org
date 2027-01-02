@@ -64,9 +64,15 @@ public sealed class OutboxDispatcher
     /// Dispatches the batch's effects from index <paramref name="start"/>. <paramref name="onDelivered"/> receives the index
     /// after each finished effect, so the caller knows where to resume when a later effect throws.
     /// </summary>
-    public async Task DispatchAsync(
+    public Task DispatchAsync(
         ActorDecl actor, string key, ActorDeliveryBatch batch, IOutboxHost host,
         int start = 0, Action<int>? onDelivered = null, CancellationToken ct = default)
+        => DispatchCoreAsync(actor, key, batch, host, start, onDelivered, ct);
+
+    /// <summary>Stops before an effect when its caller no longer owns the batch. Returns false in that case.</summary>
+    internal async Task<bool> DispatchCoreAsync(
+        ActorDecl actor, string key, ActorDeliveryBatch batch, IOutboxHost host,
+        int start, Action<int>? onDelivered, CancellationToken ct, Func<int, Task<bool>>? beforeEffect = null)
     {
         for (var index = Math.Max(0, start); index < batch.Effects.Count; index++)
         {
@@ -74,6 +80,7 @@ public sealed class OutboxDispatcher
             var started = Stopwatch.GetTimestamp();
             try
             {
+                if (beforeEffect is not null && !await beforeEffect(index).ConfigureAwait(false)) return false;
                 await DispatchEffectAsync(actor, key, batch, delivery, host, ct).ConfigureAwait(false);
                 onDelivered?.Invoke(index + 1);
             }
@@ -84,6 +91,7 @@ public sealed class OutboxDispatcher
                     new KeyValuePair<string, object?>("effect.kind", KindName(delivery.Effect)));
             }
         }
+        return true;
     }
 
     private async Task DispatchEffectAsync(

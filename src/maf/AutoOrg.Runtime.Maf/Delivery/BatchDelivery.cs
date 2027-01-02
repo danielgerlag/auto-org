@@ -130,7 +130,16 @@ internal sealed class BatchDelivery(
             if (lease.DeferredReason is { } reason) throw new DeliveryDeferredException(reason);
             AdvanceTo(cursor);
             // Losing the lease cancels its token: the new holder owns the remaining effects and the acknowledgement.
-            await dispatcher.DispatchAsync(actor, key, batch, hostFor(context), cursor, AdvanceTo, lease.Token).ConfigureAwait(false);
+            async Task<bool> BeforeEffect(int index)
+            {
+                if (index <= batch.DeliveredThrough || batch.Effects[index].Effect is not EmitMessageOutbox { Target: "External" })
+                    return true;
+                // Publish recovered progress before an external send can wait for confirmation. A follower that commits
+                // meanwhile must see this output at the head, even when a preceding effect failed on the earlier attempt.
+                return await lease.TryCheckpointAsync(index).ConfigureAwait(false);
+            }
+            if (!await dispatcher.DispatchCoreAsync(actor, key, batch, hostFor(context), cursor, AdvanceTo, lease.Token, BeforeEffect).ConfigureAwait(false))
+                return null;
             await ReplayAsync(batch, context, cursor - batch.Effects.Count, AdvanceTo, lease.Token).ConfigureAwait(false);
             if (!await lease.TryAcknowledgeAsync().ConfigureAwait(false)) return null;
             flow.MarkAcknowledged(RetryKey(actor, key, batch));
