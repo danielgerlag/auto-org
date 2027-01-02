@@ -30,7 +30,7 @@ internal static class CompareCommand
         public string[] ReplayArgs { get; set; } = [];
     }
 
-    internal static async Task<int> RunAsync(string[] args, TextWriter stdout, TextWriter stderr, CancellationToken ct, bool verbose = false)
+    internal static async Task<int> RunAsync(string[] args, TextWriter stdout, TextWriter stderr, CancellationToken ct, bool verbose = false, EvidenceRun? run = null)
     {
         var json = args.Contains("--json");
         if (args.Count(a => a == "--json") > 1) throw new ArgumentException(Usage);
@@ -89,6 +89,7 @@ internal static class CompareCommand
             "--seed", seed.ToString(CultureInfo.InvariantCulture), replay.HasValue ? "--case" : "--count",
             (replay ?? result.Completed).ToString(CultureInfo.InvariantCulture),
             "--timeout-ms", ((int)timeout.TotalMilliseconds).ToString(CultureInfo.InvariantCulture)];
+        run?.Capture(result);
         if (json)
             stdout.WriteLine(JsonSerializer.Serialize(result, new JsonSerializerOptions(JsonSerializerDefaults.Web)));
         else

@@ -37,7 +37,7 @@ internal static class ModelCommand
         return ids.Length == attempt ? null : "Unexpected operation IDs";
     }
 
-    internal static async Task<int> RunAsync(string[] args, TextWriter stdout, CancellationToken ct, bool verbose = false)
+    internal static async Task<int> RunAsync(string[] args, TextWriter stdout, CancellationToken ct, bool verbose = false, EvidenceRun? run = null)
     {
         var options = new Dictionary<string, string>();
         for (int i = 0; i < args.Length; i++)
@@ -104,6 +104,7 @@ internal static class ModelCommand
                 completed, profiles, current = current == null ? null : new { current.Model, current.Actions },
                 coverage = new { required = Coverage(required), passed = Coverage(required.Take(completed)) },
                 evidence, error, counterexample = path };
+            run?.Capture(report);
             stdout.WriteLine(options.ContainsKey("--json") ? JsonSerializer.Serialize(report, Json)
                 : $"{model} on {runtime}: {status} ({completed}/{required.Length} histories, depth {depth})"
                 + (model == "all" ? string.Concat(profiles.Select(p => $"\n  {p.model} {p.completed}/{p.required}")) : "")

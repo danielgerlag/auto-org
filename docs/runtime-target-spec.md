@@ -742,3 +742,27 @@ Suite replay runs the first failing suite and remains partial. A failed
 Only selectors are read. Executables, expected values and paths from reports
 are never used to launch processes. Files must be JSON objects of at most
 16 MiB. Run provider profiles explicitly to repeat destructive fault tests.
+
+### Portable evidence bundles
+
+Add `--report-dir ROOT` to certification, model, comparison or takeover runs.
+Each invocation creates a new `run-*` directory with an atomic
+[manifest](evidence.schema.json). An interrupted writer leaves an incomplete
+manifest. Keep the directory together when moving or uploading it. The
+manifest links to the native result, per-check details, and any original,
+reduced or model counterexample inputs. Comparison rows count attempted
+cases. The requested limit is separate. Set GITHUB_SHA in CI to record the
+checkout revision. Keep provider evidence private.
+
+For a release gate, install Python jsonschema and run the following on a
+trusted build with a fresh root. Require both commands to succeed.
+
+```sh
+aorg certify --profile durable --builtin dotnet --report-dir release-evidence
+python scripts/check_evidence.py --profile durable release-evidence/run-*/manifest.json
+```
+
+The policy checks IDs independently of the report for portable, durable,
+interoperable and distributed profiles. Partial runs, missing files, failed
+checks, unknown versions and interrupted runs cannot pass. The gate assumes
+trusted provenance. Keep credentials out of input files and command arguments.
