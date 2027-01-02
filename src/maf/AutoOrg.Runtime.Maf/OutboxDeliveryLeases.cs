@@ -158,6 +158,12 @@ internal sealed class OutboxDeliveryLeases(
         public Task<bool> TryCheckpointAsync(int cursor)
             => _leases._store.TryCheckpointBatchAsync(_actorName, _key, Batch.BatchId, _leases._owner, cursor, Token);
 
+        public Task<ActorDeliveryBatch?> LoadExternalHeadAsync(ActorDecl actor)
+            => _leases._store.LoadExternalOutputBatchHeadAsync(_actorName, _key, actor, Batch.BatchId, Token);
+
+        public Task? LocalHead(string batchId)
+            => _leases._deliveringBatches.TryGetValue(LocalId(_actorName, _key, batchId), out var running) ? running.Task : null;
+
         public Task<ActorDeliveryBatch?> RecordFailureAsync(BatchFailure failure)
             => _leases._store.RecordClaimedBatchFailureAsync(
                 _actorName, _key, Batch.BatchId, _leases._owner, failure, CancellationToken.None);

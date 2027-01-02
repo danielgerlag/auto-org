@@ -58,6 +58,27 @@ public sealed class OrderedBrokerOutputTests : IDisposable
         }
     }
 
+    private sealed class PausedHeadStore(IActorStateStore inner) : ForwardingActorStateStore(inner)
+    {
+        public string? BatchId { get; set; }
+        public TaskCompletionSource Read { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        public TaskCompletionSource Release { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        private int _reads;
+
+        public override async Task<ActorDeliveryBatch?> LoadExternalOutputBatchHeadAsync(
+            string actorName, string key, ActorDecl actor, string batchId, CancellationToken ct = default)
+        {
+            if (batchId == BatchId && Interlocked.Increment(ref _reads) == 1)
+            {
+                var stale = await base.LoadPendingBatchAsync(actorName, key, actor, batchId, ct);
+                Read.TrySetResult();
+                await Release.Task.WaitAsync(ct);
+                return stale;
+            }
+            return await base.LoadExternalOutputBatchHeadAsync(actorName, key, actor, batchId, ct);
+        }
+    }
+
     private sealed class Broker(string name) : IMessagingProviderFactory, IMessagingProvider
     {
         public string Provider => name;
@@ -121,8 +142,8 @@ public sealed class OrderedBrokerOutputTests : IDisposable
         => MessagingHost.OpenAsync((bundle ?? _bundle).Spec, config.Messaging!,
             new Dictionary<string, IMessagingProviderFactory> { [provider] = broker });
 
-    private OrgFabricEngine Engine(MessagingHost host, OrgRuntimeConfig config, OrgBundle? bundle = null, Log? log = null)
-        => new(host, bundle ?? _bundle, ProofPolicy.DevBfs, config, log is null ? [] : [log], new AutoRespondRoleTaskHandler());
+    private OrgFabricEngine Engine(MessagingHost host, OrgRuntimeConfig config, OrgBundle? bundle = null, Log? log = null, IActorStateStore? store = null)
+        => new(host, bundle ?? _bundle, ProofPolicy.DevBfs, config, log is null ? [] : [log], new AutoRespondRoleTaskHandler(), actorStateStore: store);
 
     private static OrgEnvelope Input(int seq, string key = "A") => new($"{key}-{seq}", $"{key}-{seq}", "Client", "OrderManager",
         "OrderReceived", new Dictionary<string, object?> { ["order_id"] = key, ["seq"] = seq });
@@ -295,6 +316,42 @@ public sealed class OrderedBrokerOutputTests : IDisposable
         finally { broker.Release.TrySetResult(); }
         Assert.True(await firstDelivery);
         Assert.True(await secondDelivery);
+        Assert.Equal([1, 2], broker.Confirmed.Select(s => s.Seq));
+    }
+
+    [Fact]
+    public async Task FollowerRechecksTheHeadAfterAStaleAdmissionWhileTheEarlierSendIsInFlight()
+    {
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+        var ct = timeout.Token;
+        var bundle = MixedBundle(everyTurnCallsTool: false);
+        var config = Config("kafka", bundle);
+        var broker = new Broker("kafka") { HoldFirst = true };
+        var calls = 0;
+        var log = new Log((_, _) => Interlocked.Increment(ref calls) == 1
+            ? Task.FromException(new IOException("tool not confirmed")) : Task.CompletedTask);
+        var store = new PausedHeadStore(new JsonDirActorStateStore(Path.Combine(_directory.FullName, "actors")));
+        await using var host = await Open("kafka", broker, config, bundle);
+        await using var engine = Engine(host, config, bundle, log, store);
+        engine.OutboxRetry = OutboxRetryTests.WithoutWaiting(3);
+        engine.InternalDelivery.AutomaticDeferredRetries = false;
+        var first = await engine.SubmitExternalWithHandoffAsync(Input(1), ct);
+        Assert.IsType<IOException>(await Record.ExceptionAsync(() => engine.DeliverPendingAsync(first, ct)));
+        var second = await engine.SubmitExternalWithHandoffAsync(Input(2), ct);
+        store.BatchId = Assert.Single(second.Pending).Batch.BatchId;
+        var follower = engine.DeliverPendingAsync(second, ct);
+        await store.Read.Task.WaitAsync(ct);
+        var firstRetry = engine.DeliverPendingAsync(first, ct);
+        await broker.First.Task.WaitAsync(ct);
+        try
+        {
+            store.Release.TrySetResult();
+            Assert.False(await follower);
+            Assert.Equal([1], broker.Attempts.Select(s => s.Seq));
+        }
+        finally { broker.Release.TrySetResult(); }
+        Assert.True(await firstRetry);
+        Assert.True(await engine.DeliverPendingAsync(second, ct));
         Assert.Equal([1, 2], broker.Confirmed.Select(s => s.Seq));
     }
 

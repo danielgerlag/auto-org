@@ -164,7 +164,7 @@ public sealed class PersistenceContractTests : IDisposable
         Assert.Null(await Head("missing"));
         await store.RecordBatchFailureAsync(actorName, key, a.BatchId, new BatchFailure("tool failed", DateTimeOffset.UtcNow, DateTimeOffset.UtcNow.AddHours(1)));
         Assert.Equal(a.BatchId, await Head(a.BatchId));
-        Assert.Equal(b.BatchId, await Head(b.BatchId));
+        Assert.Equal(a.BatchId, await Head(b.BatchId));
         Assert.True(await store.TryClaimBatchAsync(actorName, key, a.BatchId, "owner", TimeSpan.FromMinutes(1)));
         Assert.True(await store.TryCheckpointBatchAsync(actorName, key, a.BatchId, "owner", 1));
         Assert.Equal(a.BatchId, await Head(b.BatchId));

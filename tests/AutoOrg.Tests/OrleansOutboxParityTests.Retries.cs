@@ -379,6 +379,120 @@ public sealed partial class OrleansOutboxParityTests
         Assert.Single(silo.Engine.GetExternalOutputs());
     }
 
+    [Fact]
+    public async Task RequeuedToolTurnCannotMoveItsOutputAheadOfAnEarlierRetryingOutput()
+    {
+        await using var rig = await RetryRig.StartAsync();
+        var seen = new ConcurrentQueue<string>();
+        var failOutput = true;
+        rig.Silo.Engine.DeliverExternalOutput += (output, _) =>
+        {
+            if (output.CorrelationId == "A" && failOutput) throw new IOException("output not confirmed");
+            seen.Enqueue(output.CorrelationId);
+            return Task.CompletedTask;
+        };
+        Task Commit(string type, string id) => rig.Desk.CommitEnvelopeAsync(new OrleansEnvelopeDto
+        {
+            EnvelopeId = id, CorrelationId = id, Sender = "Client", Target = "Desk", MsgType = type,
+            PayloadJson = new() { ["id"] = "\"K\"" }
+        });
+        await Commit("Done", "A");
+        await rig.FlushAsync();
+        var a = (await rig.Desk.InspectStateAsync()).PendingOutbox.Single();
+        Assert.Equal(1, a.ExternalOutputOrder);
+        rig.Silo.Ledger.During = _ => throw Http(HttpStatusCode.BadRequest);
+        await Commit("Work", "B");
+        await rig.FlushAsync();
+        var parked = await rig.Desk.InspectStateAsync();
+        var b = parked.DeadOutbox.Single(i => i.Kind == "emit");
+        Assert.Equal(2, b.ExternalOutputOrder);
+        Assert.NotNull(parked.HeldToolItemId);
+        rig.Silo.Ledger.During = _ => Task.CompletedTask;
+        Assert.Equal(OutboxItemChange.Done, (await rig.Desk.RequeueDeadOutboxAsync(parked.HeldToolItemId!.Value)).Change);
+        await rig.FlushAsync();
+        Assert.Empty(seen);
+        Assert.Equal(["K first", "K first", "K second"], rig.Silo.Ledger.Calls);
+        failOutput = false;
+        rig.Clock.MoveTo(a.NextAttemptAtUtc!.Value);
+        await rig.DrainAsync();
+        Assert.Equal(["A", "B"], seen.ToArray());
+    }
+
+    [Fact]
+    public async Task LegacyExternalItemsKeepTheirOrderWhenAToolTurnIsRequeued()
+    {
+        var clock = new Clock();
+        var storage = new CopyingStorage();
+        await using var silo = await FlowSilo.StartAsync(null, storage, clock);
+        var grain = silo.Grain("Desk", "K");
+        var a = new PendingOutboxItemDto
+        {
+            Kind = "emit", TargetOrTool = "External", OpOrMsgType = "Done", IdempotencyKey = "a-output",
+            ArgsJson = new() { ["id"] = "\"K\"" }, TurnEnvelopeId = "A", CorrelationId = "A", ItemId = Guid.NewGuid(),
+            FirstFailedAtUtc = clock.GetUtcNow(), Attempts = 1, NextAttemptAtUtc = clock.GetUtcNow().AddHours(1)
+        };
+        var tool = new PendingOutboxItemDto
+        {
+            Kind = "irreversible_tool", TargetOrTool = "Ledger", OpOrMsgType = "charge", IdempotencyKey = "b-tool",
+            ArgsJson = new() { ["id"] = "\"K\"", ["step"] = "\"first\"" }, TurnEnvelopeId = "B", CorrelationId = "B",
+            ItemId = Guid.NewGuid(), TurnCallsTool = true, FirstFailedAtUtc = clock.GetUtcNow(), Attempts = 1
+        };
+        var b = new PendingOutboxItemDto
+        {
+            Kind = "emit", TargetOrTool = "External", OpOrMsgType = "Done", IdempotencyKey = "b-output",
+            ArgsJson = new() { ["id"] = "\"K\"" }, TurnEnvelopeId = "B", CorrelationId = "B", ItemId = Guid.NewGuid(), TurnCallsTool = true
+        };
+        storage.Seed(grain.GetGrainId(), new OrleansActorRecord
+        {
+            Initialized = true, FieldsJson = new() { ["sent"] = "0", ["expired"] = "false" },
+            PendingOutbox = [a], DeadOutbox = [tool, b], HeldToolItemId = tool.ItemId
+        });
+        var state = await grain.InspectStateAsync();
+        Assert.Equal(1, state.PendingOutbox[0].ExternalOutputOrder);
+        Assert.Equal(2, state.DeadOutbox[1].ExternalOutputOrder);
+        Assert.Equal(OutboxItemChange.Done, (await grain.RequeueDeadOutboxAsync(tool.ItemId)).Change);
+        try { await grain.FlushPendingOutboxAsync(); } catch (OutboxWaitingException) { }
+        Assert.Empty(silo.Engine.GetExternalOutputs());
+        clock.MoveTo(a.NextAttemptAtUtc!.Value);
+        await grain.FlushPendingOutboxAsync();
+        Assert.Equal(["A", "B"], silo.Engine.GetExternalOutputs().Select(o => o.CorrelationId));
+    }
+
+    [Fact]
+    public async Task AnExternalHoldCannotOvertakeAConflictingReminderCancellation()
+    {
+        var clock = new Clock();
+        var storage = new CopyingStorage();
+        await using var silo = await FlowSilo.StartAsync(null, storage, clock);
+        var grain = silo.Grain("Desk", "K");
+        var output = new PendingOutboxItemDto
+        {
+            Kind = "emit", TargetOrTool = "External", OpOrMsgType = "Done", TurnEnvelopeId = "output",
+            CorrelationId = "output", ItemId = Guid.NewGuid(), ExternalOutputOrder = 1,
+            FirstFailedAtUtc = clock.GetUtcNow(), Attempts = 1
+        };
+        var register = new PendingOutboxItemDto
+        {
+            Kind = "schedule_reminder", TargetOrTool = "alarm", OpOrMsgType = "1h", TurnEnvelopeId = "output",
+            CorrelationId = "output", ItemId = Guid.NewGuid()
+        };
+        var cancel = new PendingOutboxItemDto
+        {
+            Kind = "cancel_reminder", TargetOrTool = "alarm", TurnEnvelopeId = "cancel", CorrelationId = "cancel",
+            ItemId = Guid.NewGuid(), FirstFailedAtUtc = clock.GetUtcNow(), Attempts = 1, NextAttemptAtUtc = clock.GetUtcNow().AddHours(1)
+        };
+        storage.Seed(grain.GetGrainId(), new OrleansActorRecord
+        {
+            Initialized = true, FieldsJson = new() { ["sent"] = "0", ["expired"] = "false" },
+            PendingOutbox = [cancel], DeadOutbox = [output, register], ExternalOutputOrder = 1
+        });
+        Assert.Equal(OutboxItemChange.Done, (await grain.RequeueDeadOutboxAsync(output.ItemId)).Change);
+        Assert.Equal(OutboxItemChange.WrongStatus, (await grain.StopRetryingOutboxItemAsync(output.ItemId)).Change);
+        var state = await grain.InspectStateAsync();
+        Assert.Equal([cancel.ItemId, output.ItemId, register.ItemId], state.PendingOutbox.Select(i => i.ItemId));
+        Assert.Null(state.HeldExternalItemId);
+    }
+
     /// <summary>Receivers of outputs must recognize repeated messages anyway, so no one has to confirm a late one.</summary>
     [Theory]
     [InlineData(false)]

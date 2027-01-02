@@ -815,7 +815,7 @@ public sealed class PostgresActorStateStore : IActorStateStore
                         AND effect->>'kind' = 'emit' AND effect->'envelope'->>'target' = 'External')
                   AND ((p.b->'effects'->p.current_index->>'kind' = 'emit'
                         AND p.b->'effects'->p.current_index->'envelope'->>'target' = 'External')
-                       OR (NOT p.dead AND p.b->>'first_failed_at_utc' IS NULL))
+                       OR NOT p.dead)
                 ORDER BY p.pos LIMIT 1
             )
             SELECT p.b::text FROM pending p, requested r

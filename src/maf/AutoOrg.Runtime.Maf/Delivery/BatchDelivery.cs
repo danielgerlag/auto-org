@@ -137,6 +137,7 @@ internal sealed class BatchDelivery(
 
         var batch = lease.Batch;
         var cursor = batch.DeliveredThrough;
+        var earlierOutput = lease.EarlierExternalOutput;
         // Runs before each effect up to the one that failed: repeating the earlier ones can outlast the window.
         DateTimeOffset? FailingSince() => cursor <= Math.Max(batch.DeliveredThrough, batch.FailedEffect) ? batch.FirstFailedAtUtc : null;
         void AdvanceTo(int next)
@@ -157,11 +158,15 @@ internal sealed class BatchDelivery(
             // Losing the lease cancels its token: the new holder owns the remaining effects and the acknowledgement.
             async Task<bool> BeforeEffect(int index)
             {
-                if (index <= batch.DeliveredThrough || batch.Effects[index].Effect is not EmitMessageOutbox { Target: "External" })
-                    return true;
-                // Publish recovered progress before an external send can wait for confirmation. A follower that commits
-                // meanwhile must see this output at the head, even when a preceding effect failed on the earlier attempt.
-                return await lease.TryCheckpointAsync(index).ConfigureAwait(false);
+                if (batch.Effects[index].Effect is not EmitMessageOutbox { Target: "External" }) return true;
+                if (index > batch.DeliveredThrough && !await lease.TryCheckpointAsync(index).ConfigureAwait(false)) return false;
+                // Re-read the head under the still-held batch lease immediately before sending. A preceding live turn
+                // keeps its output place even while a tool retries; its acknowledgement is the only way to pass it.
+                var head = await lease.LoadExternalHeadAsync(actor).ConfigureAwait(false);
+                if (head is null) return false;
+                if (head.BatchId == batch.BatchId) return true;
+                earlierOutput = lease.LocalHead(head.BatchId);
+                throw new DeliveryDeferredException("earlier_external_output_batch");
             }
             if (!await dispatcher.DispatchCoreAsync(actor, key, batch, hostFor(context), cursor, AdvanceTo, lease.Token, BeforeEffect).ConfigureAwait(false))
                 return null;
@@ -176,7 +181,7 @@ internal sealed class BatchDelivery(
             flow.RecordDeferred(ex.Reason);
             events.RecordFlight(batch.CorrelationId, $"{actor.Name}[{key}]", "OUTBOX_DEFERRED",
                 $"batch={batch.BatchId} delivered_through={cursor} reason={ex.Reason}");
-            return new(batch with { DeliveredThrough = cursor }, true, lease.EarlierExternalOutput);
+            return new(batch with { DeliveredThrough = cursor }, true, earlierOutput);
         }
         catch (OperationCanceledException) when (lease.Lost && !ct.IsCancellationRequested)
         {

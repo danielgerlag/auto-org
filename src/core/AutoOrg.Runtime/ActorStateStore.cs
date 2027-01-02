@@ -48,9 +48,9 @@ public sealed record ActorDeliveryBatch(
 
     public bool HasPendingExternalOutput() => Effects.Skip(DeliveredThrough).Any(e => e.Effect is EmitMessageOutbox { Target: "External" });
 
-    /// <summary>An output at the head, or a turn that can still reach its output without first recovering another failure.</summary>
+    /// <summary>A live turn with an output still owns its place, including while an earlier effect retries; a dead turn only holds at its external effect.</summary>
     public bool OrdersExternalOutput() => HasPendingExternalOutput()
-        && (CurrentEffect is EmitMessageOutbox { Target: "External" } || (!Dead && FirstFailedAtUtc is null));
+        && (!Dead || CurrentEffect is EmitMessageOutbox { Target: "External" });
 
     public bool IsDue(DateTimeOffset now) => !Dead && (NextAttemptAtUtc is not { } next || next <= now);
 
