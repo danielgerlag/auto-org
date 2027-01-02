@@ -194,6 +194,8 @@ a duplicate even if a different package ID or different capitalization is used.
 You can install dependencies in any order. Run `plugin verify --all` after
 installation to check for missing dependencies and cycles before startup.
 
+See [plugin troubleshooting](#troubleshoot-a-server-plugin) if installation, verification or startup fails.
+
 ### Building a minimal server
 
 Provider projects are build inputs for the bundled ZIPs. The server loads their
@@ -346,6 +348,8 @@ typed registrars and conformance checks.
 Use a matching server SDK version. The registration assembly shares the
 runtime's domain types, so test compatibility before upgrading.
 
+For a [worked model plugin example](/sdk/server-plugins#package-a-model-provider), build the GitHub Copilot factory and verify it on a minimal server.
+
 For model-only plugins, `--entry-type` can name a public `IOrgModelDriverFactory`.
 A factory may also implement `IModelAuthenticationProvider` for configuration
 validation, `ISandboxCredentialProvider` for sandbox credentials, or
@@ -467,6 +471,40 @@ COPY --from=install --chown=0:0 /tmp/plugins /opt/auto-org/plugins
 ENV AORG_PLUGIN_DIR=/opt/auto-org/plugins
 ```
 :::
+
+### Troubleshoot a server plugin
+
+Run these checks with the same server binary and plugin directory as the
+service. Set `AORG_PLUGIN_DIR` to the parent of the installed package
+directories. A shell export only affects processes started from that shell.
+
+```sh
+aorg-server --version
+aorg-server plugin list --bundled
+aorg-server plugin list --plugin-dir "$AORG_PLUGIN_DIR"
+```
+
+The lists show package IDs, versions and metadata. Check both lists before
+installing a replacement. Once you trust every package in the directory, run
+`aorg-server plugin verify --all --plugin-dir "$AORG_PLUGIN_DIR"`. This executes
+registration code for the entire catalog, including packages your current
+bindings leave unused.
+
+| Symptom | What to check |
+| --- | --- |
+| `Plugin archive SHA-256 mismatch` | Stop the install. Match the exact ZIP filename and version to a trusted release checksum. Download the archive again if needed. Never substitute the digest of a suspect download. |
+| `already installed`, `Duplicate plugin id` or an export `conflicts between` packages | Each ID and export needs one owner. Changing the package ID alone cannot fix an export collision. Use the bundled provider or prepare a clean directory with one compatible package per export. |
+| `Invalid or incompatible plugin manifest` or an unknown `requires` field | Check the server version and rebuild against matching runtime packages. The loader expects schema 2 and contract 1. Upgrade older servers before installing packages with dependency declarations. |
+| `requires missing export` | Install the package that owns the named capability. Check the exact spelling and case of the dependency, then verify again. |
+| `Plugin dependency cycle blocks` | Inspect the listed manifests' `requires` entries. Follow the links between packages and remove the circular requirement in the source packaging configuration. Rebuild the affected packages. |
+| `Unexpected plugin exports` | Compare the registrations in the entry type with every `--export` flag, including case. For a model factory, the export is `model:` followed by its `Name`. |
+| Verification passes but a hosted model form is missing | Check that the factory implements `IModelKeyConnectionProvider` and that the administrator allows its export. Setting `AORG_HOSTED_PLUGIN_EXPORTS` replaces the defaults. Restart the service after changing its environment. |
+| Verification passes but the provider fails at startup | Verification skips resource startup and live connections. Check the binding's provider name, credentials and service connectivity. Inspect the first startup error before changing retry settings. |
+
+For an upgrade, keep the old directory intact. Verify the replacement
+directory with the target server, restart with the new directory and exercise
+a real binding. If it fails, switch back to the previous server and plugin
+directory together. See [installation and rollback](#install-and-check-the-result).
 
 ## Running broker bindings
 
