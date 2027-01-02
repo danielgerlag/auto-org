@@ -11,6 +11,8 @@ import base64
 from collections import deque
 from contextlib import AbstractContextManager, contextmanager, nullcontext
 from datetime import datetime, timezone
+import gzip
+import io
 import json
 import os
 from pathlib import Path
@@ -22,6 +24,7 @@ import tempfile
 import threading
 import time
 from typing import Any, Callable, Iterable, Iterator
+import zlib
 
 from .bindings import SandboxBindingEntry, SandboxProfileEntry, SandboxSeedFileEntry, SectionReader, resolve_path
 from .file_store import FileStore
@@ -136,6 +139,96 @@ def export_tar_gz_cmd(workdir: str) -> str:
         f'tar -czf "$_tmp" -C {shlex.quote(workdir)} . && '
         'base64 "$_tmp" | tr -d "\\n"'
     )
+
+
+_TAR_BLOCK = 512
+_MAX_PAX_HEADER_BYTES = 1024 * 1024
+
+
+def _tar_octal(field: bytes) -> int:
+    """Return -1 for anything but a plain octal field."""
+    match = re.match(rb" *([0-7]+)(?:[ \0]|$)", field)
+    return int(match.group(1), 8) if match else -1
+
+
+def _tar_pax_path(records: bytes) -> bytes | None:
+    """Read `path` from `"length key=value\\n"` records; raise ValueError when malformed or resizing the entry."""
+    path = None
+    while records:
+        match = re.match(rb"([0-9]{1,9}) ", records)
+        length = int(match.group(1)) if match else 0
+        if not match or length <= match.end() or length > len(records) or records[length - 1] != 0x0A:
+            raise ValueError("malformed pax record")
+        key, sep, value = records[match.end():length - 1].partition(b"=")
+        records = records[length:]
+        if not key or not sep or key == b"size" or key.startswith(b"GNU.sparse."):
+            raise ValueError("unsupported pax record")
+        if key == b"path":
+            path = value
+    return path
+
+
+def strip_archive_root_entry(data: bytes) -> bytes:
+    """Drop the leading `./` entry that `tar -c .` writes for the workspace root.
+
+    Extracting that entry makes `tar` reset the root's mtime and mode, which fails when the root belongs to another
+    user, as a Kubernetes emptyDir with an `fsGroup` does. Every other entry is copied unchanged. Archives without
+    that entry, and archives that cannot be read, are returned as they are so `tar` reports any damage.
+    """
+    if len(data) < 18 or data[:2] != b"\x1f\x8b":
+        return data
+    try:
+        with gzip.GzipFile(fileobj=io.BytesIO(data), mode="rb") as source:
+            global_headers = b""
+            saw_entry_header = False
+            pax_path = None
+            while True:
+                header = source.read(_TAR_BLOCK)
+                if len(header) < _TAR_BLOCK:
+                    return data
+                if _tar_octal(header[148:156]) != sum(header[:148]) + 8 * 32 + sum(header[156:]):
+                    return data
+                size = _tar_octal(header[124:136])
+                kind = header[156:157]
+                if kind in (b"g", b"x"):
+                    if size < 0 or size > _MAX_PAX_HEADER_BYTES or (kind == b"g" and saw_entry_header):
+                        return data
+                    padded = -(-size // _TAR_BLOCK) * _TAR_BLOCK
+                    body = source.read(padded)
+                    if len(body) < padded:
+                        return data
+                    path = _tar_pax_path(body[:size])
+                    if kind == b"g":
+                        if path is not None:
+                            return data
+                        global_headers += header + body
+                    else:
+                        saw_entry_header = True
+                        if path is not None:
+                            pax_path = path
+                    continue
+
+                if kind != b"5" or size != 0:
+                    return data
+                name = pax_path
+                if name is None:
+                    name = header[:100].split(b"\0", 1)[0]
+                    # Only POSIX ustar keeps a path prefix here; GNU tar uses the same bytes for timestamps.
+                    prefix = header[345:500].split(b"\0", 1)[0] if header[257:263] == b"ustar\0" else b""
+                    if prefix:
+                        name = prefix + b"/" + name
+                parts = [p for p in name.split(b"/") if p]
+                if not parts or any(p != b"." for p in parts):
+                    return data
+                break
+
+            out = io.BytesIO()
+            with gzip.GzipFile(fileobj=out, mode="wb", compresslevel=6, mtime=0) as target:
+                target.write(global_headers)
+                shutil.copyfileobj(source, target, 1024 * 1024)
+            return out.getvalue()
+    except (OSError, EOFError, ValueError, zlib.error):
+        return data
 
 
 def error_detail(res: SandboxExecResult) -> str:
@@ -564,7 +657,7 @@ class ShellSandbox(SandboxBase):
         return parse_export_result(self.exec(export_tar_gz_cmd(self.workdir)))
 
     def import_workspace_tar_gz(self, data: bytes) -> None:
-        res = self.exec(f"{decode_cmd(data)} | tar -xzf - -C {shlex.quote(self.workdir)}")
+        res = self.exec(f"{decode_cmd(strip_archive_root_entry(data))} | tar -xzf - -C {shlex.quote(self.workdir)}")
         if res.exit_code != 0 or res.timed_out:
             raise SandboxError("PROVIDER_ERROR", f"Import failed: {error_detail(res)}")
 

@@ -1298,7 +1298,7 @@ public sealed class DockerSandboxProvider : SandboxProviderBase
         var (exitCode, _, stderr, _, timedOut) = await ExecRawAsync(
             containerName,
             ["tar", "-xzf", "-", "-C", workdir],
-            stdinBytes: tarGz.ToArray(),
+            stdinBytes: SandboxArchive.WithoutRootEntry(tarGz).ToArray(),
             timeoutSec: 120,
             ct: ct).ConfigureAwait(false);
         if (timedOut)

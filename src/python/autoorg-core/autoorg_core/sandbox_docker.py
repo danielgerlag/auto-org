@@ -43,6 +43,7 @@ from .sandbox_base import (
     revoke_quietly,
     seed_source_not_found,
     store_readonly_paths,
+    strip_archive_root_entry,
 )
 from .sandbox_proxy import resolve_effective_external_proxy_url
 
@@ -1101,7 +1102,7 @@ class DockerSandboxProvider(SandboxProviderBase):
         return res.stdout_bytes
 
     def _import_tar_gz(self, container: str, workdir: str, data: bytes) -> None:
-        res = self._docker.exec_raw(container, ["tar", "-xzf", "-", "-C", workdir], stdin_bytes=data, timeout_sec=120)
+        res = self._docker.exec_raw(container, ["tar", "-xzf", "-", "-C", workdir], stdin_bytes=strip_archive_root_entry(data), timeout_sec=120)
         if res.timed_out:
             raise SandboxError("EXEC_TIMEOUT", "tar import timed out.")
         if res.exit_code != 0:
