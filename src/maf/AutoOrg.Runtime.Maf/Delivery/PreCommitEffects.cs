@@ -15,15 +15,19 @@ internal sealed class PreCommitEffects(
     OrgEventLog events)
 {
     /// <param name="callerKey">The actor key, or null when the actor declares none.</param>
-    public Task<object?> ExecuteAsync(
+    public async Task<object?> ExecuteAsync(
         BundleVersion version, string correlationId, string actorName, string? callerKey, PreCommitEffect effect, CancellationToken ct)
-        => effect switch
+    {
+        var result = await (effect switch
         {
             EvalJudgeEffect judge => EvaluateJudgeAsync(version, correlationId, actorName, judge, ct),
             InvokePreCommitToolEffect call => InvokeToolAsync(version, correlationId, actorName, callerKey, call, ct),
             InvokeExternFnEffect call => InvokeExternAsync(correlationId, actorName, call, ct),
             _ => throw new NotSupportedException($"Unknown pre-commit effect: {effect}")
-        };
+        }).ConfigureAwait(false);
+        ct.ThrowIfCancellationRequested();
+        return result;
+    }
 
     private async Task<object?> EvaluateJudgeAsync(
         BundleVersion version, string corrId, string actorName, EvalJudgeEffect effect, CancellationToken ct)

@@ -228,8 +228,11 @@ spelling of an enum member and a nonblank string for each `Id`. Only an
 optional `Int` return type allows an extern to return null.
 
 Await `DisposeAsync()` when the engine is no longer needed. Repeated calls
-share the same shutdown task. Submitting after disposal raises
-`ObjectDisposedException`.
+share the same shutdown task. New submissions are rejected with
+`ObjectDisposedException` naming `OrgFabricEngine` once shutdown starts.
+The engine waits up to five seconds for active deliveries to finish; if any
+remain, it cancels them. An adapter that ignores cancellation can keep its
+call in flight, but that delivery cannot continue after it returns.
 
 ### Customize a single agent (`RegisterExternalAgent`)
 
