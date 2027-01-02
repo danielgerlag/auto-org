@@ -8,6 +8,7 @@ import unittest
 from unittest.mock import patch
 
 import compare_runtime as comparison
+import runtime_campaign as campaign
 
 
 class RecoveryTests(unittest.TestCase):
@@ -45,6 +46,17 @@ class RecoveryTests(unittest.TestCase):
             report = {}
             self.assertFalse(comparison.recovery(42, [2], Path(tmp), report))
             self.assertEqual(report["difference"]["field"], "keys")
+            self.assertTrue(report["reproduced"])
+            corpus = Path(tmp) / "corpus"
+            corpus.mkdir()
+            case = (Path(tmp) / "reduced.json").read_text()
+            for name in ("first", "duplicate"):
+                (corpus / f"{name}.json").write_text(case)
+            with self.assertRaisesRegex(ValueError, "Recovery regression"):
+                comparison.regressions(corpus)
+            with patch.object(comparison, "probe", side_effect=lambda cases: [comparison.python_rows(c) for c in cases]) as fixed:
+                comparison.regressions(corpus)
+                fixed.assert_called_once()
             self.assertIn("--case 2", report["replay"])
             self.assertLess((Path(tmp) / "reduced.json").stat().st_size, (Path(tmp) / "input.json").stat().st_size)
 
@@ -78,6 +90,22 @@ class RecoveryTests(unittest.TestCase):
             self.assertTrue((root / "mismatch/reduced/inputs.json").exists())
 
 
+class CampaignTests(unittest.TestCase):
+    def test_missing_evidence_and_timeout_never_pass(self):
+        for mode in ("missing", "timeout"):
+            with tempfile.TemporaryDirectory() as root, patch.object(campaign.signal, "signal"), \
+                    patch.object(campaign.subprocess, "check_output", return_value="rev"), \
+                    patch.object(campaign.subprocess, "Popen") as start, patch.object(campaign.os, "killpg") as stop:
+                dest = Path(root) / "results"
+                child = start.return_value
+                child.wait.side_effect = [subprocess.TimeoutExpired("test", 1), 0] if mode == "timeout" else [0]
+                with patch.object(sys, "argv", ["campaign", "--seeds", "2,2,42", "--report-dir", str(dest)]):
+                    self.assertEqual(campaign.main(), 2)
+                self.assertEqual(json.loads((dest/"campaign.json").read_text())["status"], "incomplete")
+                start.assert_called_once()
+                self.assertEqual(stop.called, mode == "timeout")
+
+
 class CompareJsonTests(unittest.TestCase):
     def invoke(self, args, code):
         proc = subprocess.run(["dotnet", "run", "--no-build", "--project", "src/core/AutoOrg.Cli", "--",
@@ -107,7 +135,13 @@ class CompareJsonTests(unittest.TestCase):
             data = self.invoke(base + [peer + fault, *options], 1)
             self.assertEqual((data["status"], data["completed"]), ("incomplete", 0))
             self.assertTrue(data["error"])
-        data = self.invoke(base + [peer + "mutate"], 1)
+        with tempfile.TemporaryDirectory() as folder:
+            data = self.invoke(base + [peer + "mutate", "--report-dir", folder], 1)
+            manifest, = Path(folder).glob("run-*/manifest.json")
+            bundle = json.loads(manifest.read_text())
+            self.assertEqual(bundle["status"], "mismatch")
+            self.assertIn("reduced/inputs.json", bundle["files"])
+            self.assertTrue(data["reproduced"])
         self.assertEqual(data["status"], "mismatch", data)
         self.assertIn("callerPrincipal", data["difference"]["field"])
         for key in ("originalPath", "reducedPath"):

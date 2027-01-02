@@ -284,7 +284,9 @@ class ReminderStore:
 class InMemoryReminderStore(ReminderStore):
     safety_reconcile_sec: float | None = None  # local instant push; zero background polling!
 
-    def __init__(self, clock: Callable[[], float] | None = None) -> None:
+    def __init__(self, clock: Callable[[], float] | None = None, *,
+                 schedule_id: Callable[[], str] | None = None) -> None:
+        self._schedule_id = schedule_id or (lambda: uuid.uuid4().hex[:8])
         self._clock = clock or time.time
         self._lock = threading.Lock()
         self._entries: dict[tuple[str, str, str], dict[str, Any]] = {}
@@ -302,7 +304,7 @@ class InMemoryReminderStore(ReminderStore):
                 "key": key,
                 "name": reminder_name,
                 "corr_id": correlation_id,
-                "sched_id": uuid.uuid4().hex[:8],
+                "sched_id": self._schedule_id(),
                 "next_due": due_at,
                 "period": period,
                 "seq": 0,

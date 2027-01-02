@@ -232,6 +232,15 @@ public sealed class RuntimeComparisonTests
             Assert.Contains("EFFECT_VIOLATION", overlap[5]!["observations"]!.ToJsonString());
             Assert.DoesNotContain("OUTBOX_IRREVERSIBLE_CALL", Events(overlap[5]));
             Assert.Equal(["AGENT_EMIT", "DELIVERY_MAX_HOPS_EXCEEDED", "AGENT_RUN"], Events(hops[0])[^3..]);
+            foreach (var (index, family) in new[] { (128,"RecoveryDuplicate"), (129,"OverlapDuplicate"),
+                         (130,"ApprovalDuplicate"), (131,"ReminderUpgrade") })
+            {
+                Assert.Equal(family, ComparisonCase.Generate(42, index).Family);
+                var trace = await Run(index);
+                Assert.DoesNotContain(trace[^2]!["observations"]!.AsArray(), o => o!["kind"]!.ToString() == "commit");
+                if (index == 131)
+                    Assert.Contains(trace[^3]!["observations"]!.AsArray(), o => o!["kind"]!.ToString() == "commit");
+            }
             var capped = ComparisonCase.Generate(42, 72);
             capped.Inputs["models"]!["local"] = new JsonArray(new JsonObject { ["inputTokens"] = 250001 });
             var cappedRequest = capped.Request(dir.FullName, capped.Manifest());

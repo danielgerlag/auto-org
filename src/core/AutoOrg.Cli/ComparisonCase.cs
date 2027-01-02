@@ -9,6 +9,7 @@ namespace AutoOrg.Cli;
 internal sealed record ComparisonCase(string Source, string Bindings, JsonObject Inputs,
     IReadOnlyDictionary<string, string>? Sidecars = null, IReadOnlyDictionary<int, int>? AtomicRanges = null)
 {
+    internal const string Generator = "aorg.workflows.v2";
     internal string Family { get; init; } = "Actor";
     internal JsonArray Steps => Inputs["steps"]!.AsArray();
 
@@ -63,6 +64,7 @@ internal sealed record ComparisonCase(string Source, string Bindings, JsonObject
         }
         T Pick<T>(params T[] values) => values[Next(values.Length)];
         // Keep the original actor corpus and its published counterexamples replayable.
+        if (index >= 128 && index % 16 < 4) return AdvancedScenarios.Mixed(index % 16, Next);
         if (index >= 40 && AdvancedScenarios.Generate(index % 16, Next) is { } advanced) return advanced;
         var pool = ActorProgramPool.Statements(Next(3) == 0, true);
         var statements = Enumerable.Range(0, 1 + Next(5)).Select(_ => pool[Next(pool.Count)]).ToList();

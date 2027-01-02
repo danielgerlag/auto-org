@@ -1,0 +1,74 @@
+{
+  "entry": {
+    "schema_version": 1,
+    "actor_name": "Desk",
+    "key": "A",
+    "pending_batches": [
+      {
+        "batch_id": "batch",
+        "input_envelope_id": "input",
+        "correlation_id": "C",
+        "created_at_utc": "2026-01-01T07:51:46+00:00",
+        "law_sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "memory_groups": [],
+        "approval_fields": {},
+        "effects": [
+          {
+            "kind": "invoke_tool",
+            "tool_name": "Bank",
+            "op_name": "pay",
+            "args": {
+              "n": 0
+            },
+            "effect_id": "effect-0",
+            "idempotency_key": "42-4-0"
+          },
+          {
+            "kind": "invoke_tool",
+            "tool_name": "Bank",
+            "op_name": "pay",
+            "args": {
+              "n": 1
+            },
+            "effect_id": "effect-1",
+            "idempotency_key": "42-4-1"
+          },
+          {
+            "kind": "invoke_tool",
+            "tool_name": "Bank",
+            "op_name": "pay",
+            "args": {
+              "n": 2
+            },
+            "effect_id": "effect-2",
+            "idempotency_key": "42-4-2"
+          }
+        ],
+        "replay_envelopes": []
+      }
+    ],
+    "state": {
+      "fields": {},
+      "set_fields": [],
+      "processed_ids": [
+        "input"
+      ],
+      "stashed_envelopes": []
+    }
+  },
+  "steps": [
+    {
+      "effect": 0,
+      "unsent": true,
+      "dead": false,
+      "at": "2026-01-01T07:51:49+00:00"
+    },
+    {
+      "effect": 1,
+      "unsent": false,
+      "dead": true,
+      "at": "2026-01-01T07:52:58+00:00",
+      "checkpoint": 1
+    }
+  ]
+}
