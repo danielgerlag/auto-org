@@ -105,7 +105,7 @@ RULES = (
       "scripts/publish-aws-templates.sh", "scripts/test_publish_aws_templates.py"), {"aws_templates"}),
     (("infra/scale-test/*",), {"dotnet", "python", "persistence"}),
     (("infra/*",), {"dotnet", "binaries"}),
-    (("scripts/verify_orleans.sh",), {"orleans"}),
+    (("scripts/verify_orleans.sh", "scripts/verify_orleans_failover.py", "tests/OrleansFailover/*"), {"orleans"}),
     (("scripts/*verify_persistence.py", "scripts/verify_memory_interop.*",
       "scripts/verify_inbox_interop.*"),
      {"persistence"}),

@@ -493,6 +493,12 @@ python scripts/test_orleans_certification_faults.py -v
 
 The integration tests retain routing, fan-in, numeric rollback, interleaved turns, timers, mixed actor/agent cycles, role-task recovery, workspace locks, concurrent drains and dead-letter requeue cases. The Python tests rebuild the server in a disposable checkout with one source change at a time (hop limit, blocked router, retry cutoff, reentrant deduplication, outbox wake-up, tool ordering, requeue confirmation or limited attempts) and check the complete CLI report against a clean baseline. None contributes to the portable adapter score.
 
+#### Abrupt owner loss with durable Redis storage
+
+Run `bash scripts/verify_orleans.sh` with Docker, Python 3.11+ and .NET 10. The provider job runs this integration profile separately from the loopback certification score. To run only the crash test, point `AUTOORG_ORLEANS_REDIS` at a disposable local Redis instance and run `python3 scripts/verify_orleans_failover.py --report-dir /tmp/new-failover-run` with a new output directory.
+
+The first silo persists a payment with a lost response and a pending notification, a claimed role response and a one-minute actor reminder. The test starts a second silo, waits for both members to be active, then kills the original process. The supervisor observes the retry, notification, decision delivery and tick before inspecting any grain on the survivor. It allows 210 seconds for membership convergence and reminder delivery. The CI artifact contains both logs, tool attempts, execution keys and state snapshots. The receiver is a local idempotent test double. The two-node membership configuration uses a single death vote for this disposable test only.
+
 ### Python runtimes (3-line adapter)
 
 Any Python target implementing the `autoorg-core` engine interfaces (including scripted model drivers, stores and clock injection) can use the `aorg-tck/3.0` stdio adapter by passing its engine constructor to `run_stdio_tck_adapter`:
