@@ -1089,7 +1089,8 @@ public static class OrgBindingsLoader
                     "reminders_container", "inbox_container", "disable_ssl_verify"],
                 _ => null // Plugin backends own their option bags.
             };
-            if (actorKeys is not null) AllowKeys(section, raw, actorKeys);
+            if (actorKeys is not null)
+                AllowKeys(section, raw, actorKeys, allowUnknown: value?.Trim().ToLowerInvariant() is "postgres" or "azure_table" or "cosmos");
         }
         else if (section == "threads")
         {
@@ -1121,12 +1122,28 @@ public static class OrgBindingsLoader
         }
     }
 
-    private static void AllowKeys(string section, Dictionary<string, string> raw, string[] keys, string[]? groups = null)
+    private static void AllowKeys(string section, Dictionary<string, string> raw, string[] keys, string[]? groups = null, bool allowUnknown = false)
     {
         foreach (var key in raw.Keys)
             if (!keys.Contains(key, StringComparer.Ordinal)
-                && !(groups?.Any(group => key.StartsWith(group, StringComparison.Ordinal) && key.Length > group.Length) ?? false))
+                && !(groups?.Any(group => key.StartsWith(group, StringComparison.Ordinal) && key.Length > group.Length) ?? false)
+                && (!allowUnknown || keys.Any(known => IsLikelyTypo(key, known))))
                 throw new OrgBindingsValidationException($"Unknown key '{key}' in [{section}]. Expected one of: {string.Join(", ", keys.Concat(groups?.Select(g => g + "<name>") ?? []))}.");
+    }
+
+    private static bool IsLikelyTypo(string key, string known)
+    {
+        if (Math.Abs(key.Length - known.Length) > 1) return false;
+        if (key.Length == known.Length)
+        {
+            var different = Enumerable.Range(0, key.Length).Where(i => key[i] != known[i]).ToArray();
+            return different.Length == 1 || different.Length == 2 && different[1] == different[0] + 1
+                && key[different[0]] == known[different[1]] && key[different[1]] == known[different[0]];
+        }
+        var (shorter, longer) = key.Length < known.Length ? (key, known) : (known, key);
+        var i = 0;
+        while (i < shorter.Length && shorter[i] == longer[i]) i++;
+        return shorter.AsSpan(i).SequenceEqual(longer.AsSpan(i + 1));
     }
 
     private static readonly string[] EventKeys =

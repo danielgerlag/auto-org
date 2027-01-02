@@ -209,9 +209,13 @@ public class V1CliAndBindingsTests
             password = "test"
             password_refresh_sec = 60
             max_pool_size = 24
+            searchpath = "other"
+            custom_option = "provider option"
             """);
         Assert.Equal("db", parsed.Actors!.Options!["host"]);
         Assert.Equal("5432", parsed.Actors.Options!["port"]);
+        Assert.Equal("other", parsed.Actors.Options!["searchpath"]);
+        Assert.Equal("provider option", parsed.Actors.Options!["custom_option"]);
 
         var path = Path.Combine(Path.GetTempPath(), $"aorg-bindings-{Guid.NewGuid():N}.toml");
         try
