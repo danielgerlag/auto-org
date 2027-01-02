@@ -554,6 +554,11 @@ jobs:
           cd dist-release
           sha256sum aorg-* | sort -k2 > SHA256SUMS.txt
 
+      - name: Attach CloudFormation templates
+        run: |
+          cp infra/aws/ecs/aorg-ecs.yaml dist-release/aorg-ecs.yaml
+          cp infra/aws/ec2/aorg-ec2.yaml dist-release/aorg-ec2.yaml
+
       - name: Upload combined release binaries artifact
         uses: actions/upload-artifact@v4
         with:
@@ -587,20 +592,6 @@ jobs:
           name: agent-marketplace-${{ steps.ver.outputs.tag }}
           path: dist-agents/marketplace.tar.gz
           if-no-files-found: error
-
-  # The default GITHUB_TOKEN suppresses release events, so call the publisher explicitly.
-  publish-aws-templates:
-    needs: publish-github-release
-    if: ${{ github.event_name != 'workflow_dispatch' || !inputs.dry_run }}
-    permissions:
-      contents: read
-      id-token: write
-      packages: read
-    uses: ./.github/workflows/publish-aws-templates.yml
-    with:
-      tag: ${{ needs.publish-github-release.outputs.tag }}
-    secrets:
-      AWS_ROLE_ARN: ${{ secrets.AWS_ROLE_ARN }}
 
   publish-agent-plugins:
     needs: publish-github-release

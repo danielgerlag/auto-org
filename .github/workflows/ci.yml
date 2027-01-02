@@ -24,7 +24,7 @@ jobs:
       python: ${{ steps.scope.outputs.python }}
       snippets: ${{ steps.scope.outputs.snippets }}
       binaries: ${{ steps.scope.outputs.binaries }}
-      aws_templates: ${{ steps.scope.outputs.aws_templates }}
+      release_workflow: ${{ steps.scope.outputs.release_workflow }}
       tlaps: ${{ steps.scope.outputs.tlaps }}
       desktop: ${{ steps.scope.outputs.desktop }}
       desktop_safeguards: ${{ steps.scope.outputs.desktop_safeguards }}
@@ -51,9 +51,9 @@ jobs:
             python scripts/ci_scope.py --all
           fi
 
-  aws-template-workflows:
+  release-workflow:
     needs: changes
-    if: needs.changes.outputs.aws_templates == 'true'
+    if: needs.changes.outputs.release_workflow == 'true'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -62,8 +62,8 @@ jobs:
           python-version: "3.12"
       - name: Install workflow test dependency
         run: python -m pip install PyYAML==6.0.3
-      - name: Test AWS template release wiring and publishing
-        run: python -m unittest discover -s scripts -p 'test_publish_aws_templates.py' -v
+      - name: Test release workflow wiring
+        run: python -m unittest discover -s scripts -p 'test_release_workflow.py' -v
 
   helm-chart:
     needs: changes
@@ -755,7 +755,7 @@ jobs:
       - python-langgraph
       - documentation-snippets
       - build-binaries
-      - aws-template-workflows
+      - release-workflow
       - tlaps-proofs
       - desktop-apps
       - desktop-safeguards

@@ -1,6 +1,6 @@
 ---
 title: Deploying to AWS
-description: aorg deploy aws CLI, CloudFormation Launch Stack for ECS Fargate + RDS PostgreSQL 16 or EC2, and Amazon Bedrock task-role access.
+description: aorg deploy aws CLI, CloudFormation templates for ECS Fargate + RDS PostgreSQL 16 or EC2, and Amazon Bedrock task-role access.
 ---
 
 # Deploying `auto-org` to AWS
@@ -11,7 +11,7 @@ Reference CloudFormation templates and scripts for `ghcr.io/danielgerlag/aorg-se
 
 ## Quick start with `aorg deploy aws`
 
-`aorg deploy aws` uses the AWS SDK for .NET credential chain (`--profile`, `--region`, or env vars) with no `aws` CLI shell-out and no local Docker build:
+`aorg deploy aws` uses the AWS SDK for .NET credential chain (`--profile`, `--region`, or env vars) with no `aws` CLI shell-out and no local Docker build. Each CLI version deploys the ECS and EC2 CloudFormation templates embedded in that binary, so the stack matches the CLI you ran:
 
 ```bash
 aorg deploy aws --region us-west-2 --dry-run
@@ -25,18 +25,43 @@ aorg undeploy aws --region us-west-2
 - When `--allowed-cidr` is omitted on create, the CLI detects your public IPv4 `/32`. Behind a VPN or rotating NAT, pass `--allowed-cidr` explicitly.
 - Rotate a Bedrock API key by re-running with `--bedrock-api-key <new-key>`; the CLI bumps `BedrockApiKeyRevision` so ECS rolls tasks automatically.
 
-## One-click CloudFormation Launch Stack
+## Deploy with the AWS CLI
 
-Publish templates to S3 first if hosting your own copy (`AWS_REGION=us-west-2 scripts/publish-aws-templates.sh`).
-The `Publish AWS templates` workflow refreshes `latest` when either template changes on `main`. GitHub releases also publish versioned templates (for example `aws/ecs/v0.1.0/aorg-ecs.yaml`) after checking that the release's server image exists. To backfill a version without changing `latest`, manually run the workflow with its existing Git tag. A non-dry-run manual release also requires an existing Git tag; push the tag first so the server image workflow builds it.
+Use `aws cloudformation deploy` when you want the AWS CLI and a template file from this repository or from a GitHub release. `AllowedCidr` is required. Pass `--capabilities CAPABILITY_IAM` because the templates create IAM roles.
 
-**ECS Fargate + ALB + RDS PostgreSQL 16**
+From a clone of this repository:
 
-[![Launch Stack](https://s3.amazonaws.com/cloudformation-examples/cloudformation-launch-stack.png)](https://console.aws.amazon.com/cloudformation/home?region=us-west-2#/stacks/quickcreate?templateURL=https%3A%2F%2Fauto-org-templates.s3.us-west-2.amazonaws.com%2Faws%2Fecs%2Flatest%2Faorg-ecs.yaml&stackName=auto-org)
+```bash
+# ECS Fargate + ALB + RDS PostgreSQL 16
+aws cloudformation deploy \
+  --region us-west-2 \
+  --stack-name auto-org \
+  --template-file infra/aws/ecs/aorg-ecs.yaml \
+  --capabilities CAPABILITY_IAM \
+  --parameter-overrides AllowedCidr=203.0.113.4/32
 
-**Single EC2 instance + Docker Compose**
+# Single EC2 instance + Docker Compose
+aws cloudformation deploy \
+  --region us-west-2 \
+  --stack-name auto-org-ec2 \
+  --template-file infra/aws/ec2/aorg-ec2.yaml \
+  --capabilities CAPABILITY_IAM \
+  --parameter-overrides AllowedCidr=203.0.113.4/32
+```
 
-[![Launch Stack](https://s3.amazonaws.com/cloudformation-examples/cloudformation-launch-stack.png)](https://console.aws.amazon.com/cloudformation/home?region=us-west-2#/stacks/quickcreate?templateURL=https%3A%2F%2Fauto-org-templates.s3.us-west-2.amazonaws.com%2Faws%2Fec2%2Flatest%2Faorg-ec2.yaml&stackName=auto-org-ec2)
+GitHub releases also attach `aorg-ecs.yaml` and `aorg-ec2.yaml` for that version. Download those files and pass them as `--template-file` so the stack matches the release. Pin `ImageUri` to the same tag when you want the server image from that release:
+
+```bash
+gh release download vX.Y.Z --pattern 'aorg-ecs.yaml' --pattern 'aorg-ec2.yaml'
+aws cloudformation deploy \
+  --region us-west-2 \
+  --stack-name auto-org \
+  --template-file aorg-ecs.yaml \
+  --capabilities CAPABILITY_IAM \
+  --parameter-overrides AllowedCidr=203.0.113.4/32 ImageUri=ghcr.io/danielgerlag/aorg-server:vX.Y.Z
+```
+
+`infra/aws/ecs/deploy.sh` and `infra/aws/ec2/deploy.sh` wrap the same templates for local ECR images. Prefer `aorg deploy aws` unless you need the AWS CLI path.
 
 | Parameter | Default | Notes |
 | :--- | :--- | :--- |
@@ -71,5 +96,5 @@ The `Publish AWS templates` workflow refreshes `latest` when either template cha
 - **No RDS Proxy:** Actor locking uses session-level `pg_advisory_lock` and the registry uses `LISTEN/NOTIFY`. Connect directly to RDS.
 - **No shell in container:** The `aorg-server` image is chiseled (no `/bin/sh`), so ECS Exec and shell-based container health checks do not apply; the ALB health check hits `GET /healthz` directly.
 - **Bedrock Anthropic models:** Require submitting the AWS Bedrock Anthropic use-case form in your account before they answer.
-- **Plaintext ALB default:** The quick-create ALB serves HTTP unless you pass an ACM `CertificateArn`. For production, attach TLS and restrict `AllowedCidr`.
+- **Plaintext ALB default:** The default ALB serves HTTP unless you pass an ACM `CertificateArn`. For production, attach TLS and restrict `AllowedCidr`.
 - **EKS & shared config:** For EKS, use the [Kubernetes Helm chart](./deploy-kubernetes.md). See [No-Code Server Reference](/server) for ingress HMAC signing and approval authentication.

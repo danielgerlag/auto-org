@@ -10,10 +10,6 @@ public static class AwsDeploy
 {
     public const string DefaultImage = "ghcr.io/danielgerlag/aorg-server:latest";
     public const string DefaultStack = "auto-org";
-    public const string PublishedEcsTemplateUrl =
-        "https://auto-org-templates.s3.us-west-2.amazonaws.com/aws/ecs/latest/aorg-ecs.yaml";
-    public const string PublishedEc2TemplateUrl =
-        "https://auto-org-templates.s3.us-west-2.amazonaws.com/aws/ec2/latest/aorg-ec2.yaml";
     public const int TemplateBodyLimit = 51200;
 
     public static readonly string[] SecretSuffixes = ["db", "admin-api-key", "cluster-secret", "azure-client-secret", "bedrock-api-key", "sandbox-api-key", "orleans-conn", "redis-auth"];
