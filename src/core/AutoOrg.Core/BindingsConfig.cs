@@ -2277,9 +2277,15 @@ public static class OrgBindingsLoader
             else if (c == quote)
             {
                 if (!multiline) quote = '\0';
-                else if (i + 2 < value.Length && value[i + 1] == quote && value[i + 2] == quote)
+                else
                 {
-                    result.Append(c).Append(c).Append(c); i += 2; quote = '\0'; multiline = false; continue;
+                    var end = i;
+                    while (end < value.Length && value[end] == quote) end++;
+                    if (end - i >= 3)
+                    {
+                        result.Append(value.AsSpan(i, end - i));
+                        i = end - 1; quote = '\0'; multiline = false; continue;
+                    }
                 }
             }
             result.Append(c);

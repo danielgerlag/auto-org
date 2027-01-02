@@ -309,6 +309,17 @@ public class V1CliAndBindingsTests
         Assert.Equal(["first\nsecond"], events.Events["changed"].Source.Args!.Select(a => a.Replace("\r\n", "\n")));
     }
 
+    [Fact]
+    public void BindingsLoader_PreservesHashAndQuoteInMultilineArrayStrings()
+    {
+        var parsed = OrgBindingsLoader.Parse("[tools.Job]\nbackend = \"cli\"\ncommand = \"echo\"\nargs = [\n" +
+            "\"\"\"first#inside\nends with quote\"\"\"\",\n\"second#still\", # an actual comment\n" +
+            "'''literal#inside\nends with quote'''',\n\"last\"\n]");
+
+        Assert.Equal(["first#inside\nends with quote\"", "second#still", "literal#inside\nends with quote'", "last"],
+            parsed.ToolBindings["Job"].Args!.Select(a => a.Replace("\r\n", "\n")));
+    }
+
     [Theory]
     [InlineData("appliance", "garbage [[[ not toml at all", "Invalid TOML at line 1")]
     [InlineData("appliance", "[actors]\nbackend = \"json_dir\"\nthis is not toml [[[[", "Invalid TOML at line 3")]
