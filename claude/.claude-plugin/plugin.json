@@ -1,7 +1,7 @@
 {
   "name": "auto-org",
   "displayName": "auto-org",
-  "version": "0.1.0-preview.13",
+  "version": "0.1.0-preview.14",
   "description": "Create, watch and steer organizations of AI agents and people whose rules are verified before anything runs.",
   "author": {
     "name": "Daniel Gerlag",

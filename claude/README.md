@@ -16,8 +16,8 @@ changes and list approvals, but only you can answer them.
 ## What it runs and sends
 
 The package contains a small launcher, not the server itself. On first start the launcher uses an installed
-`aorg-server` that is compatible with version 0.1.0-preview.13, or downloads that version from
-https://github.com/danielgerlag/auto-org/releases/download/v0.1.0-preview.13 and refuses to run it unless its SHA-256 matches the
+`aorg-server` that is compatible with version 0.1.0-preview.14, or downloads that version from
+https://github.com/danielgerlag/auto-org/releases/download/v0.1.0-preview.14 and refuses to run it unless its SHA-256 matches the
 one built into this package. Later starts use the copy already on your computer.
 
 The first download is about 80 MB. If your AI app stops waiting before it finishes, start the server again; the

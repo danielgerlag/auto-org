@@ -1,9 +1,9 @@
-version=0.1.0-preview.13
+version=0.1.0-preview.14
 command=mcp
-base_url=https://github.com/danielgerlag/auto-org/releases/download/v0.1.0-preview.13
+base_url=https://github.com/danielgerlag/auto-org/releases/download/v0.1.0-preview.14
 install_url=https://auto-org.io/installing
 support_url=https://github.com/danielgerlag/auto-org/issues
-aorg-server-osx-arm64.tar.gz=843138b0074adc31c5213f6a5d36205588ecd382af96c319a3e7e6b7940b6f66
-aorg-server-linux-arm64.tar.gz=c0acab0a54ed956b57a9e575ab774e69f403387302d1e934bfb378fa5e54093a
-aorg-server-linux-x64.tar.gz=ebb1b8803d9422853e516baafb4fe3d2628ee07867354694565a5eab6a17e4b6
-aorg-server-win-x64.zip=2e9be2c9f8d420880c133ef47dffda35fca655b9b6700a19513896bb9b6b6580
+aorg-server-osx-arm64.tar.gz=68ba0ddde53adadffcdccee3bd90bf217f633b0f897b3ddcf63fcf3cdd3aaffc
+aorg-server-linux-arm64.tar.gz=b340d60b675c902627aea3483c1309ba64ff25d9e4e88509547b9242a18cf7a1
+aorg-server-linux-x64.tar.gz=5c0bc0eaf49938a59912a1c3eccd4b66936d7674475ccfbc3c99a6baffe059e5
+aorg-server-win-x64.zip=307f1f0c2772a1b24929c1b56d9ea538e4155e76aeebd23667e81364afda630a
