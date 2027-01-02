@@ -77,6 +77,8 @@ Every host (appliance, Orleans and API mode) runs the same ingress steps and ans
 
 On `200`, `202`, `500` and `503` responses to a request that was admitted, `X-AutoOrg-Ingress-Pod` names the pod that took it.
 
+Malformed or duplicate JSON, a non-object `payload`, non-string envelope fields (`sender`, `correlationId`, `envelopeId`), and missing or invalid declared message fields return `400` with `code: "invalid_payload"` before routing or durable admission. Missing fields are errors unless declared optional (`?` or `Option<T>`); explicit `null` is accepted only for optional fields. Multipart ingress merges file parts into `payload` before checking required fields, so required `File`/`List<File>` fields can be supplied as parts and an absent `payload` in the envelope is allowed.
+
 ---
 
 ## Ingress request signing
