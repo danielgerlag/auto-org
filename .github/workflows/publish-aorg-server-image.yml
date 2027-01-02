@@ -20,7 +20,7 @@ jobs:
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
 
-      - name: Image name matches the Launch Stack / Deploy to Azure defaults
+      - name: Image name matches the AWS and Azure template defaults
         run: |
           for f in infra/aws/ecs/aorg-ecs.yaml infra/aws/ec2/aorg-ec2.yaml; do
             grep -q "Default: ${IMAGE}:latest" "$f"
@@ -43,7 +43,6 @@ jobs:
           short="$(git rev-parse --short=12 HEAD)"
           {
             echo "tags<<EOF"
-            # scripts/publish-aws-templates.sh pins versioned templates to ${IMAGE}:<tag>.
             if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
               echo "${IMAGE}:${GITHUB_REF_NAME}"
             elif [[ "${GITHUB_REF}" == refs/heads/main ]]; then

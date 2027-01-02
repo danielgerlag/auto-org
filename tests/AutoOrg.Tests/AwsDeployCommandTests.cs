@@ -382,6 +382,7 @@ public class AwsDeployCommandTests
 
         Assert.Equal(0, code);
         var text = stdout.ToString();
+        Assert.Contains("template: embedded aorg-ecs.yaml", text);
         Assert.Contains("ImageUri=" + AwsDeploy.DefaultImage, text);
         Assert.Contains("AzureClientSecret=***", text);
         Assert.DoesNotContain("super-secret", text);
