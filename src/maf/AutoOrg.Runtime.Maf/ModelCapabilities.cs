@@ -57,3 +57,19 @@ public interface IModelKeyConnectionProvider : IModelConnectionProvider
 
 public sealed record ModelKeyForm(string Label, string AgentModel, string? JudgeModel = null,
     string KeyLabel = "API key", string? Description = null, string? Button = null);
+
+/// <summary>How the host attaches the owner's key to a connection probe. Runtime settings always use api_key.</summary>
+public enum ModelKeyHeader { Bearer, ApiKey, XApiKey, SubscriptionKey }
+
+/// <summary>A required, public setting chosen from provider-declared values. Never include credentials.</summary>
+public sealed record ModelConnectionSetting(string Name, string Label, IReadOnlyList<string> Choices);
+
+/// <summary>Opt in to named key headers and provider-specific selectors on the host connection page.</summary>
+public interface IModelConfiguredConnectionProvider : IModelKeyConnectionProvider
+{
+    ModelKeyHeader KeyHeader { get; }
+    IReadOnlyList<ModelConnectionSetting> Settings { get; }
+
+    /// <summary>Build a same-origin probe using public settings. The host supplies the key after checking the address.</summary>
+    HttpRequestMessage Probe(string endpoint, IReadOnlyDictionary<string, string> settings) => Probe(endpoint, true);
+}

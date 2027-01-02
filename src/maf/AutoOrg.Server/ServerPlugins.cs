@@ -19,31 +19,6 @@ internal static class ServerPlugins
         typeof(Microsoft.Agents.AI.AIAgent).Assembly, typeof(Microsoft.Extensions.AI.IChatClient).Assembly
     ];
 
-    private static HashSet<string> Requested(OrgRuntimeConfig config)
-    {
-        // The local package provides the implicit in-memory defaults.
-        var names = new HashSet<string>(StringComparer.OrdinalIgnoreCase) { "memory:in_memory" };
-        if (config.Messaging is { } bindings)
-            foreach (var connection in bindings.Connections.Values) names.Add($"messaging:{connection.Provider}");
-        if (config.MemoryBindings is { } stores)
-            foreach (var store in stores.Values)
-                names.Add($"memory:{store.Backend}");
-        foreach (var tier in config.ModelTiers.Values)
-        {
-            names.Add($"model:{tier.Provider}");
-            if (tier.BackendProvider != null) names.Add($"model:{tier.BackendProvider}");
-        }
-        foreach (var tier in config.DecisionTiers.Values) names.Add($"model:{tier.Provider}");
-        foreach (var name in config.ProviderSettings.Keys) names.Add($"model:{name}");
-        if (config.SandboxBinding is { } sandbox)
-            names.Add($"sandbox:{sandbox.Backend}");
-        if (config.FileBinding is { } file) names.Add($"file:{file.Backend}");
-        if (config.ThreadBinding is { } thread) names.Add($"thread:{thread.Backend}");
-        if (config.ActorBinding is { } actor)
-            foreach (var kind in new[] { "actor", "reminder", "inbox", "storage" }) names.Add($"{kind}:{actor.Backend}");
-        return names;
-    }
-
     private sealed record Bundle(PluginManifest Manifest, Lazy<Assembly> Assembly);
 
     // Embedded ZIPs keep the standalone distribution self contained. Extract only selected
@@ -108,8 +83,11 @@ internal static class ServerPlugins
     });
     public static IEnumerable<IControlPlaneStorage> StorageProviders => Stores.Value.Storage.Values;
 
+    public static IControlPlaneStorage? FindStorage(string name, RuntimeProviders? scoped = null)
+        => ((scoped as ServerProviders) ?? Stores.Value).Storage.GetValueOrDefault(name);
+
     public static IControlPlaneStorage Storage(string name, RuntimeProviders? scoped = null)
-        => ((scoped as ServerProviders) ?? Stores.Value).Storage.GetValueOrDefault(name)
+        => FindStorage(name, scoped)
            ?? throw new InvalidOperationException($"Missing storage plugin '{name}'.");
 
     public static T Model<T>(string name, ServerProviders? plugins = null) where T : class
@@ -119,25 +97,27 @@ internal static class ServerPlugins
     // Null config means explicit verification of the entire catalog.
     public static ServerProviders Load(string? root, OrgRuntimeConfig? config = null, Action<string, string>? verified = null, string? orleansStorage = null)
     {
-        var requested = config is null ? null : Requested(config);
+        var requested = config is null ? null : PluginRequirements.For(config).Names;
         if (orleansStorage is not null) requested?.Add($"storage:{orleansStorage}");
         return LoadSelected(root, requested, verified);
     }
 
-    private static ServerProviders LoadSelected(string? root, ISet<string>? requested, Action<string, string>? verified)
+    internal static IReadOnlyList<PluginManifest> Catalog(string? root)
+        => root is null ? Bundled.ToArray() : [.. Bundled, .. PluginPackages.List(Path.GetFullPath(root), manifestOnly: true)];
+
+    internal static ServerProviders LoadSelected(string? root, ISet<string>? requested, Action<string, string>? verified,
+        IReadOnlyList<PluginManifest>? catalog = null, IReadOnlyList<PluginManifest>? plan = null)
     {
         var providers = new ServerProviders();
         string? id = null;
         try
         {
             var bundles = Bundles.Value.ToDictionary(b => b.Manifest.Id);
-            var packages = Bundled.ToList();
-            if (root != null)
-            {
-                root = Path.GetFullPath(root);
-                packages.AddRange(PluginPackages.List(root, manifestOnly: true));
-            }
-            var selected = PluginCatalog.Resolve(packages, requested);
+            if (root != null) root = Path.GetFullPath(root);
+            var packages = catalog ?? Catalog(root);
+            var selected = plan ?? PluginCatalog.Resolve(packages, requested);
+            foreach (var package in packages)
+                PluginDiagnostics.Record(providers, package, bundles.ContainsKey(package.Id) ? "bundled" : "installed");
             foreach (var package in selected)
             {
                 id = package.Id;
@@ -146,14 +126,18 @@ internal static class ServerPlugins
             foreach (var package in selected)
             {
                 id = package.Id;
+                var first = providers.Lifecycles.Count;
+                var start = System.Diagnostics.Stopwatch.GetTimestamp();
                 var assembly = bundles.TryGetValue(id, out var bundle)
                     ? bundle.Assembly.Value : OpenInstalled(Path.Combine(root!, id), package);
                 Register(providers, package, assembly, verified);
+                PluginDiagnostics.Registered(providers, id, first, start);
             }
             return providers;
         }
         catch (Exception ex) when (ex is not OutOfMemoryException)
         {
+            PluginDiagnostics.Failed(id ?? "catalog", "load");
             throw new OrgBindingsValidationException($"Cannot load plugin '{id}' ({root ?? "bundled"}): {ex.GetBaseException().Message}");
         }
     }
@@ -184,6 +168,10 @@ internal static class ServerPlugins
         var added = providers.Exports.Except(before).ToHashSet(StringComparer.Ordinal);
         if (!added.SetEquals(package.Exports))
             throw new InvalidDataException($"Unexpected plugin exports [{string.Join(", ", added)}].");
+        // A hosted provider must own every export receiving its database settings.
+        foreach (var storage in providers.Storage.Values)
+            if (added.Contains($"storage:{storage.Name}") && storage.Features().Hosted is not null)
+                storage.Features().RequireHosted(storage.Name, added);
         foreach (var export in added.Order(StringComparer.Ordinal)) verified?.Invoke(package.Id, export);
     }
 

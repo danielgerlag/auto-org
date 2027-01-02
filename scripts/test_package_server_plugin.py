@@ -45,6 +45,19 @@ class PluginPackagingTests(unittest.TestCase):
                 self.assertEqual("Board.Plugin", manifest["entryType"])
                 self.assertEqual({"memory:kv": {"type": "object"}}, manifest["schemas"])
 
+    def test_host_range(self):
+        with tempfile.TemporaryDirectory() as output, contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+            for lo, hi in [("1.0.0", "1.0.0+meta"), ("1.0.0", "1.0.0-beta"),
+                           ("1.0", "2.0.0"), ("1.0.0-01", "2.0.0"), ("v1.0.0", "2.0.0")]:
+                with self.subTest(lo=lo, hi=hi), self.assertRaises(SystemExit):
+                    self.package(output, "Board", "--export", "messaging:board", "--min-host-version", lo, "--max-host-version", hi)
+            self.package(output, "Board", "--export", "messaging:board",
+                         "--min-host-version", "1.0.0-preview.9", "--max-host-version", "1.0.0-preview.10")
+            with zipfile.ZipFile(Path(output) / "aorg-plugin-sample-1.2.3.zip") as archive:
+                manifest = json.loads(archive.read("plugin.json"))
+                self.assertEqual("1.0.0-preview.9", manifest["minHostVersion"])
+                self.assertEqual("1.0.0-preview.10", manifest["maxHostVersion"])
+
     def test_rejects_inconsistent_exports(self):
         with tempfile.TemporaryDirectory() as output, contextlib.redirect_stderr(io.StringIO()):
             for args in [(), ("--export", "memory:kv"), ("--entry-type", "Board"),

@@ -167,6 +167,12 @@ public sealed record OrgRuntimeConfig(
     public static OrgRuntimeConfig FromParsed(OrgBindingsConfig parsed, OrgSpec spec, string? baseDirectory)
     {
         OrgBindingsLoader.ValidateAgainstSpec(parsed, spec);
+        return FromBindings(parsed, baseDirectory);
+    }
+
+    // Package preflight needs the same provider selection without requiring an organization.
+    internal static OrgRuntimeConfig FromBindings(OrgBindingsConfig parsed, string? baseDirectory)
+    {
         return new OrgRuntimeConfig(
             ModelTiers: parsed.ModelTiers.ToDictionary(
                 kv => kv.Key,

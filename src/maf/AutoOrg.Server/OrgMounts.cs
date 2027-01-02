@@ -168,8 +168,8 @@ internal sealed class OrgMounts(
         var key = ActorStateCodec.Digest([b?.Backend.ToLowerInvariant() ?? "in_memory", baseDirectory ?? "", b?.Path ?? "", .. settings]);
         var store = _inboxStores.GetOrAdd(key, _ => new Lazy<IInboxStore>(() =>
             // Only the hosts for AI apps have readers for the feed of outputs. The desktop's store always keeps one.
-            _desktop?.Hosted is not null && b is { Backend: "postgres" }
-                ? ServerPlugins.Storage(b.Backend, options.Plugins).OrderedInbox(b.Options)
+            _hosted is not null && b is not null
+                ? StorageSelection.OpenOrderedInbox(b, options.Plugins)
                 : InboxStoreFactory.Create(b, baseDirectory, null, options.Plugins)));
         try { return store.Value; }
         catch
@@ -187,17 +187,17 @@ internal sealed class OrgMounts(
             throw new InvalidOperationException("Conservation requires a registry with conditional deletion by generation and incarnation.");
         if (!registry.SupportsAtomicConservationSave)
             throw new InvalidOperationException("Conservation requires atomic save compatibility checks on every registry write.");
-        var postgres = string.Equals(binding?.Backend, "postgres", StringComparison.OrdinalIgnoreCase);
+        var distributed = StorageSelection.ForActors(binding, options.Plugins).Features().DistributedTurns;
         if (previous is not null && (previous.ContractSha256 != bundle.ContractSha256 ||
-            (!postgres && previous.BindingsToml != bindingsToml)))
+            (!distributed && previous.BindingsToml != bindingsToml)))
             throw new DeploymentConflictException();
-        if ((router is not null || _sharedRegistry) && !postgres)
-            throw new InvalidOperationException("Conservation with rendezvous or a shared registry requires a PostgreSQL actor store with distributed turn locking.");
+        if ((router is not null || _sharedRegistry) && !distributed)
+            throw new InvalidOperationException("Conservation with rendezvous or a shared registry requires a durable actor store with distributed turn locking.");
         if (router is not null && registry is not ISharedOrgRegistryStore)
-            throw new InvalidOperationException("Rendezvous conservation requires a shared PostgreSQL registry configured on every host.");
+            throw new InvalidOperationException("Rendezvous conservation requires a shared registry configured on every host.");
         if (_sharedRegistry && _inboxEnabled && InboxStoreFactory.IsEnabled(ingressBinding, binding, null, options.Plugins) &&
-            (options.InboxStoreOverride is not null || SharedInboxStore(binding, baseBindingsDir) is not IFencedInboxStore))
-            throw new InvalidOperationException("Conservation with a shared registry requires the PostgreSQL inbox derived from the actor binding for atomic scope retirement.");
+            (options.InboxStoreOverride is not null || !StorageSelection.SupportsSharedRetirement(SharedInboxStore(binding, baseBindingsDir))))
+            throw new InvalidOperationException("Conservation with a shared registry requires a fenced inbox derived from the actor binding for atomic scope retirement.");
         RequireConservationOwner();
         return ConservationStores.ConservationStoreId(binding, bindingsToml, baseBindingsDir, initialize: previous is null, plugins: options.Plugins);
     }
@@ -292,6 +292,8 @@ internal sealed class OrgMounts(
         // The registry pins a conservation deployment to this program and actor store.
         var proofScope = _desktop?.StateScope(rec) ?? (rec.RequiresFreshState ? rec.InboxScope : null);
         var baseActorStore = _hosted?.Actors ?? ActorStateStoreFactory.Create(cfg.ActorBinding, cfg.BaseDirectory, cfg.Plugins);
+        if (rec.RequiresFreshState && StorageSelection.ForActors(cfg.ActorBinding, options.Plugins).Features().DistributedTurns)
+            StorageSelection.RequireDistributed(baseActorStore);
         var nsActorStore = new NamespacedActorStateStore(proofScope ?? rec.OrgId, baseActorStore) { Share = _hosted?.OwnerOf(rec.OrgId).Turns };
         var baseReminderStore = _hosted?.Reminders ?? ReminderStoreFactory.Create(cfg.ActorBinding, cfg.BaseDirectory, null, cfg.Plugins);
         var nsReminderStore = new NamespacedReminderStore(proofScope ?? rec.OrgId, baseReminderStore);

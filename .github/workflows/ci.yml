@@ -193,6 +193,8 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0 # Pinned previous plugin and SDK source for compatibility checks.
       - uses: actions/setup-dotnet@v4
         with:
           dotnet-version: "10.0.x"
@@ -279,6 +281,7 @@ jobs:
             src/maf/AutoOrg.Sandbox.Kubernetes/AutoOrg.Sandbox.Kubernetes.csproj \
             src/maf/AutoOrg.Telemetry.Otlp/AutoOrg.Telemetry.Otlp.csproj \
             src/core/AutoOrg.Cli/AutoOrg.Cli.csproj \
+            src/maf/AutoOrg.Plugin.Testing/AutoOrg.Plugin.Testing.csproj \
             src/maf/AutoOrg.Plugin.Abstractions/AutoOrg.Plugin.Abstractions.csproj \
             src/maf/AutoOrg.Server/AutoOrg.Server.csproj; do
             dotnet pack "$proj" -c Release -o dist-nuget
@@ -287,6 +290,9 @@ jobs:
 
       - name: Build and verify a plugin from the packed template and SDK
         run: bash scripts/check_plugin_sdk.sh
+
+      - name: Verify previous plugin binaries and compare shared APIs
+        run: bash scripts/check_plugin_compatibility.sh
 
       - name: Check portable server plugins
         run: python -m unittest discover -s scripts -p 'test_package_server_plugin.py' -v

@@ -13,14 +13,16 @@ internal sealed class HostedPluginPolicy
     private readonly HashSet<string> _memory = new(StringComparer.OrdinalIgnoreCase);
     private readonly string? _memoryRoot;
 
-    private HostedPluginPolicy(string? memoryRoot) => _memoryRoot = memoryRoot;
+    private readonly HostedStorageDefaults? _defaults;
+    private HostedPluginPolicy(string? memoryRoot, HostedStorageDefaults? defaults) => (_memoryRoot, _defaults) = (memoryRoot, defaults);
+    public HostedStorageDefaults MemoryDefaults => _defaults ?? throw new InvalidOperationException("Missing hosted memory defaults.");
     public IReadOnlySet<string> Models => _models;
 
-    public static HostedPluginPolicy Create(ServerProviders plugins, string? exports, string? memoryRoot = null)
+    public static HostedPluginPolicy Create(ServerProviders plugins, string? exports, string? memoryRoot = null, HostedStorageDefaults? defaults = null)
     {
         if (memoryRoot is not null && !Path.IsPathFullyQualified(memoryRoot))
             throw new InvalidOperationException("AORG_HOSTED_MEMORY_ROOT must be an absolute directory.");
-        var policy = new HostedPluginPolicy(memoryRoot);
+        var policy = new HostedPluginPolicy(memoryRoot, defaults ?? plugins.Storage.GetValueOrDefault(StorageSelection.Default).Features().Hosted);
         if (exports == "none") return policy;
         foreach (var export in (exports ?? Defaults).Split(',', StringSplitOptions.TrimEntries))
         {
@@ -53,14 +55,15 @@ internal sealed class HostedPluginPolicy
             throw new OrgBindingsValidationException("[memories] may only select a backend approved by the server administrator.");
     }
 
-    public MemoryBindingEntry Scope(MemoryBindingEntry binding, string scope, string name, IReadOnlyDictionary<string, string> postgres)
+    public MemoryBindingEntry Scope(MemoryBindingEntry binding, string scope, string name, IReadOnlyDictionary<string, string> settings)
     {
         CheckMemory(binding);
         // Never use a tenant string as a path or share store identifiers across owners or incarnations.
         var id = ActorStateCodec.Digest(scope, name);
         var path = _memoryRoot is null ? null : Path.Combine(_memoryRoot, id);
-        var options = binding.Backend.ToLowerInvariant() is "postgres_kv" or "postgres_log"
-            ? new Dictionary<string, string>(postgres) : new Dictionary<string, string>();
+        var owned = _defaults is not null && (binding.Backend.Equals(_defaults.KvMemory, StringComparison.OrdinalIgnoreCase)
+            || binding.Backend.Equals(_defaults.LogMemory, StringComparison.OrdinalIgnoreCase));
+        var options = owned ? new Dictionary<string, string>(settings) : new Dictionary<string, string>();
         options["scope"] = scope;
         return new MemoryBindingEntry(binding.Backend, path, Options: options)
             { StoreName = id };

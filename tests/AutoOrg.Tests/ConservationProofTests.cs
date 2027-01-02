@@ -546,7 +546,7 @@ public sealed class ConservationProofTests
             bundleJson, bindingsToml = "[actors]\nbackend = \"postgres\""
         });
         Assert.Equal(System.Net.HttpStatusCode.UnprocessableEntity, localRegistry.StatusCode);
-        Assert.Contains("shared PostgreSQL registry", await localRegistry.Content.ReadAsStringAsync());
+        Assert.Contains("shared registry", await localRegistry.Content.ReadAsStringAsync());
         Assert.Null(await registry.GetAsync("example"));
         (await http.PostAsJsonAsync("/v1/orgs/example/deploy", new { aorgSource = "org Ordinary" })).EnsureSuccessStatusCode();
         await server.App.StopAsync();

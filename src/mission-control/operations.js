@@ -1,7 +1,7 @@
 import { renderOrganizations } from './organizations.js';
 import { liveFlights, readFlights } from './evidence.js';
 import { roleTaskChanged, memoryChanges, queueChanged } from './inbox.js';
-import { button, el, metric } from './ui.js';
+import { button, el, metric, table } from './ui.js';
 
 const history = new Map();
 const number = value => Number.isFinite(value) && value >= 0 ? value : null;
@@ -362,7 +362,7 @@ export async function render(context) {
       initial && !overview && api.has('scale') ? read('Deployment', scaling(ctx)) : null,
     ]);
     if (signal.aborted) return true;
-    if (info) api.info = { ...api.info, node: info.node };
+    if (info) api.info = { ...api.info, node: info.node, plugins: info.plugins };
     host = nextHost;
     membership = nextRing;
     data = nextData;
@@ -398,6 +398,18 @@ export async function render(context) {
     } else {
       card(columns, 'members', members(ctx, health, ring, peers, self));
       card(columns, 'pressure', pressure(ctx, health));
+      if (Array.isArray(api.info.plugins) && api.info.plugins.length) {
+        card(root, 'plugins', el('section', 'card', heading('Server plugins'),
+          table(['Package', 'Source', 'State', 'Health', 'Registration', 'Startup', 'Exports', 'Dependencies'],
+            api.info.plugins.map(p => [`${p.id} ${p.version}`, p.source, p.state,
+              p.health === 'unknown' ? 'Unreported' : p.health,
+              p.state === 'inactive' ? null : `${p.registrationMs} ms`,
+              p.state === 'active' ? `${p.startupMs} ms` : null,
+              p.exports.join(', '), p.dependencies.join(', ') || null]))));
+      } else {
+        cards.get('plugins')?.remove();
+        cards.delete('plugins');
+      }
     }
     if (initial) root.append(columns);
     if (overview && data?.flights != null && (snapshot || flights.length)) {

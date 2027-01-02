@@ -97,8 +97,13 @@ public sealed class DeferredRoleTaskInbox : IRoleTaskHandler
         var binding = config.ActorBinding;
         var backend = binding?.Backend ?? "in_memory";
         IDeferredRoleTaskStore store;
-        if (string.Equals(backend, "postgres", StringComparison.OrdinalIgnoreCase))
-            store = ServerPlugins.Storage(binding!.Backend, config.Plugins).Tasks(binding.Options);
+        var storage = StorageSelection.ForActors(binding, config.Plugins);
+        var features = storage.Features();
+        if (features.DeferredTasks)
+            store = storage!.Tasks(binding!.Options)
+                ?? throw new InvalidOperationException($"Storage '{backend}' returned no deferred task store.");
+        else if (features.DistributedTurns || features.SharedRegistry)
+            throw new InvalidOperationException($"Distributed storage '{backend}' requires shared deferred tasks in deferred mode.");
         else if (string.Equals(backend, "json_dir", StringComparison.OrdinalIgnoreCase))
         {
             var path = string.IsNullOrWhiteSpace(binding?.Path) ? "data/actors" : binding!.Path;
@@ -111,7 +116,7 @@ public sealed class DeferredRoleTaskInbox : IRoleTaskHandler
         {
             store = new InMemoryDeferredRoleTaskStore();
             if (!string.Equals(backend, "in_memory", StringComparison.OrdinalIgnoreCase))
-                Console.Error.WriteLine($"[aorg-server] WARNING: deferred role task inbox is process-local for actor backend '{backend}'. Use postgres so every replica lists the same parked role tasks.");
+                Console.Error.WriteLine($"[aorg-server] WARNING: deferred role task inbox is process-local for actor backend '{backend}'. Select storage with shared deferred tasks so every replica lists the same parked role tasks.");
         }
         return new DeferredRoleTaskInbox(store, scope, idKey ?? IdKeyFrom(config.ServerBinding), roles, timeProvider);
     }

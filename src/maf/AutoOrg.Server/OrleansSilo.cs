@@ -57,8 +57,11 @@ internal static class OrleansSilo
                 });
                 switch (provider)
                 {
-                    case "postgres":
-                        var invariant = ServerPlugins.Storage(provider, plugins).RegisterAdoNetDriver();
+                    case var _ when options.OrleansStorageProvider is { } name:
+                        var storage = ServerPlugins.Storage(name, plugins);
+                        if (!storage.Features().AdoNet)
+                            throw new InvalidOperationException($"Storage '{name}' lacks an Orleans ADO.NET driver.");
+                        var invariant = storage.RegisterAdoNetDriver();
                         silo.UseAdoNetClustering(o => { o.Invariant = invariant; o.ConnectionString = options.OrleansStorageConn; });
                         silo.AddAdoNetGrainStorage("AutoOrgStore", o => { o.Invariant = invariant; o.ConnectionString = options.OrleansStorageConn; });
                         silo.UseAdoNetReminderService(o => { o.Invariant = invariant; o.ConnectionString = options.OrleansStorageConn; });

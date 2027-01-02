@@ -6,6 +6,9 @@ Use this guide when `aorg-server` loads your package. If your application
 constructs the engine itself, see [embedded .NET registration](/sdk/dotnet-extensibility#choose-how-to-register-a-provider).
 For installation errors, see [plugin troubleshooting](/server#troubleshoot-a-server-plugin).
 
+Use the [testing and compatibility guide](/sdk/plugin-testing) to declare supported host versions and run provider contracts. See [storage capabilities](/sdk/storage-plugins) and [model connections](/sdk/plugin-model-auth) for host-specific requirements.
+For deployment, [pin your packages](/sdk/plugin-lockfiles), [verify the bindings](/server#check-a-deployment-before-startup) and [monitor plugin health](/server#monitor-server-plugins).
+
 ## Start with a memory plugin
 
 Use .NET 10. From the Auto-Org checkout, generate a project using the release that matches your server. The template includes a volatile key-value store and a small executable test project.
@@ -134,3 +137,5 @@ settings. A hosted administrator must also include the export in
 `AutoOrg.Plugin.Sdk` supplies `IPlugin<TRegistrar>`, `IPluginRegistrar` and `IPluginLifecycle` transitively. It has its own package version and no AutoOrg dependencies. SDK 1.x keeps assembly version 1.0.0.0. Changes to this package need a new SDK package version. CI checks the registration signatures and builds a plugin using only the packed NuGet artifacts.
 
 The registrar interfaces reference domain types from the runtime and server packages. Match those package versions to the server and test the resulting archive with each supported release. Manifest contract version 1 describes package loading. It cannot guarantee compatibility of every domain type.
+
+For version limits, previous-release fixtures and reusable provider tests, see [Testing and compatibility](/sdk/plugin-testing).

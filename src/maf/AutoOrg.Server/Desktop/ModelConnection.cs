@@ -14,7 +14,9 @@ namespace AutoOrg.Server;
 
 /// <summary>The AI service every organization here uses unless its own bindings say otherwise. The key itself is a secret, not part of this.</summary>
 internal sealed record ModelConnection(string Kind, string Endpoint, string AgentModel, string? JudgeModel, DateTimeOffset ConnectedAt,
-    decimal? InputUsdPer1M = null, decimal? OutputUsdPer1M = null, string? ProviderLabel = null)
+    decimal? InputUsdPer1M = null, decimal? OutputUsdPer1M = null, string? ProviderLabel = null,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] IReadOnlyDictionary<string, string>? Settings = null,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)] ModelKeyHeader KeyHeader = ModelKeyHeader.Bearer)
 {
     /// <summary>The model driver behind it. The OpenRouter driver also speaks to any other OpenAI-compatible service.</summary>
     [JsonIgnore]
@@ -38,7 +40,7 @@ internal sealed record ModelConnection(string Kind, string Endpoint, string Agen
 }
 
 internal sealed record ModelConnectionRequest(string? Provider, string? Key, string? Endpoint, string? AgentModel, string? JudgeModel,
-    decimal? InputUsdPer1M, decimal? OutputUsdPer1M);
+    decimal? InputUsdPer1M, decimal? OutputUsdPer1M, IReadOnlyDictionary<string, string>? Settings = null);
 
 /// <summary>Connects an AI service: OpenRouter's sign-in, a GitHub token for Copilot, or a key for any OpenAI-compatible service.</summary>
 internal sealed class ModelConnections
@@ -65,7 +67,13 @@ internal sealed class ModelConnections
     private readonly Dictionary<string, IModelKeyConnectionProvider> _keyProviders = new(StringComparer.Ordinal);
     private readonly string? _testCopilot;
     public bool OffersOpenRouter => _openRouter is not null && _policy?.Models.Contains(OpenRouter) != false;
-    public IEnumerable<object> KeyForms => _keyProviders.Select(pair => new { provider = pair.Key, form = pair.Value.KeyForm });
+    public IEnumerable<object> KeyForms => _keyProviders.Select(pair => new
+    {
+        provider = pair.Key,
+        form = pair.Value.KeyForm,
+        settings = (pair.Value as IModelConfiguredConnectionProvider)?.Settings ?? [],
+        keyHeader = Header(pair.Value).ToString()
+    });
     private readonly OutboundHttp _outbound;
     private readonly HttpClient _http;
     private readonly AutoOrg.Plugin.Abstractions.ServerProviders? _plugins;
@@ -94,6 +102,8 @@ internal sealed class ModelConnections
             // Keep the original wire name and stored documents for existing Copilot connections.
             if (factory.Name is OpenRouter or ApiKey or Copilot)
                 throw new InvalidOperationException($"Reserved model connection name '{factory.Name}'.");
+            if (factory is IModelConfiguredConnectionProvider configured)
+                ValidateDescriptor(configured);
             _keyProviders.Add(factory.Name == "github_copilot" ? Copilot : factory.Name, factory);
         }
         Prices = new ModelPrices(() => Current, (router as IModelCatalogProvider)?.CatalogUrl(RouterOrigin), _plugins);
@@ -104,6 +114,28 @@ internal sealed class ModelConnections
     /// <summary>Why the connection doesn't work any more, when the service said so.</summary>
     public string? Problem => _store.Read<Rejection>(ProblemDocument)?.Text;
 
+    private static ModelKeyHeader Header(IModelKeyConnectionProvider? factory)
+        => (factory as IModelConfiguredConnectionProvider)?.KeyHeader ?? ModelKeyHeader.Bearer;
+
+    private static void ValidateDescriptor(IModelConfiguredConnectionProvider provider)
+    {
+        var names = new HashSet<string>(StringComparer.OrdinalIgnoreCase) { "endpoint", "base_url", "api_key" };
+        if (!Enum.IsDefined(provider.KeyHeader) || provider.Settings is null || provider.Settings.Any(field =>
+                field is null || string.IsNullOrWhiteSpace(field.Name)
+                || !System.Text.RegularExpressions.Regex.IsMatch(field.Name, @"\A[a-z][a-z0-9_]*\z")
+                || !names.Add(field.Name) || string.IsNullOrWhiteSpace(field.Label)
+                || field.Choices is not { Count: > 0 } || field.Choices.Distinct(StringComparer.Ordinal).Count() != field.Choices.Count
+                || field.Choices.Any(value => string.IsNullOrWhiteSpace(value) || value != value.Trim() || value.Any(char.IsControl))))
+            throw new InvalidOperationException($"Invalid model connection descriptor for '{provider.Name}'.");
+    }
+
+    private static bool Matches(IModelKeyConnectionProvider? factory, IReadOnlyDictionary<string, string>? settings)
+    {
+        var fields = (factory as IModelConfiguredConnectionProvider)?.Settings ?? [];
+        return (settings?.Count ?? 0) == fields.Count && fields.All(field =>
+            settings!.TryGetValue(field.Name, out var value) && field.Choices.Contains(value, StringComparer.Ordinal));
+    }
+
     // ---------------------------------------------------------------- connecting
 
     /// <summary>Starts OpenRouter's sign-in and returns the page to open. PKCE: the code it sends back is useless without the verifier kept here.</summary>
@@ -111,6 +143,7 @@ internal sealed class ModelConnections
     public string BeginOpenRouter(ModelConnectionRequest request, bool approved)
     {
         _policy?.RequireProvider("Sign-in", OpenRouter);
+        if (request.Settings is { Count: > 0 }) throw new ArgumentException("OpenRouter sign-in does not accept settings.");
         var state = Random();
         var verifier = Random();
         _store.Keep($"model-sign-in/{state}", new SignIn(verifier, Model(request.AgentModel, AgentModelDefault), Model(request.JudgeModel, JudgeModelDefault), approved), SignInLifetime);
@@ -145,6 +178,8 @@ internal sealed class ModelConnections
         var driver = request.Provider == ApiKey ? OpenRouter : factory?.Name ?? request.Provider;
         _policy?.RequireProvider("Model connection", driver ?? "");
         if (factory is null && (request.Provider != ApiKey || !OffersOpenRouter)) throw new ArgumentException("Choose an available model connection.");
+        var settings = (request.Settings?.ToDictionary(StringComparer.Ordinal) ?? new Dictionary<string, string>()).AsReadOnly();
+        if (!Matches(factory, settings)) throw new ArgumentException("Choose one listed value for each model setting.");
         var key = request.Key?.Trim() ?? "";
         SecretVault.Validate("key", key);
         if (key.Any(char.IsWhiteSpace) || key.Any(char.IsControl)) throw new ArgumentException("That doesn't look like a key: it contains spaces.");
@@ -156,7 +191,7 @@ internal sealed class ModelConnections
             _outbound.Check(new Uri(endpoint));
             next = new(request.Provider!, endpoint, Model(request.AgentModel, form.AgentModel),
                 form.JudgeModel is null ? null : Model(request.JudgeModel, form.JudgeModel), DateTimeOffset.UtcNow,
-                ProviderLabel: form.Label);
+                ProviderLabel: form.Label, Settings: settings.Count == 0 ? null : settings, KeyHeader: Header(factory));
         }
         else
         {
@@ -171,8 +206,20 @@ internal sealed class ModelConnections
                 DateTimeOffset.UtcNow, request.InputUsdPer1M, request.OutputUsdPer1M);
         }
 
-        using var probe = ServerPlugins.Model<IModelConnectionProvider>(next.Driver, _plugins).Probe(next.Endpoint, factory is not null || IsOpenRouter(next.Endpoint));
-        probe.Headers.Authorization = new AuthenticationHeaderValue("Bearer", key);
+        using var probe = factory is IModelConfiguredConnectionProvider configured
+            ? configured.Probe(next.Endpoint, settings)
+            : ServerPlugins.Model<IModelConnectionProvider>(next.Driver, _plugins).Probe(next.Endpoint, factory is not null || IsOpenRouter(next.Endpoint));
+        if (factory is IModelConfiguredConnectionProvider && (probe.RequestUri is not { IsAbsoluteUri: true } probeUri
+            || probeUri.GetLeftPart(UriPartial.Authority) != new Uri(next.Endpoint).GetLeftPart(UriPartial.Authority)))
+            throw new InvalidOperationException("The model connection probe must use its registered service address.");
+        switch (next.KeyHeader)
+        {
+            case ModelKeyHeader.Bearer: probe.Headers.Authorization = new AuthenticationHeaderValue("Bearer", key); break;
+            case ModelKeyHeader.ApiKey: probe.Headers.Add("api-key", key); break;
+            case ModelKeyHeader.XApiKey: probe.Headers.Add("x-api-key", key); break;
+            case ModelKeyHeader.SubscriptionKey: probe.Headers.Add("Ocp-Apim-Subscription-Key", key); break;
+            default: throw new InvalidOperationException("Unknown model key header.");
+        }
         try
         {
             using var reply = await _http.SendAsync(probe, ct).ConfigureAwait(false);
@@ -238,7 +285,8 @@ internal sealed class ModelConnections
         if (spec.Agents.Count + spec.Judges.Count == 0) return config;
         var current = Current;
         var available = current?.Kind is OpenRouter or ApiKey ? OffersOpenRouter
-            : current is not null && _keyProviders.ContainsKey(current.Kind);
+            : current is not null && _keyProviders.TryGetValue(current.Kind, out var factory)
+                && Header(factory) == current.KeyHeader && Matches(factory, current.Settings);
         var key = available ? _secrets.Find(SecretName) : null;
         var models = new Dictionary<string, ModelTierEntry>(config.ModelTiers, StringComparer.Ordinal);
         var judges = new Dictionary<string, DecisionTierEntry>(config.DecisionTiers, StringComparer.Ordinal);
@@ -248,7 +296,12 @@ internal sealed class ModelConnections
             judges["*"] = key is null || current!.JudgeModel is null ? new("none", Provider: UnconnectedModelDriver.Provider) : new(current.JudgeModel, Provider: current.Driver);
         var providers = new Dictionary<string, IReadOnlyDictionary<string, string>>(config.Providers, StringComparer.OrdinalIgnoreCase);
         if (key is not null && !providers.ContainsKey(current!.Driver))
-            providers[current.Driver] = new Dictionary<string, string>(StringComparer.Ordinal) { ["api_key"] = key, ["endpoint"] = current.Endpoint };
+        {
+            var section = new Dictionary<string, string>(StringComparer.Ordinal) { ["api_key"] = key, ["endpoint"] = current.Endpoint };
+            if (current.Kind is not (OpenRouter or ApiKey) && current.Settings is { } settings)
+                foreach (var pair in settings) section.Add(pair.Key, pair.Value);
+            providers[current.Driver] = section;
+        }
         return config with { ModelTiers = models, DecisionTiers = judges, Providers = providers };
     }
 

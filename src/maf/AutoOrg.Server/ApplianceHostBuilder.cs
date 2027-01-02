@@ -127,7 +127,7 @@ public static class ApplianceHostBuilder
                 DecisionTiers: new Dictionary<string, DecisionTierBinding>(StringComparer.Ordinal),
                 Providers: OrgRuntimeConfig.Section("foundry", ("endpoint", Environment.GetEnvironmentVariable("FOUNDRY_ENDPOINT") ?? "")));
 
-        var plugins = ServerPlugins.Load(options.PluginDirectory, config, orleansStorage: options.ClusterMode.Equals("orleans", StringComparison.OrdinalIgnoreCase) ? options.EffectiveOrleansProvider : null);
+        var plugins = ServerPlugins.Load(options.PluginDirectory, config, orleansStorage: options.ClusterMode.Equals("orleans", StringComparison.OrdinalIgnoreCase) ? options.OrleansStorageProvider : null);
         options.ConfigurePlugins?.Invoke(plugins);
         options = options with { Plugins = plugins };
         await lifetime.StartAsync(plugins, ct).ConfigureAwait(false);
@@ -488,11 +488,13 @@ public static class ApplianceHostBuilder
                 Inbox: inbox);
             security.MapUiLogin(app);
             AutoOrgVisualizerHost.MapVisualizerEndpoints(app, vizOpts, uiPath: "/ui");
-            MissionHost.Map(app, "appliance", options.ClusterMode.ToLowerInvariant(), options.PodIp,
+            MissionHost.MapWithPlugins(app, "appliance", options.ClusterMode.ToLowerInvariant(), options.PodIp,
                 ["bootstrap", "dispatch", "ring", "health", "roleTasks", "state", "stateKeys", "flights", "correlations", "telemetry", "memories", "stream", "counterfactual",
                     .. engine.Sandboxes is not null ? new[] { "sandboxes" } : Array.Empty<string>(),
                     .. inbox is null ? Array.Empty<string>() : ["inbox"],
                     .. KubernetesScale.MapIfConfigured(app, security)], security.AuthorizeRead, vizOpts.LoginPath,
+                pluginReport: ctx => options.Desktop is null && options.Plugins is { } pluginRegistry && security.AuthorizeAdminWrite(ctx)
+                    ? PluginDiagnostics.Snapshot(pluginRegistry) : null,
                 authorizeMutation: security.AuthorizeControlPlaneMutation);
             app.MapPage(security, "/", () => Results.Redirect("/ui"));
         }
@@ -589,12 +591,14 @@ public static class ApplianceHostBuilder
         if (options.EnableUi)
         {
             security.MapUiLogin(app);
-            MissionHost.Map(app, "appliance", "orleans", options.PodIp,
+            MissionHost.MapWithPlugins(app, "appliance", "orleans", options.PodIp,
                 ["ring", "health", "keyedState", "roleTasks", "memories",
                     .. engine.Sandboxes is not null ? new[] { "sandboxes" } : Array.Empty<string>(),
                     .. inbox is null ? Array.Empty<string>() : ["inbox"],
                     .. KubernetesScale.MapIfConfigured(app, security)],
                 security.AuthorizeRead, security.HasAdminApiKey ? "/ui/login" : null,
+                pluginReport: ctx => options.Desktop is null && options.Plugins is { } pluginRegistry && security.AuthorizeAdminWrite(ctx)
+                    ? PluginDiagnostics.Snapshot(pluginRegistry) : null,
                 authorizeMutation: security.AuthorizeControlPlaneMutation);
             foreach (var page in new[] { "/", "/ui" })
                 app.MapPage(security, page, () => Results.Redirect("/mission"));

@@ -39,8 +39,14 @@ internal static class ConservationStores
         bool initialize = false, RuntimeProviders? plugins = null)
     {
         var backend = binding?.Backend.ToLowerInvariant() ?? "in_memory";
-        if (backend == "postgres")
-            return ServerPlugins.Storage(backend, plugins).ActorStoreId(binding?.Options);
+        var storage = StorageSelection.ForActors(binding, plugins);
+        if (storage.Features().DistributedTurns)
+        {
+            var identity = storage!.ActorStoreId(binding!.Options);
+            if (string.IsNullOrWhiteSpace(identity))
+                throw new InvalidOperationException($"Storage '{backend}' returned an empty actor store identity.");
+            return identity;
+        }
 
         // Every single-writer backend caches state. Even a bindings-only remount can race a final turn.
         if (backend == "in_memory") return ActorStateCodec.Digest(backend, bindingsToml ?? "");

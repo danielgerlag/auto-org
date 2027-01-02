@@ -142,3 +142,10 @@ test('overview updates flight activity and staged counts locally; resync replace
   assert.doesNotMatch(root.text, /Shop · 1/);
   assert.equal(root.children[2].children[0], fleet);
 });
+
+test('cluster shows plugin status and declared dependencies from discovery', async () => {
+  const plugins = [{ id: 'store', version: '1.0', source: 'installed', state: 'active',
+    health: 'degraded', registrationMs: 2, startupMs: 4, exports: ['memory:vector'], dependencies: ['model:test'] }];
+  const root = await page({ info: { mode: 'appliance', plugins }, has: () => false }, 'cluster');
+  assert.match(root.text, /store 1.0 installed active degraded 2 ms 4 ms memory:vector model:test/);
+});
