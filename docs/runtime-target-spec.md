@@ -681,3 +681,21 @@ Full snapshots:
 * `memory`: object keyed by shared store, each `{canonical:[string], staged:[{proposedBy,entry}]}`. `privateMemory`: unordered `{agent,store,entries:[string]}` rows. Preserve backend order for entries, including proposal and append order.
 * `budgets`: unordered ledger rows for submitted correlations `{correlationId,totalTokens,totalUsd,reservedUsd,elapsedMs,breached,breachedBudgetName,onExceededAction,escalateRole,breachReason}`; unset breach fields are null.
 
+
+### Discovering TCK 4.0 capabilities
+
+Run `aorg certify --capabilities --builtin dotnet`, `--builtin orleans` or
+`--adapter "python -m autoorg.tck_adapter"` with optional `--json` and
+`--timeout-ms N` (default 10000). Discovery sends only `hello`. The runtime name,
+exact protocol version and array of capability names are required. An invalid
+response, absent executable or timeout exits 1. A valid inventory exits 0 even
+when some checks are unavailable. It carries no certification verdict.
+
+Portable suites 1 through 15 use `bundle`, `kernel`, `hot_swap`, `crash_recovery`,
+`memory`, `bindings`, `crypto`, `shadow`, `topology`, `budget` and `migration`
+(both suite 10), `actor_features`, `ingress_inbox`, `internal_delivery`, `sandboxes`
+and `runtime_events`. Additional modes use `run_scenario`, `run_model` and
+`handoff_postgres`. Orleans advertises its named grain operations and `run_model`.
+The inventory lists affected IDs and distinguishes unsupported operations,
+unknown names and unavailable provider settings. Configured settings only
+indicate presence. Package availability and connectivity may remain unknown.

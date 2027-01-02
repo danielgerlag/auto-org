@@ -498,6 +498,12 @@ public static partial class RuntimeCertificationHarness
         new(15, "runtime-events", "Model Failures & Flight Events", 13, "runtime_events"),
     ];
 
+    public static string[] CheckIds(int number)
+    {
+        var suite = Suites.Single(s => s.Number == number);
+        return Enumerable.Range(0, suite.Count).Select(suite.CheckId).ToArray();
+    }
+
     public static string SuiteNames => string.Join(", ", Suites.Select(s => $"{s.Number} ({s.Id})"));
 
     private static Suite[] SelectSuites(string? filter)
