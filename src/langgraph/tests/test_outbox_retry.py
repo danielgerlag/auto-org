@@ -567,9 +567,7 @@ def test_settings(tmp_path):
     path = tmp_path / "bindings.toml"
     path.write_text("[delivery]\nfailure_backoff_sec = [2, 60]\nfailure_window_hours = 1.5\nfailure_max_attempts = 3\n")
     assert OutboxRetryPolicy.from_binding(load_bindings(path).delivery) == OutboxRetryPolicy(2.0, 60.0, 5400.0, 3)
-    path.write_text("[delivery]\norleans_hold_dead_tools = true\n")
-    assert load_bindings(path).delivery.orleans_hold_dead_tools
-    for bad in ("orleans_hold_dead_tools = 1", "failure_backoff_sec = [9, 1]", "failure_backoff_sec = [1, 90000]", "failure_window_hours = -1",
+    for bad in ("orleans_hold_dead_tools = false", "failure_backoff_sec = [9, 1]", "failure_backoff_sec = [1, 90000]", "failure_window_hours = -1",
                 "failure_window_hours = nan", "failure_max_attempts = 0"):
         path.write_text(f"[delivery]\n{bad}\n")
         with pytest.raises(ValueError, match=bad.split(" ")[0]):

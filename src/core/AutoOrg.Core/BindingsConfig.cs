@@ -188,9 +188,6 @@ public sealed record DeliveryBindingEntry(
     double FailureWindowHours = 23,
     int FailureMaxAttempts = 8)
 {
-    /// <summary>Keep dead-lettered Orleans tool turns ahead of later tool calls until operator intervention.</summary>
-    public bool OrleansHoldDeadTools { get; init; }
-
     public static readonly DeliveryBindingEntry Default = new();
 
     public int TargetMaxConcurrency(string target) =>
@@ -1271,7 +1268,7 @@ public static class OrgBindingsLoader
     [
         "receiver_wait_ms", "max_waiters_per_key", "max_hops",
         "internal_concurrency", "retry_concurrency", "retry_backoff_ms",
-        "failure_backoff_sec", "failure_window_hours", "failure_max_attempts", "orleans_hold_dead_tools"
+        "failure_backoff_sec", "failure_window_hours", "failure_max_attempts"
     ];
 
     private static DeliveryBindingEntry ParseDeliverySection(Dictionary<string, string> raw)
@@ -1327,10 +1324,7 @@ public static class OrgBindingsLoader
             FailureBackoffMinSeconds: failureBackoff.Min,
             FailureBackoffMaxSeconds: failureBackoff.Max,
             FailureWindowHours: window,
-            FailureMaxAttempts: Int("failure_max_attempts", 8, 1))
-        {
-            OrleansHoldDeadTools = ParseBool(raw, "orleans_hold_dead_tools", "delivery", fallback: false)
-        };
+            FailureMaxAttempts: Int("failure_max_attempts", 8, 1));
     }
 
     private static DeliveryTargetEntry ParseDeliveryTargetSection(string target, Dictionary<string, string> raw)

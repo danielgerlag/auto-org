@@ -70,12 +70,11 @@ Limits count per silo.
 | `[delivery.targets.<Target>] max_concurrency` | How many turns of that actor, over all its keys, or of that agent run at once. |
 | `receiver_wait_ms` | How long an emit waits for a receiver at its `max_concurrency`. The sender then tries again later, which doesn't count as a failed attempt. Default 5000 for actors and no limit for agents. Keep it below the Orleans response timeout. Refused at startup when no target has a `max_concurrency` |
 | `max_waiters_per_key` | Refused at startup |
-| `orleans_hold_dead_tools` | Defaults to `false`. Set to `true` to [hold later tool turns after dead-lettering](/persistence#tool-delivery-order) until an operator requeues or releases the failed turn. |
 
 `receiver_wait_ms` and `max_waiters_per_key` depend on a queue that the runtime can't see. A message for a busy grain waits in the queue that Orleans keeps for that grain. It can't be
 counted there, and it can't be taken back. That is why `receiver_wait_ms` doesn't cover a receiver that is only busy with another message for the same key.
 
-A grain delivers its outbox in order. All of it waits for a busy receiver. An effect that failed holds back only the rest of its turn and later tool calls.
+A grain delivers its outbox in order. All of it waits for a busy receiver. A failed effect holds back the rest of its turn. If the turn contains a tool call, [later tool turns on the same key wait even after dead-lettering](/persistence#tool-delivery-order).
 
 #### Proof policy
 

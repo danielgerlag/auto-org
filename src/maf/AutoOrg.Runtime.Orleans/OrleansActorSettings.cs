@@ -47,7 +47,6 @@ public sealed class OrleansActorSettings
         OrgBindingsLoader.ValidateWorkspaceLocks(_agentSandboxes, _tools, bundle.Spec);
         Delivery = CreateDelivery(bundle.Spec.Name, config.DeliveryBinding ?? DeliveryBindingEntry.Default);
         OutboxRetry = OutboxRetryPolicy.From(config.DeliveryBinding);
-        HoldDeadTools = config.DeliveryBinding?.OrleansHoldDeadTools == true;
         Bundle = bundle;
         Kernel = CreateKernel(bundle.Spec);
     }
@@ -56,7 +55,6 @@ public sealed class OrleansActorSettings
 
     /// <summary>When a grain tries a failed effect again, and when it needs a person. From <c>[delivery] failure_*</c>.</summary>
     public OutboxRetryPolicy OutboxRetry { get; }
-    internal bool HoldDeadTools { get; }
 
     /// <summary>The clock for <see cref="OutboxRetry"/>.</summary>
     public TimeProvider Time { get; init; } = TimeProvider.System;
