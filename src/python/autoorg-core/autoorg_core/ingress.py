@@ -1119,7 +1119,12 @@ class OrgHttpIngressServer:
                     ("POST", "dead", "requeue"): (
                         lambda batch: engine.requeue_dead_outbox_batch(batch, confirmed=confirmed, version=version), "pending",
                         "Only dead batches can be requeued."),
-                    ("DELETE", "dead"): (engine.discard_dead_outbox_batch, "discarded", "Only dead batches can be discarded."),
+                    ("POST", "dead", "confirm-call"): (
+                        lambda batch: engine.confirm_dead_outbox_call(batch, version=version), "pending",
+                        "Only a call in a dead batch can be confirmed."),
+                    ("DELETE", "dead"): (
+                        lambda batch: engine.discard_dead_outbox_batch(batch, version=version), "discarded",
+                        "Only dead batches can be discarded."),
                 }
                 if operation not in (lists if batch_id is None else changes):
                     return False
@@ -1139,7 +1144,8 @@ class OrgHttpIngressServer:
                     code, error = {
                         BatchChange.NEEDS_CONFIRMATION: ("confirmation_required", (
                             "The retry window is over, so the receiver may have forgotten the idempotency key and could repeat the call. "
-                            "Check whether it took effect. Then requeue the batch with '?confirm=true', or discard it.")),
+                            "Use confirm-call for verified success, requeue with ?confirm=true for a safe repeat, or discard the batch.")),
+                        BatchChange.NO_FAILED_CALL: ("no_failed_call", "No potentially dispatched tool call to confirm."),
                         BatchChange.CHANGED: ("changed", "The batch isn't in that version any more. Look at it again."),
                         BatchChange.DELIVERING: (
                             "delivering", "The batch is being delivered right now. Try again when this attempt is over."),
@@ -1179,8 +1185,9 @@ class OrgHttpIngressServer:
 
             def do_DELETE(self) -> None:
                 try:
-                    path = self.path.split("?", 1)[0].rstrip("/")
-                    if self._outbox_admin("DELETE", path):
+                    request_path, _, query = self.path.partition("?")
+                    path = request_path.rstrip("/")
+                    if self._outbox_admin("DELETE", path, query):
                         return
                     if parent.inbox is None or not path.startswith("/inbox/") or not self._inbox_admin(parent.inbox, "DELETE", path, {}):
                         self._json(404, {"error": "not_found"})

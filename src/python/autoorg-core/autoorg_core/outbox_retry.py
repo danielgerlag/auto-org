@@ -55,6 +55,7 @@ class BatchChange(Enum):
     """It isn't in the `batch_version` that the request was made for."""
     NEEDS_CONFIRMATION = "needs_confirmation"
     """The window is over and delivering it could repeat a tool call, so someone has to check first."""
+    NO_FAILED_CALL = "no_failed_call"
     DELIVERING = "delivering"
     """A delivery attempt is running, and may still succeed."""
 
