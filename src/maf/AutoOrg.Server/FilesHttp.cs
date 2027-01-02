@@ -43,12 +43,22 @@ internal static class FilesHttp
         if (!AuthorizeFileAccess(ctx, security))
             return Results.Json(new { ok = false, error = "Unauthorized." }, statusCode: 401);
 
-        RaiseRequestBodyLimit(ctx, files.MaxBytes > long.MaxValue - 64 * 1024 ? long.MaxValue : files.MaxBytes + 64 * 1024);
+        var multipart = IsMultipart(ctx.Request.ContentType, out var boundary);
+        if (multipart)
+            RaiseRequestBodyLimit(ctx, files.MaxBytes > long.MaxValue - 64 * 1024 ? long.MaxValue : files.MaxBytes + 64 * 1024);
+        else
+        {
+            // Raw uploads are bounded by the store itself, including chunked bodies. A lower Kestrel limit would
+            // abort the connection before we can return a structured 413 for a known oversized Content-Length.
+            RaiseRequestBodyLimit(ctx, null);
+            if (ctx.Request.ContentLength is { } length && length > files.MaxBytes)
+                return TooLarge(files.MaxBytes);
+        }
 
         try
         {
             OrgFile stored;
-            if (IsMultipart(ctx.Request.ContentType, out var boundary))
+            if (multipart)
             {
                 stored = await ReadSingleMultipartFileAsync(ctx, files, scope, boundary!, ct).ConfigureAwait(false);
             }
@@ -71,8 +81,7 @@ internal static class FilesHttp
         }
         catch (BadHttpRequestException ex) when (ex.StatusCode == StatusCodes.Status413PayloadTooLarge)
         {
-            return Results.Json(new { ok = false, code = "file_too_large", error = $"File exceeds max_bytes limit of {files.MaxBytes} bytes." },
-                statusCode: StatusCodes.Status413PayloadTooLarge);
+            return TooLarge(files.MaxBytes);
         }
     }
 
@@ -264,10 +273,12 @@ internal static class FilesHttp
         return security.LoopbackListenersOnly;
     }
 
-    private static void RaiseRequestBodyLimit(HttpContext ctx, long limitBytes)
+    private static void RaiseRequestBodyLimit(HttpContext ctx, long? limitBytes)
     {
         var feature = ctx.Features.Get<IHttpMaxRequestBodySizeFeature>();
-        if (feature is { IsReadOnly: false } && (feature.MaxRequestBodySize is null || feature.MaxRequestBodySize < limitBytes))
+        if (feature is { IsReadOnly: false } && (limitBytes is null
+            ? feature.MaxRequestBodySize is not null
+            : feature.MaxRequestBodySize is null || feature.MaxRequestBodySize < limitBytes))
             feature.MaxRequestBodySize = limitBytes;
     }
 
@@ -331,6 +342,10 @@ internal static class FilesHttp
         var refusal = Refusal(ex);
         return Results.Json(new { ok = false, code = refusal.Code, error = refusal.Error }, statusCode: refusal.Status);
     }
+
+    private static IResult TooLarge(long maxBytes)
+        => Results.Json(new { ok = false, code = "file_too_large", error = $"File exceeds max_bytes limit of {maxBytes} bytes." },
+            statusCode: StatusCodes.Status413PayloadTooLarge);
 
     private static IngressRefusal Refusal(FileStoreException ex) => ex.Kind switch
     {

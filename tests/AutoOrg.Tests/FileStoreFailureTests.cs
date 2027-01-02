@@ -137,6 +137,12 @@ public sealed class FileStoreFailureTests : IDisposable
             Assert.Equal(HttpStatusCode.RequestEntityTooLarge, response.StatusCode);
             using var json = JsonDocument.Parse(await response.Content.ReadAsStringAsync());
             Assert.Equal("file_too_large", json.RootElement.GetProperty("code").GetString());
+
+            var knownLength = await http.PostAsync("/v1/files", Body(30_000_001, chunked: false));
+            Assert.Equal(HttpStatusCode.RequestEntityTooLarge, knownLength.StatusCode);
+            using var knownJson = JsonDocument.Parse(await knownLength.Content.ReadAsStringAsync());
+            Assert.Equal("file_too_large", knownJson.RootElement.GetProperty("code").GetString());
+            Assert.Equal("File exceeds max_bytes limit of 26214400 bytes.", knownJson.RootElement.GetProperty("error").GetString());
         }
         finally { await server.App.StopAsync(); }
 
