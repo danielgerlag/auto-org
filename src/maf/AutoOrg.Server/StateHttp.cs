@@ -43,7 +43,7 @@ internal static class StateHttp
             return await ChangeAsync(ctx, org, "pending", "Only dead items can be requeued.", (grain, id) => grain.RequeueDeadOutboxAsync(id, confirmed));
         });
         routes.MapAdmin("POST", "/state/{actor}/{key}/outbox/dead/{itemId}/release", (ctx, org)
-            => ChangeAsync(ctx, org, "dead", "Only the item holding back later tool turns can be released.", (grain, id) => grain.ReleaseDeadToolHoldAsync(id)));
+            => ChangeAsync(ctx, org, "dead", "Only the item holding back later tool turns or external outputs can be released.", (grain, id) => grain.ReleaseDeadToolHoldAsync(id)));
         routes.MapAdmin("POST", "/state/{actor}/{key}/outbox/retrying/{itemId}/retry", (ctx, org)
             => ChangeAsync(ctx, org, "pending", "Only retrying items can be retried now.", (grain, id) => grain.RetryOutboxItemNowAsync(id)));
         routes.MapAdmin("POST", "/state/{actor}/{key}/outbox/retrying/{itemId}/stop", (ctx, org)
@@ -77,6 +77,7 @@ internal static class StateHttp
             ("fields", state.FieldsJson.ToDictionary(kv => kv.Key, kv => ServerJsonHelpers.DeserializeScalar(kv.Value), StringComparer.Ordinal)),
             ("processedCount", state.ProcessedEnvelopeIds.Count),
             ("heldToolItemId", state.HeldToolItemId),
+            ("heldExternalItemId", state.HeldExternalItemId),
             ("pendingOutbox", state.PendingOutbox.Select(item => OutboxView(item, settings))),
             ("deadOutbox", state.DeadOutbox.Select(item => OutboxView(item, settings, dead: true)))));
     });

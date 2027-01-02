@@ -261,19 +261,85 @@ public sealed partial class OrleansOutboxParityTests
     {
         public bool IsDown { get; set; } = true;
         public Action? DuringSend { get; set; }
+        public Func<BrokerMessage, CancellationToken, Task>? Sending { get; set; }
         public ConcurrentQueue<string> Ids { get; } = new();
+        public ConcurrentQueue<string> Keys { get; } = new();
         public string Provider => "fixture";
         public IMessagingProvider Create(MessagingConnection connection) => this;
         public Task RunAsync(MessagingInput input, Func<BrokerMessage, CancellationToken, Task<AdmissionDisposition>> admit, CancellationToken cancellationToken) => Task.CompletedTask;
-        public Task SendAsync(MessagingOutput output, BrokerMessage message, CancellationToken cancellationToken)
+        public async Task SendAsync(MessagingOutput output, BrokerMessage message, CancellationToken cancellationToken)
         {
             Ids.Enqueue(message.Id);
+            Keys.Enqueue(message.Key ?? "");
             DuringSend?.Invoke();
+            if (Sending is not null) await Sending(message, cancellationToken);
             cancellationToken.ThrowIfCancellationRequested();
             // Not an error that the shared rules know as temporary by itself.
-            return IsDown ? Task.FromException(new InvalidOperationException("no confirmation")) : Task.CompletedTask;
+            if (IsDown) throw new InvalidOperationException("no confirmation");
         }
         public ValueTask DisposeAsync() => ValueTask.CompletedTask;
+    }
+
+    [Fact]
+    public async Task BrokerOutputFailureHoldsLaterOutputsAndRequeuesTheHeadInOrder()
+    {
+        await using var rig = await RetryRig.StartAsync();
+        var (broker, engine) = (new Broker { IsDown = false }, rig.Silo.Engine);
+        var bindings = OrgRuntimeConfig.FromParsed(OrgBindingsLoader.Parse("""
+            [messaging.bus]
+            provider = "fixture"
+            [outputs.done]
+            connection = "bus"
+            message = "Done"
+            key = "envelope.correlation_id"
+            """), engine.ActiveBundle.Spec, null).Messaging!;
+        await using var messaging = await MessagingHost.OpenAsync(engine.ActiveBundle.Spec, bindings,
+            new Dictionary<string, IMessagingProviderFactory> { ["fixture"] = broker });
+        engine.DeliverExternalOutput += messaging.DeliverAsync;
+        var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var seen = new ConcurrentQueue<string>();
+        var attempts = 0;
+        broker.Sending = async (message, ct) =>
+        {
+            if (message.Key == "first")
+            {
+                entered.TrySetResult();
+                await release.Task.WaitAsync(ct);
+                if (Interlocked.Increment(ref attempts) == 1) throw new IOException("unconfirmed");
+            }
+            seen.Enqueue(message.Key!);
+        };
+        Task Commit(string id) => rig.Desk.CommitEnvelopeAsync(new OrleansEnvelopeDto
+        {
+            EnvelopeId = id, CorrelationId = id, Sender = "Client", Target = "Desk", MsgType = "Done",
+            PayloadJson = new() { ["id"] = "\"K\"" }
+        });
+        await Commit("first");
+        var flush = rig.Desk.FlushPendingOutboxAsync();
+        await entered.Task.WaitAsync(TimeSpan.FromSeconds(10));
+        try
+        {
+            await Commit("second");
+            await Commit("third");
+            Assert.Equal(["first"], broker.Keys.ToArray());
+        }
+        finally { release.TrySetResult(); }
+        var failure = await Record.ExceptionAsync(() => flush);
+        Assert.IsAssignableFrom<ITemporaryFailure>(failure);
+        await rig.FlushAsync();
+        Assert.Empty(seen);
+        var head = (await rig.Desk.InspectStateAsync()).PendingOutbox[0];
+        Assert.Equal("first", head.CorrelationId);
+        Assert.Equal(OutboxItemChange.Done, (await rig.Desk.StopRetryingOutboxItemAsync(head.ItemId)).Change);
+        Assert.Equal(head.ItemId, (await rig.Desk.InspectStateAsync()).HeldExternalItemId);
+        await rig.FlushAsync();
+        Assert.Empty(seen);
+        Assert.Equal(OutboxItemChange.Done, (await rig.Desk.RequeueDeadOutboxAsync(head.ItemId)).Change);
+        await rig.DrainAsync();
+        Assert.Equal(["first", "second", "third"], seen.ToArray());
+        Assert.Equal(["first", "first", "second", "third"], broker.Keys.ToArray());
+        Assert.Equal(broker.Ids.ElementAt(0), broker.Ids.ElementAt(1));
     }
 
     /// <summary>Receivers of outputs must recognize repeated messages anyway, so no one has to confirm a late one.</summary>

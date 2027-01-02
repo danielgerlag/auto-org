@@ -43,18 +43,26 @@ internal sealed class OutboxDeliveryLeases(
             claimed = await _store.TryClaimBatchAsync(actor.Name, key, batch.BatchId, _owner, _duration(), ct).ConfigureAwait(false);
             if (claimed)
             {
-                // Batches append atomically with the turn. Once a leased batch is the persisted tool head,
-                // later commits can only append behind it. Requeue retains the original position, so a dead
-                // head also fences later writes until an operator requeues or explicitly discards it.
-                var head = batch.ContainsToolCall()
-                    ? await _store.LoadToolBatchHeadAsync(actor.Name, key, actor, batch.BatchId, ct).ConfigureAwait(false)
-                    : await _store.LoadPendingBatchAsync(actor.Name, key, actor, batch.BatchId, ct).ConfigureAwait(false);
-                // A head that waits for its next attempt fences the tool batches behind it too. Recovery finds them again.
-                if (head is not null && head.IsDue(_clock.GetUtcNow()))
+                // Batches append atomically with the turn. A tool or external output at the head can fence later
+                // batches independently; a dead head stays in place until an operator requeues or discards it.
+                var tool = batch.ContainsToolCall()
+                    ? await _store.LoadToolBatchHeadAsync(actor.Name, key, actor, batch.BatchId, ct).ConfigureAwait(false) : null;
+                var output = batch.HasPendingExternalOutput()
+                    ? await _store.LoadExternalOutputBatchHeadAsync(actor.Name, key, actor, batch.BatchId, ct).ConfigureAwait(false) : null;
+                var head = tool ?? output;
+                if (head is null && !batch.ContainsToolCall() && !batch.HasPendingExternalOutput())
+                    head = await _store.LoadPendingBatchAsync(actor.Name, key, actor, batch.BatchId, ct).ConfigureAwait(false);
+                var now = _clock.GetUtcNow();
+                if (head is not null && head.IsDue(now)
+                    && (tool is null || tool.IsDue(now)) && (output is null || output.IsDue(now))
+                    && (!batch.ContainsToolCall() || tool is not null)
+                    && (!batch.HasPendingExternalOutput() || output is not null))
                 {
-                    var deferred = head.BatchId != batch.BatchId;
-                    var fresh = deferred ? batch : head;
-                    return new Lease(this, actor.Name, key, fresh, localId, deferred, ct);
+                    var toolBlocked = tool is not null && tool.BatchId != batch.BatchId;
+                    var outputBlocked = output is not null && output.BatchId != batch.BatchId;
+                    var reason = toolBlocked ? "earlier_tool_batch" : outputBlocked ? "earlier_external_output_batch" : null;
+                    var fresh = reason is null ? head : batch;
+                    return new Lease(this, actor.Name, key, fresh, localId, reason, ct);
                 }
                 await _store.ReleaseBatchClaimAsync(actor.Name, key, batch.BatchId, _owner, CancellationToken.None).ConfigureAwait(false);
             }
@@ -103,14 +111,14 @@ internal sealed class OutboxDeliveryLeases(
         private bool _acknowledged;
         private volatile bool _lost;
 
-        internal Lease(OutboxDeliveryLeases leases, string actorName, string key, ActorDeliveryBatch batch, string localId, bool deferred, CancellationToken ct)
+        internal Lease(OutboxDeliveryLeases leases, string actorName, string key, ActorDeliveryBatch batch, string localId, string? deferredReason, CancellationToken ct)
         {
             _delivery = CancellationTokenSource.CreateLinkedTokenSource(ct);
             _leases = leases;
             _actorName = actorName;
             _key = key;
             Batch = batch;
-            Deferred = deferred;
+            DeferredReason = deferredReason;
             _localId = localId;
             _renewal = RenewAsync(_stopRenewal.Token);
             _onClose = leases._closing.Token.Register(() =>
@@ -122,7 +130,7 @@ internal sealed class OutboxDeliveryLeases(
         }
 
         public ActorDeliveryBatch Batch { get; }
-        public bool Deferred { get; }
+        public string? DeferredReason { get; }
         public CancellationToken Token => _delivery.Token;
         public bool Lost => _lost;
 

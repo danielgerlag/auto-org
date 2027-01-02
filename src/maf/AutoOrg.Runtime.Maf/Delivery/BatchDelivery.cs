@@ -127,7 +127,7 @@ internal sealed class BatchDelivery(
         try
         {
             // Never wait for another batch while holding a lease, turn lock or pool slot. The retry checks the head again.
-            if (lease.Deferred) throw new DeliveryDeferredException("earlier_tool_batch");
+            if (lease.DeferredReason is { } reason) throw new DeliveryDeferredException(reason);
             AdvanceTo(cursor);
             // Losing the lease cancels its token: the new holder owns the remaining effects and the acknowledgement.
             await dispatcher.DispatchAsync(actor, key, batch, hostFor(context), cursor, AdvanceTo, lease.Token).ConfigureAwait(false);

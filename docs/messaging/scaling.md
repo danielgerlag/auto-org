@@ -29,6 +29,14 @@ finish each admission before moving to the next record. Standard SQS and
 Azure Storage Queues don't guarantee source order. Different actor keys can
 run in parallel.
 
+For .NET broker outputs, a stateful actor's external emits are sent in commit
+order per actor key, even when ingress releases the lane at handoff. The next
+output waits for the prior output's broker confirmation; retries retain the
+same output ID. A dead external output holds later outputs for that key until
+it is requeued or explicitly released. Outputs of other actors or keys, and
+other batches without external emits, can still proceed. This is not a global order
+across keys or destinations.
+
 ## Understand redelivery
 
 | When the replica stops | What happens next |

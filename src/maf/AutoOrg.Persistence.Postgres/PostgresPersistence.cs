@@ -789,6 +789,25 @@ public sealed class PostgresActorStateStore : IActorStateStore
         return string.IsNullOrWhiteSpace(raw) ? null : ActorStateCodec.DeserializeBatch(raw);
     }
 
+    public async Task<ActorDeliveryBatch?> LoadExternalOutputBatchHeadAsync(
+        string actorName, string key, ActorDecl actor, string batchId, CancellationToken ct = default)
+    {
+        // Project the pending batches, not the actor's processed-ID history. The same snapshot decides both existence and head.
+        await using var conn = await _db.OpenConnectionAsync(ct).ConfigureAwait(false);
+        await using var cmd = new NpgsqlCommand("""
+            SELECT (payload_json->'pending_batches')::text
+            FROM autoorg_actors
+            WHERE actor_name = @a AND actor_key = @k
+            """, conn);
+        cmd.Parameters.AddWithValue("a", actorName);
+        cmd.Parameters.AddWithValue("k", key);
+        var raw = await cmd.ExecuteScalarAsync(ct).ConfigureAwait(false) as string;
+        if (string.IsNullOrWhiteSpace(raw)) return null;
+        using var json = JsonDocument.Parse(raw);
+        var pending = json.RootElement.EnumerateArray().Select(b => ActorStateCodec.DeserializeBatch(b.GetRawText())).ToArray();
+        return IActorStateStore.FindExternalOutputBatchHead(pending, batchId);
+    }
+
     public async Task<IAsyncDisposable> AcquireDistributedLockAsync(
         string actorName,
         string key,

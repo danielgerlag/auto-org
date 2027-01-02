@@ -321,6 +321,9 @@ public sealed class NamespacedActorStateStore(string orgId, IActorStateStore inn
     public Task<ActorDeliveryBatch?> LoadToolBatchHeadAsync(string actorName, string key, ActorDecl actor, string batchId, CancellationToken ct = default)
         => inner.LoadToolBatchHeadAsync(Prefix(actorName), key, actor, batchId, ct);
 
+    public Task<ActorDeliveryBatch?> LoadExternalOutputBatchHeadAsync(string actorName, string key, ActorDecl actor, string batchId, CancellationToken ct = default)
+        => inner.LoadExternalOutputBatchHeadAsync(Prefix(actorName), key, actor, batchId, ct);
+
     public Task AcknowledgeAsync(string actorName, string key, string batchId, CancellationToken ct = default)
         => inner.AcknowledgeAsync(Prefix(actorName), key, batchId, ct);
 

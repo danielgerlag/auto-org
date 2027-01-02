@@ -16,6 +16,8 @@ internal abstract class ForwardingActorStateStore(IActorStateStore inner) : IAct
         => inner.LoadPendingBatchAsync(actorName, key, actor, batchId, ct);
     public virtual Task<ActorDeliveryBatch?> LoadToolBatchHeadAsync(string actorName, string key, ActorDecl actor, string batchId, CancellationToken ct = default)
         => inner.LoadToolBatchHeadAsync(actorName, key, actor, batchId, ct);
+    public virtual Task<ActorDeliveryBatch?> LoadExternalOutputBatchHeadAsync(string actorName, string key, ActorDecl actor, string batchId, CancellationToken ct = default)
+        => inner.LoadExternalOutputBatchHeadAsync(actorName, key, actor, batchId, ct);
     public virtual Task<IReadOnlyList<ActorPersistedEntry>> LoadStalePendingOutboxesAsync(IReadOnlyDictionary<string, ActorDecl> actors, TimeSpan minAge, CancellationToken ct = default)
         => inner.LoadStalePendingOutboxesAsync(actors, minAge, ct);
     public virtual Task<IAsyncDisposable> AcquireDistributedLockAsync(string actorName, string key, CancellationToken ct = default)
