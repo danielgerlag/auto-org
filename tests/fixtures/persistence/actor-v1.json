@@ -8,6 +8,7 @@
       "labels": ["checked", "ready"],
       "notes": ["plain", "array"],
       "metadata": {
+        "UserKey": "preserve case",
         "__set__": ["ordinary JSON"],
         "text": "caf\u00e9 / \u6771\u4eac",
         "enabled": true,
@@ -16,6 +17,7 @@
     },
     "set_fields": ["labels"],
     "processed_ids": ["input-0", "input-1"],
+    "effect_ledger": ["gate:Manager:request", "once:Pay.send"],
     "stashed_envelopes": [
       {
         "envelope_id": "input-blocked",

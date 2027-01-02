@@ -1,0 +1,12 @@
+[
+  {"path": [], "remove": "schema_version", "add": {"SchemaVersion": 1}, "error": "SchemaVersion"},
+  {"path": [], "add": {"PendingBatches": []}, "error": "PendingBatches"},
+  {"path": ["state"], "remove": "processed_ids", "add": {"processed_envelope_ids": ["a"]}, "error": "processed_envelope_ids"},
+  {"path": ["state"], "add": {"processed_envelope_ids": []}, "error": "processed_envelope_ids"},
+  {"path": ["state"], "add": {"EffectLedger": []}, "error": "EffectLedger"},
+  {"path": ["pending_batches", 0], "add": {"DeliveredThrough": 2}, "error": "DeliveredThrough"},
+  {"path": ["pending_batches", 0, "effects", 1], "add": {"kind": "emit_message"}, "error": "emit_message"},
+  {"path": ["pending_batches", 0, "effects", 1], "add": {"kind": "unknown_work"}, "error": "unknown_work"},
+  {"path": ["pending_batches", 0, "effects", 1], "add": {"Kind": "emit_message"}, "error": "Kind"},
+  {"path": ["state", "stashed_envelopes", 0], "add": {"EnvelopeId": "another"}, "error": "EnvelopeId"}
+]
