@@ -37,6 +37,7 @@ public sealed class OrgFabricEngineDisposalTests
         public int Result { get; } = result;
         public bool IgnoresCancellation { get; } = ignoresCancellation;
         public bool ThrowsOnCancellation { get; init; }
+        public bool ThrowsDisposedOnCancellation { get; init; }
         public TaskCompletionSource Entered { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
         public TaskCompletionSource Release { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
         public TaskCompletionSource Cancelled { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -56,6 +57,7 @@ public sealed class OrgFabricEngineDisposalTests
             {
                 gate.Cancelled.TrySetResult();
                 if (gate.ThrowsOnCancellation) throw new InvalidOperationException("callback failure");
+                if (gate.ThrowsDisposedOnCancellation) throw new ObjectDisposedException("adapter", "disposed callback failure");
             });
             try
             {
@@ -275,11 +277,17 @@ public sealed class OrgFabricEngineDisposalTests
         }
     }
 
-    [Fact]
-    public async Task CancellationCallbackFailure_DoesNotSkipEngineCleanup()
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task CancellationCallbackFailure_DoesNotSkipEngineCleanup(bool disposed)
     {
         var externs = new BlockingExtern();
-        var gate = externs.Gates[1] = new Gate(1, ignoresCancellation: true) { ThrowsOnCancellation = true };
+        var gate = externs.Gates[1] = new Gate(1, ignoresCancellation: true)
+        {
+            ThrowsOnCancellation = !disposed,
+            ThrowsDisposedOnCancellation = disposed
+        };
         await using var engine = Engine(externs);
         var errors = new List<string>();
         engine.OnErrorLog = errors.Add;
@@ -290,7 +298,7 @@ public sealed class OrgFabricEngineDisposalTests
         {
             await gate.Cancelled.Task.WaitAsync(TimeSpan.FromSeconds(10));
             await disposal.WaitAsync(TimeSpan.FromSeconds(5));
-            Assert.Contains(errors, e => e.Contains("callback failure", StringComparison.Ordinal));
+            Assert.Contains(errors, e => e.Contains(disposed ? "disposed callback failure" : "callback failure", StringComparison.Ordinal));
             var rejected = await Assert.ThrowsAsync<ObjectDisposedException>(() => engine.InternalDelivery.AcquireDeliverySlotAsync(false, CancellationToken.None));
             Assert.Equal(nameof(InternalDeliveryController), rejected.ObjectName);
             gate.Release.TrySetResult();

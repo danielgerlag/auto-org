@@ -480,7 +480,7 @@ public sealed class OrgFabricEngine : IOrgIngressEngine, IOutboxStatsSource, IAs
             // An adapter that ignores cancellation may outlive shutdown; its delivery must not continue once it returns.
             lock (_disposeLock) _shutdownComplete = true;
             try { _shutdown.Cancel(); }
-            catch (AggregateException ex) when (ex.InnerExceptions.All(error => error is not ObjectDisposedException))
+            catch (AggregateException ex)
             {
                 _events.WriteError($"[autoorg.shutdown] cancellation callback failed: {ex}");
             }
