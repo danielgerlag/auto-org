@@ -44,8 +44,10 @@ public static class FoundryModelDriver
     }
 }
 
-public sealed class FoundryChatDriverFactory : IOrgModelDriverFactory
+public sealed class FoundryChatDriverFactory : IOrgModelDriverFactory, IModelAuthenticationProvider, ISandboxCredentialProvider
 {
+    public void ValidateAuthentication(OrgRuntimeConfig config) => FoundryModelDriver.ValidateAuthentication(config);
+    public void RegisterSandboxAuthentication() => FoundryModelDriver.RegisterSandboxAuthentication();
     public string Name => "foundry";
     public IOrgModelDriver Create(OrgRuntimeConfig config) => new FoundryChatDriver(config);
 }

@@ -103,7 +103,7 @@ public sealed partial class DesktopProfile
         PodIpOrigin = "loopback",
         RegistryDir = Hosted is null ? RegistryDirectory : null,
         RegistryPostgresConn = null,
-        RegistryStoreOverride = Hosted is null ? null : new PostgresOrgRegistryStore(Hosted.Database.Db),
+        RegistryStoreOverride = Hosted is null ? null : Hosted.Database.Registry(),
         Desktop = this
     };
 

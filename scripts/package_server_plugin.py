@@ -37,7 +37,7 @@ def main():
         ):
             parser.error("--schemas must map declared exports to schema objects")
     if len({e.lower() for e in args.exports}) != len(args.exports) or any(
-        not re.fullmatch(r"(messaging|memory|model|sandbox|actor|thread|file|inbox|reminder):[a-zA-Z0-9_.-]+", e)
+        not re.fullmatch(r"(storage|messaging|memory|model|sandbox|actor|thread|file|inbox|reminder):[a-zA-Z0-9_.-]+", e)
         or (not args.entry_type and not e.startswith("messaging:")) for e in args.exports
     ):
         parser.error("invalid or duplicate exports (non-messaging plugins require --entry-type)")

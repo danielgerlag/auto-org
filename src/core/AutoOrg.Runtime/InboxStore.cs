@@ -161,6 +161,13 @@ public sealed record InboxPage(IReadOnlyList<InboxEntry> Entries, string? NextCu
 /// ingress-specific. Lease-then-complete in every backend (an entry is never deleted on claim).
 /// Store-specific details: <c>docs/persistence.md</c>, "Inbox store".
 /// </summary>
+public interface IFencedInboxStore : IInboxStore
+{
+    Task<InboxAdmitResult> TryAdmitToActiveScopeAsync(InboxEntry entry, InboxLimits limits, CancellationToken ct = default);
+    Task AppendOutputToActiveScopeAsync(string scope, InboxOutput output, CancellationToken ct = default);
+    Task<int> RetireScopeAsync(string scope, CancellationToken ct = default);
+}
+
 public interface IInboxStore
 {
     /// <summary>A store with this capability keeps a feed: <see cref="ListOutputsAfterAsync"/> works.</summary>

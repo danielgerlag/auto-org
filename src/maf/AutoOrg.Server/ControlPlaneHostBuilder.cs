@@ -1,5 +1,4 @@
 using AutoOrg.Core;
-using AutoOrg.Persistence.Postgres;
 using AutoOrg.Runtime;
 using AutoOrg.Visualizer;
 using Microsoft.AspNetCore.Builder;
@@ -153,13 +152,13 @@ public static class ControlPlaneHostBuilder
     {
         return options.RegistryStoreOverride
             ?? (!string.IsNullOrWhiteSpace(options.RegistryPostgresConn)
-                ? new PostgresOrgRegistryStore(options.RegistryPostgresConn)
+                ? ServerPlugins.Storage("postgres").Registry(options.RegistryPostgresConn)
                 : !string.IsNullOrWhiteSpace(options.RegistryDir)
                     ? new JsonDirOrgRegistryStore(options.RegistryDir)
                     : baseBindings?.Actors is { } actorsBinding
                       && string.Equals(actorsBinding.Backend, "postgres", StringComparison.OrdinalIgnoreCase)
                         // No explicit registry: share the [actors] PostgreSQL database so every replica sees one registry.
-                        ? new PostgresOrgRegistryStore(PostgresConnectionSource.ForBinding(actorsBinding.Options, "org registry ([actors] postgres)"))
+                        ? ServerPlugins.Storage(actorsBinding.Backend).Registry(actorsBinding.Options)
                         : new InMemoryOrgRegistryStore());
     }
 

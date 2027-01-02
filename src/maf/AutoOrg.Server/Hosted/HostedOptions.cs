@@ -1,5 +1,4 @@
 using System.Net;
-using AutoOrg.Persistence.Postgres;
 
 namespace AutoOrg.Server;
 
@@ -86,7 +85,7 @@ internal sealed record HostedOptions
         }
         var connection = Optional(PostgresVariable);
         var postgres = connection is null ? new Dictionary<string, string>() : new Dictionary<string, string> { ["connection_string"] = connection };
-        Checked(() => PostgresConnectionSettings.Resolve(postgres, "the hosted server", variable), null!);
+        Checked(() => { ServerPlugins.Storage("postgres").ValidateHosted(postgres, variable); return true; }, false);
 
         var port = Optional("AORG_PORT") is { } text ? int.TryParse(text, out var number) && number is > 0 and < 65536 ? number : 0 : 8080;
         if (port == 0) problems.Add("AORG_PORT must be from 1 to 65535.");

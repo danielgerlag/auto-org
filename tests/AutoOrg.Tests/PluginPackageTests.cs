@@ -1,4 +1,6 @@
 using AutoOrg.Core;
+using AutoOrg.Runtime.Maf;
+using System.Runtime.Loader;
 using AutoOrg.Runtime;
 using AutoOrg.Plugin.Abstractions;
 using System.IO.Compression;
@@ -45,7 +47,7 @@ public sealed class PluginPackageTests : IDisposable
         var packages = ServerPlugins.Bundled.ToDictionary(p => p.Id);
         Assert.Equal(["bedrock", "copilot-sdk", "docker", "foundry", "github-copilot", "local", "openrouter", "postgres", "vertex"],
             packages.Keys.Order(StringComparer.Ordinal));
-        Assert.Equal(["actor:postgres", "inbox:postgres", "memory:postgres_kv", "memory:postgres_log", "reminder:postgres", "thread:postgres"],
+        Assert.Equal(["actor:postgres", "inbox:postgres", "memory:postgres_kv", "memory:postgres_log", "reminder:postgres", "storage:postgres", "thread:postgres"],
             packages["postgres"].Exports.Order(StringComparer.Ordinal));
         var loaded = ServerPlugins.Load(null);
         Assert.Empty(loaded.Messaging);
@@ -58,6 +60,47 @@ public sealed class PluginPackageTests : IDisposable
         Assert.DoesNotContain("memory:postgres_pgvector", loaded.Exports);
         Assert.DoesNotContain("file:s3", loaded.Exports);
         Assert.DoesNotContain("sandbox:k8s_agent_sandbox", loaded.Exports);
+    }
+
+    [Fact]
+    public void ServerUsesPackagedCapabilities()
+    {
+        var provider = ServerPlugins.Storage("postgres");
+        Assert.NotSame(AssemblyLoadContext.Default, AssemblyLoadContext.GetLoadContext(provider.GetType().Assembly));
+        var invariant = provider.RegisterAdoNetDriver();
+        var factory = System.Data.Common.DbProviderFactories.GetFactory(invariant);
+        Assert.Same(AssemblyLoadContext.GetLoadContext(provider.GetType().Assembly),
+            AssemblyLoadContext.GetLoadContext(factory.GetType().Assembly));
+        Assert.NotNull(ServerPlugins.Model<IModelAuthenticationProvider>("foundry"));
+        Assert.NotNull(ServerPlugins.Model<ISandboxCredentialProvider>("foundry"));
+        Assert.NotNull(ServerPlugins.Model<IModelSignInProvider>("openrouter"));
+        Assert.NotNull(ServerPlugins.Model<IModelPricingProvider>("openrouter"));
+        Assert.NotNull(ServerPlugins.Model<IModelCatalogProvider>("openrouter"));
+        Assert.NotNull(ServerPlugins.Model<IModelConnectionProvider>("github_copilot"));
+        Assert.Throws<InvalidOperationException>(() => ServerPlugins.Storage("missing"));
+        Assert.Throws<InvalidOperationException>(() => ServerPlugins.Model<IModelSignInProvider>("bedrock"));
+    }
+
+    [PersistenceProviderFact]
+    public async Task PostgresPackageOwnsHostedData()
+    {
+        var options = new Dictionary<string, string>
+        {
+            ["connection_string"] = Environment.GetEnvironmentVariable("AUTOORG_PERSISTENCE_POSTGRES")!
+        };
+        var db = ServerPlugins.Storage("postgres").OpenHosted(options, new SecretSealer([Convert.ToBase64String(RandomNumberGenerator.GetBytes(32))]));
+        var id = Guid.NewGuid().ToString("N");
+        var person = db.Recognize(id, "issuer", id, "Test");
+        Assert.Contains(person, db.People());
+        db.For(id).Keep("once", "value", TimeSpan.FromMinutes(1));
+        Assert.Equal("value", db.For(id).Take("once"));
+        Assert.Null(db.For(id).Take("once"));
+        await db.AppendAsync([(id, "test", "line")], null, default);
+        Assert.Equal("line", Assert.Single(db.Restore(id, "test", 1)).Line);
+        using var registry = db.Registry();
+        Assert.IsAssignableFrom<ISharedOrgRegistryStore>(registry);
+        Assert.IsAssignableFrom<IPagedRoleTaskStore>(db.Tasks());
+        (db.Reminders as IDisposable)?.Dispose();
     }
 
     [Fact]

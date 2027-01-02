@@ -2,7 +2,6 @@ using System.Text.Json;
 using System.Text.Json.Nodes;
 using AutoOrg.Core;
 using AutoOrg.Runtime;
-using AutoOrg.Runtime.Foundry;
 using AutoOrg.Runtime.Maf;
 using AutoOrg.Runtime.Orleans;
 using AutoOrg.Telemetry.Otlp;
@@ -81,10 +80,10 @@ public static class ApplianceHostBuilder
     // The control plane also constructs stores outside an appliance's OrgRuntimeConfig.
     private static readonly Lazy<bool> ControlPlanePlugins = new(() =>
     {
-        var providers = ServerPlugins.Load(null);
+        var providers = ServerPlugins.ControlPlane;
         foreach (var model in providers.Models) OrgModelDriverRegistry.Register(model);
         providers.RegisterGlobalBackends();
-        FoundryModelDriver.RegisterSandboxAuthentication();
+        foreach (var auth in providers.Models.OfType<ISandboxCredentialProvider>()) auth.RegisterSandboxAuthentication();
         return true;
     });
 
@@ -112,8 +111,8 @@ public static class ApplianceHostBuilder
                 DecisionTiers: new Dictionary<string, DecisionTierBinding>(StringComparer.Ordinal),
                 Providers: OrgRuntimeConfig.Section("foundry", ("endpoint", Environment.GetEnvironmentVariable("FOUNDRY_ENDPOINT") ?? "")));
 
-        FoundryModelDriver.RegisterSandboxAuthentication();
         var plugins = ServerPlugins.Load(options.PluginDirectory, config);
+        foreach (var auth in plugins.Models.OfType<ISandboxCredentialProvider>()) auth.RegisterSandboxAuthentication();
         config = config with { Plugins = plugins, IngressBinding = options.ApplyIngressOverrides(config.IngressBinding) };
 
         var clusterMode = options.ClusterMode.ToLowerInvariant();

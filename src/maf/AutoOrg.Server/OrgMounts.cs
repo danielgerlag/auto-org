@@ -1,6 +1,5 @@
 using System.Collections.Concurrent;
 using AutoOrg.Core;
-using AutoOrg.Persistence.Postgres;
 using AutoOrg.Runtime;
 using AutoOrg.Runtime.Maf;
 using AutoOrg.Visualizer;
@@ -139,7 +138,7 @@ internal sealed class OrgMounts(
         var store = _inboxStores.GetOrAdd(key, _ => new Lazy<IInboxStore>(() =>
             // Only the hosts for AI apps have readers for the feed of outputs. The desktop's store always keeps one.
             _desktop?.Hosted is not null && b is { Backend: "postgres" }
-                ? new PostgresInboxStore(PostgresConnectionSource.ForBinding(b.Options, "inbox.postgres"), orderedOutputs: true)
+                ? ServerPlugins.Storage(b.Backend).OrderedInbox(b.Options)
                 : InboxStoreFactory.Create(b, baseDirectory)));
         try { return store.Value; }
         catch
@@ -163,10 +162,10 @@ internal sealed class OrgMounts(
             throw new DeploymentConflictException();
         if ((router is not null || _sharedRegistry) && !postgres)
             throw new InvalidOperationException("Conservation with rendezvous or a shared registry requires a PostgreSQL actor store with distributed turn locking.");
-        if (router is not null && registry is not PostgresOrgRegistryStore)
+        if (router is not null && registry is not ISharedOrgRegistryStore)
             throw new InvalidOperationException("Rendezvous conservation requires a shared PostgreSQL registry configured on every host.");
         if (_sharedRegistry && _inboxEnabled && InboxStoreFactory.IsEnabled(ingressBinding, binding) &&
-            (options.InboxStoreOverride is not null || SharedInboxStore(binding, baseBindingsDir) is not PostgresInboxStore))
+            (options.InboxStoreOverride is not null || SharedInboxStore(binding, baseBindingsDir) is not IFencedInboxStore))
             throw new InvalidOperationException("Conservation with a shared registry requires the PostgreSQL inbox derived from the actor binding for atomic scope retirement.");
         RequireConservationOwner();
         return ConservationStores.ConservationStoreId(binding, bindingsToml, baseBindingsDir, initialize: previous is null);

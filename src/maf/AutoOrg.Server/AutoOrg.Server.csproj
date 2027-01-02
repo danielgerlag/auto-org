@@ -28,16 +28,13 @@
     <ProjectReference Include="..\..\core\AutoOrg.Verify\AutoOrg.Verify.csproj" />
     <ProjectReference Include="..\..\core\AutoOrg.Visualizer\AutoOrg.Visualizer.csproj" />
     <ProjectReference Include="..\AutoOrg.Runtime.Maf\AutoOrg.Runtime.Maf.csproj" />
-    <ProjectReference Include="..\AutoOrg.Runtime.Foundry\AutoOrg.Runtime.Foundry.csproj" />
-    <ProjectReference Include="..\AutoOrg.Runtime.OpenRouter\AutoOrg.Runtime.OpenRouter.csproj" />
-    <ProjectReference Include="..\AutoOrg.Runtime.GitHubCopilot\AutoOrg.Runtime.GitHubCopilot.csproj" />
     <ProjectReference Include="..\AutoOrg.Runtime.Orleans\AutoOrg.Runtime.Orleans.csproj" />
-    <ProjectReference Include="..\AutoOrg.Persistence.Postgres\AutoOrg.Persistence.Postgres.csproj" />
     <ProjectReference Include="..\AutoOrg.Telemetry.Otlp\AutoOrg.Telemetry.Otlp.csproj" />
   </ItemGroup>
 
   <ItemGroup>
     <PackageReference Include="Azure.Data.Tables" Version="12.11.0" />
+    <PackageReference Include="Azure.Identity" Version="1.21.0" />
     <PackageReference Include="Fido2" Version="4.3.3" />
     <PackageReference Include="Microsoft.AspNetCore.Authentication.JwtBearer" Version="10.0.0" />
     <PackageReference Include="Microsoft.Orleans.Clustering.AzureStorage" Version="10.4.2" />

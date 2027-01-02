@@ -188,7 +188,7 @@ internal static class PluginPackages
             || manifest.Schemas?.Any(pair => !exports.Contains(pair.Key) || pair.Value.ValueKind != JsonValueKind.Object) == true
             || exports.Distinct(StringComparer.OrdinalIgnoreCase).Count() != exports.Length
             || exports.Any(e => e is null || !Regex.IsMatch(e,
-                @"\A(messaging|memory|model|sandbox|actor|thread|file|inbox|reminder):[a-zA-Z0-9_.-]+\z"))
+                @"\A(storage|messaging|memory|model|sandbox|actor|thread|file|inbox|reminder):[a-zA-Z0-9_.-]+\z"))
             || (manifest.EntryType is null && exports.Any(e => !e.StartsWith("messaging:", StringComparison.Ordinal)))
             || (expectedId != null && manifest.Id != expectedId)
             || !Regex.IsMatch(manifest.Version, @"\A[0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z.-]+)?\z")

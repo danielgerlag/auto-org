@@ -36,7 +36,7 @@ internal sealed class HostedAccess(HostedServer server)
 
     private readonly HostedOptions _options = server.Options;
     private readonly HostedTokens _tokens = new(server.Options);
-    private readonly IHostStore _everyone = server.Database.For(HostedDatabase.Everyone);
+    private readonly IHostStore _everyone = server.Database.For(IHostedAccountStore.Everyone);
     private readonly ConcurrentDictionary<string, Caller> _calls = new(StringComparer.Ordinal);
     private readonly SocketsHttpHandler _loopback = new() { UseProxy = false, UseCookies = false, AllowAutoRedirect = false };
 

@@ -11,8 +11,6 @@ namespace AutoOrg.Server;
 internal static class ServerPlugins
 {
     private static readonly Assembly[] Shared = [
-        // Hosted control-plane stores and package stores must share the Npgsql pool and exception types.
-        typeof(Persistence.Postgres.PostgresConnectionSource).Assembly, typeof(Npgsql.NpgsqlConnection).Assembly,
         typeof(IAutoOrgPlugin).Assembly, typeof(IMessagingProviderFactory).Assembly,
         typeof(RuntimeProviders).Assembly, typeof(IOrgModelDriverFactory).Assembly,
         typeof(Microsoft.Agents.AI.AIAgent).Assembly, typeof(Microsoft.Extensions.AI.IChatClient).Assembly
@@ -37,11 +35,15 @@ internal static class ServerPlugins
         }
         foreach (var tier in config.DecisionTiers.Values) names.Add($"model:{tier.Provider}");
         foreach (var name in config.ProviderSettings.Keys) names.Add($"model:{name}");
-        if (config.SandboxBinding is { } sandbox) names.Add($"sandbox:{sandbox.Backend}");
+        if (config.SandboxBinding is { } sandbox)
+        {
+            names.Add($"sandbox:{sandbox.Backend}");
+            if (sandbox.Backend == "aca_sandbox") names.Add("model:foundry");
+        }
         if (config.FileBinding is { } file) names.Add($"file:{file.Backend}");
         if (config.ThreadBinding is { } thread) names.Add($"thread:{thread.Backend}");
         if (config.ActorBinding is { } actor)
-            foreach (var kind in new[] { "actor", "reminder", "inbox" }) names.Add($"{kind}:{actor.Backend}");
+            foreach (var kind in new[] { "actor", "reminder", "inbox", "storage" }) names.Add($"{kind}:{actor.Backend}");
         return names;
     }
 
@@ -82,6 +84,27 @@ internal static class ServerPlugins
         return new PluginContext(path).LoadFromAssemblyPath(path);
     }
 
+    // A package owns its process-wide services. Appliance registrations remain scoped.
+    private static readonly Lazy<ServerProviders> Defaults = new(() => Load(null));
+    public static ServerProviders ControlPlane => Defaults.Value;
+
+    private static readonly Lazy<ServerProviders> Stores = new(() =>
+    {
+        var providers = new ServerProviders();
+        foreach (var bundle in Bundles.Value.Where(b => b.Manifest.Exports.Any(e => e.StartsWith("storage:", StringComparison.Ordinal))))
+            Register(providers, bundle.Manifest, bundle.Assembly.Value, null);
+        return providers;
+    });
+    public static IEnumerable<IControlPlaneStorage> StorageProviders => Stores.Value.Storage.Values;
+
+    public static IControlPlaneStorage Storage(string name, RuntimeProviders? scoped = null)
+        => ((scoped as ServerProviders) ?? Stores.Value).Storage.GetValueOrDefault(name)
+           ?? throw new InvalidOperationException($"Missing storage plugin '{name}'.");
+
+    public static T Model<T>(string name) where T : class
+        => ControlPlane.Models.FirstOrDefault(m => string.Equals(m.Name, name, StringComparison.OrdinalIgnoreCase)) as T
+            ?? throw new InvalidOperationException($"Missing {typeof(T).Name} capability for model plugin '{name}'.");
+
     // Null config means explicit verification of the entire catalog.
     public static ServerProviders Load(string? root, OrgRuntimeConfig? config = null, Action<string, string>? verified = null)
     {
@@ -90,7 +113,6 @@ internal static class ServerPlugins
         string? id = null;
         try
         {
-            if (Bundles.Value.Length == 0) throw new InvalidDataException("Missing server plugin bundle.");
             foreach (var bundle in Bundles.Value)
             {
                 id = bundle.Manifest.Id;

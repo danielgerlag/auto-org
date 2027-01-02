@@ -179,7 +179,7 @@ The server never downloads plugins at startup.
 | Bundled package | Exports |
 | --- | --- |
 | `local` | In-memory, JSON KV, hash-chained log, artifact directory, local embedding index and Git graph memory. JSON directory actor, inbox, reminder and thread stores. Local files and local-directory sandbox. |
-| `postgres` | Actor, inbox, reminder and thread stores, plus `postgres_kv` and `postgres_log` memory. |
+| `postgres` | Actor, inbox, reminder and thread stores, `postgres_kv` and `postgres_log` memory, and `storage:postgres` for the control plane and hosted profile. |
 | `docker` | Docker sandbox with `docker` and `oci` names. |
 | `foundry`, `bedrock`, `vertex`, `openrouter`, `github-copilot`, `copilot-sdk` | One model driver per package. The two Copilot binding names are `github_copilot` and `copilot_sdk`. |
 
@@ -188,6 +188,21 @@ registration checks and provider registry. Selecting an export loads the whole
 package. The local package supplies default memory. The server reserves bundled
 IDs and export names. Use `plugin verify --all` to load all bundled and installed
 packages, including those absent from the current bindings.
+
+### Building a minimal server
+
+Provider projects are build inputs for the bundled ZIPs. The server loads their
+implementations through shared contracts. PostgreSQL owns its database driver,
+connection pools, migrations, registry, task and signature stores, and hosted
+accounts and history. Orleans obtains its ADO.NET driver from the package.
+
+To omit every embedded plugin, run
+`dotnet publish src/maf/AutoOrg.Server -p:BundleServerPlugins=false -o out/minimal`.
+A basic actor-only appliance can run with in-memory state. Install packages in
+the appliance plugin directory for additional capabilities. API and hosted
+profiles use bundled providers. Keep the default distribution for those profiles.
+Desktop sign-in supports OpenRouter and GitHub Copilot. Hosted connections use
+the server's restricted HTTP client.
 
 ### Optional packages
 
@@ -266,9 +281,19 @@ Use a matching server SDK version. The registration assembly shares the
 runtime's domain types, so test compatibility before upgrading.
 
 For model-only plugins, `--entry-type` can name a public `IOrgModelDriverFactory`.
+A factory may also implement `IModelAuthenticationProvider` for configuration
+validation, `ISandboxCredentialProvider` for sandbox credentials, or
+`IModelConnectionProvider` for connection probes and host-supplied HTTP clients.
+`IModelSignInProvider`, `IModelCatalogProvider` and `IModelPricingProvider` expose
+interactive sign-in, catalog URLs and price parsing. These interfaces live in
+`AutoOrg.Runtime.Maf`. Implementing them does not change the hosted allowlist.
+
+Control-plane packages implement `IAutoOrgPlugin` and call
+`ServerProviders.RegisterStorage` with an `IControlPlaneStorage` implementation.
+The store and hosted contracts live in `AutoOrg.Plugin.Abstractions`.
 Storage and sandbox packages can implement `IRuntimePlugin` from `AutoOrg.Runtime`.
 Repeat `--export kind:name` for every registration. Supported kinds are
-`memory`, `model`, `sandbox`, `actor`, `inbox`, `reminder`, `thread`, `file`
+`memory`, `model`, `sandbox`, `actor`, `inbox`, `reminder`, `thread`, `file`, `storage`
 and `messaging`. A persistence package can supply several factories under one
 backend name. Declare each separately. Schema 2 manifests select packages
 by the configured bindings. The host compares actual registrations with the

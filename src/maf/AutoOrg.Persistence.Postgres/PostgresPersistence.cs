@@ -1791,7 +1791,7 @@ public sealed class PostgresReminderStore : IReminderStore, IDisposable
 /// exact; scope depth is a count cached for one second plus local admits (soft). <c>LISTEN/NOTIFY autoorg_inbox_ready</c>
 /// wakes dispatchers on every pod.
 /// </summary>
-public sealed class PostgresInboxStore : IInboxStore, IDisposable
+public sealed class PostgresInboxStore : IFencedInboxStore, IDisposable
 {
     private const string NotifyChannel = "autoorg_inbox_ready";
     private static readonly string[] OpenStatuses = [InboxStatus.Queued, InboxStatus.Leased];

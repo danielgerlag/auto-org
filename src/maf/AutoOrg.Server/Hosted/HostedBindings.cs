@@ -1,7 +1,5 @@
 using AutoOrg.Core;
 using AutoOrg.Runtime;
-using AutoOrg.Runtime.GitHubCopilot;
-using AutoOrg.Runtime.OpenRouter;
 
 namespace AutoOrg.Server;
 
@@ -12,7 +10,7 @@ namespace AutoOrg.Server;
 /// </summary>
 internal static class HostedBindings
 {
-    private static readonly string[] ModelProviders = [OpenRouterProviders.Name, GitHubCopilotProviders.Name];
+    internal static readonly string[] ModelProviders = ["openrouter", "github_copilot"];
 
     public static void Check(OrgBindingsConfig bindings, OutboundHttp outbound)
     {

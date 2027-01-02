@@ -17,7 +17,7 @@ public static class OpenRouterModelDriver
     public static void Register() => OrgModelDriverRegistry.Register(new OpenRouterDriverFactory());
 }
 
-public sealed class OpenRouterDriverFactory : IOrgModelDriverFactory
+public sealed partial class OpenRouterDriverFactory : IModelConnectionProvider, IModelSignInProvider, IModelCatalogProvider, IModelPricingProvider
 {
     public string Name => OpenRouterProviders.Name;
     public IOrgModelDriver Create(OrgRuntimeConfig config) => new OpenRouterChatDriver(config);

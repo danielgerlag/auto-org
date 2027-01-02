@@ -87,6 +87,11 @@ public sealed class OutboxRetryWindowException(DateTimeOffset firstFailedAt, str
 /// </summary>
 public interface ITemporaryFailure;
 
+public class StoreBusyException(string message, int retryAfterSeconds = 1) : Exception(message), ITemporaryFailure
+{
+    public int RetryAfterSeconds { get; } = Math.Max(1, retryAfterSeconds);
+}
+
 /// <summary>Sorts delivery failures by whether they can pass.</summary>
 public static class DeliveryFailures
 {

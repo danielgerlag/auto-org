@@ -19,8 +19,17 @@ public static class GitHubCopilotModelDriver
     public static void Register() => OrgModelDriverRegistry.Register(new GitHubCopilotDriverFactory());
 }
 
-public sealed class GitHubCopilotDriverFactory : IOrgModelDriverFactory
+public sealed class GitHubCopilotDriverFactory : IModelConnectionProvider
 {
+    public string DefaultEndpoint => GitHubCopilotProviders.DefaultEndpoint;
+    public IOrgModelDriver Create(OrgRuntimeConfig config, HttpClient outbound) => new GitHubCopilotChatDriver(config, outbound);
+    public HttpRequestMessage Probe(string endpoint, bool defaultService)
+    {
+        var request = new HttpRequestMessage(HttpMethod.Get, $"{endpoint}/models");
+        request.Headers.Add("Copilot-Integration-Id", GitHubCopilotProviders.DefaultIntegrationId);
+        return request;
+    }
+
     public string Name => GitHubCopilotProviders.Name;
     public IOrgModelDriver Create(OrgRuntimeConfig config) => new GitHubCopilotChatDriver(config);
 }

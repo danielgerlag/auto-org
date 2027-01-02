@@ -1,7 +1,6 @@
 using System.Text.Json.Nodes;
 using AutoOrg.Core;
 using AutoOrg.Runtime;
-using AutoOrg.Runtime.Foundry;
 using Microsoft.AspNetCore.Builder;
 using Microsoft.AspNetCore.Http;
 
@@ -233,7 +232,9 @@ internal sealed class OrgLifecycleHttp(
         }
         var bindings = options.Desktop?.CheckDeployedBindings(toml, spec) ?? DeploymentRequests.ParseBindings(toml);
         DeploymentRequests.ValidateBindings(bindings, baseBindingsDir);
-        FoundryModelDriver.ValidateAuthentication(OrgRuntimeConfig.FromParsed(bindings, spec, baseBindingsDir));
+        var authConfig = OrgRuntimeConfig.FromParsed(bindings, spec, baseBindingsDir);
+        foreach (var auth in ServerPlugins.ControlPlane.Models.OfType<AutoOrg.Runtime.Maf.IModelAuthenticationProvider>())
+            auth.ValidateAuthentication(authConfig);
         return bindings;
     }
 

@@ -16,7 +16,7 @@
     <ServerPlugin Include="../AutoOrg.Plugin.Local/AutoOrg.Plugin.Local.csproj" Id="local" Bundle="true"
                   Entry="AutoOrg.Plugin.Local.Plugin" Exports='["memory:in_memory","memory:json_kv","memory:jsonl_hash_log","memory:artifact_dir","memory:foundry_embeddings","memory:git_memory_graph","actor:json_dir","thread:json_dir","reminder:json_dir","inbox:json_dir","file:local","file:file","file:filesystem","sandbox:local_dir"]' />
     <ServerPlugin Include="../AutoOrg.Plugin.Postgres/AutoOrg.Plugin.Postgres.csproj" Id="postgres" Bundle="true"
-                  Entry="AutoOrg.Plugin.Postgres.Plugin" Exports='["actor:postgres","inbox:postgres","reminder:postgres","thread:postgres","memory:postgres_kv","memory:postgres_log"]' />
+                  Entry="AutoOrg.Plugin.Postgres.Plugin" Exports='["storage:postgres","actor:postgres","inbox:postgres","reminder:postgres","thread:postgres","memory:postgres_kv","memory:postgres_log"]' />
     <ServerPlugin Include="../AutoOrg.Plugin.Pgvector/AutoOrg.Plugin.Pgvector.csproj" Id="pgvector" Bundle="false"
                   Entry="AutoOrg.Plugin.Pgvector.Plugin" Exports='["memory:postgres_pgvector"]' />
     <ServerPlugin Include="../AutoOrg.Sandbox.Docker/AutoOrg.Sandbox.Docker.csproj" Id="docker" Bundle="true"
@@ -43,14 +43,14 @@
                   Exports='["messaging:azure-storage"]' />
     <ServerPlugin Include="../../messaging/AutoOrg.Messaging.Kafka/AutoOrg.Messaging.Kafka.csproj" Id="kafka" Bundle="false"
                   Exports='["messaging:kafka"]' />
-    <_Bundle Include="@(ServerPlugin->WithMetadataValue('Bundle','true'))" />
+    <_Bundle Condition="'$(BundleServerPlugins)' != 'false'" Include="@(ServerPlugin->WithMetadataValue('Bundle','true'))" />
     <ProjectReference Include="@(_Bundle)" Exclude="@(ProjectReference)" ReferenceOutputAssembly="false" PrivateAssets="all" />
   </ItemGroup>
 
   <!-- Keep bundled archives inside the executable, including single-file and dotnet tool builds.
        Always publish portable class libraries, even when cross-publishing a self-contained server. -->
   <Target Name="EmbedServerPlugins" BeforeTargets="AssignTargetPaths" DependsOnTargets="ResolveProjectReferences"
-          Condition="'$(DesignTimeBuild)' != 'true'">
+          Condition="'$(DesignTimeBuild)' != 'true' and '@(_Bundle)' != ''">
     <PropertyGroup>
       <_BundleRoot>$(MSBuildProjectDirectory)/$(IntermediateOutputPath)server-plugins/</_BundleRoot>
     </PropertyGroup>
@@ -64,7 +64,7 @@
              RemoveProperties="RuntimeIdentifier;PublishAot;PublishTrimmed;PublishReadyToRun;IncludeNativeLibrariesForSelfExtract;IncludeAllContentForSelfExtract;EnableCompressionInSingleFile;UseAppHost;NoBuild;PublishRelease;_CommandLineDefinedRuntimeIdentifier" />
     <!-- The shared contract assemblies are resolved by the host load context. -->
     <ItemGroup>
-      <_Shared Include="$(_BundleRoot)*/*.pdb;$(_BundleRoot)*/AutoOrg.Core.dll;$(_BundleRoot)*/AutoOrg.Runtime.dll;$(_BundleRoot)*/AutoOrg.Runtime.Maf.dll;$(_BundleRoot)*/AutoOrg.Persistence.Postgres.dll;$(_BundleRoot)*/Npgsql.dll" />
+      <_Shared Include="$(_BundleRoot)*/*.pdb;$(_BundleRoot)*/AutoOrg.Core.dll;$(_BundleRoot)*/AutoOrg.Runtime.dll;$(_BundleRoot)*/AutoOrg.Runtime.Maf.dll;$(_BundleRoot)*/AutoOrg.Plugin.Abstractions.dll" />
     </ItemGroup>
     <Delete Files="@(_Shared)" />
     <WriteLinesToFile File="$(_BundleRoot)%(_Bundle.Id)/plugin.json" Overwrite="true"

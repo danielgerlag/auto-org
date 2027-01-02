@@ -2,9 +2,7 @@ using System.Text.Json;
 using System.Text.Json.Nodes;
 using AutoOrg.Core;
 using AutoOrg.Runtime;
-using AutoOrg.Runtime.GitHubCopilot;
 using AutoOrg.Runtime.Maf;
-using AutoOrg.Runtime.OpenRouter;
 using Microsoft.AspNetCore.Builder;
 using Microsoft.AspNetCore.Http;
 
@@ -105,7 +103,7 @@ internal sealed class DesktopConnections
     {
         if (_profile.Hosted is null) return OrgModelDriverRegistry.CreateAll(config);
         var http = _profile.Outbound.Create(TimeSpan.FromMinutes(10));
-        return [new OpenRouterChatDriver(config, http, http), new GitHubCopilotChatDriver(config, http)];
+        return HostedBindings.ModelProviders.Select(name => ServerPlugins.Model<IModelConnectionProvider>(name).Create(config, http));
     }
 
     public IReadOnlyList<IOrgModelDriver> Drivers(OrgDeploymentRecord org, OrgRuntimeConfig config) =>
