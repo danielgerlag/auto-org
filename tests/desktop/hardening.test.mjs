@@ -159,12 +159,15 @@ test('a line ending that only some readers see can’t hide a change', async () 
   const live = await ai.call('propose_change', { org_id: org, go_live: true });
   await user.enroll(live.data.consentUrl);
   await user.decide(live.data.consentUrl);
-  const reply = await on.http('POST', `/v1/orgs/${org}/upgrade`, { aorgSource: hiddenChange, bindingsToml: `${bindings(bank.url)}# note\r# more\n` });
+  const malformed = await on.http('POST', `/v1/orgs/${org}/upgrade`, { aorgSource: hiddenChange, bindingsToml: `${bindings(bank.url)}# note\r# more\n` });
+  assert.equal(malformed.status, 422, malformed.text);
+  assert.match(malformed.text, /Invalid TOML/);
+  const reply = await on.http('POST', `/v1/orgs/${org}/upgrade`, { aorgSource: hiddenChange, bindingsToml: `${bindings(bank.url)}# note\n# more\n# visible change\n` });
   assert.equal(reply.status, 202, reply.text);
-  for (const text of ['Every changed line', 'Changes what its tools connect to.']) {
-    const point = reply.json.points.find(p => p.text === text);
-    assert.match(point?.detail ?? "", /\r/, "the diff shows every differing character: " + text);
-  }
+  const sourcePoint = reply.json.points.find(p => p.text === 'Every changed line');
+  assert.match(sourcePoint?.detail ?? "", /\r/, "the source diff shows every differing character");
+  const bindingsPoint = reply.json.points.find(p => p.text === 'Changes what its tools connect to.');
+  assert.match(bindingsPoint?.detail ?? "", /visible change/, "valid binding changes remain visible");
   await user.page.goto(reply.json.consentUrl);
   await user.page.getByText('[U+000D]').first().waitFor({ state: 'attached' });
 });

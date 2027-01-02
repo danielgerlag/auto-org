@@ -2,6 +2,10 @@ using System.Globalization;
 using System.Text.Json;
 using System.Text.Json.Nodes;
 using System.Text.RegularExpressions;
+using Tomlyn;
+using Tomlyn.Model;
+using Tomlyn.Parsing;
+using Tomlyn.Syntax;
 
 namespace AutoOrg.Core;
 
@@ -381,7 +385,7 @@ public sealed record OrgBindingsConfig(
 public sealed class OrgBindingsValidationException(string message) : Exception(message);
 
 /// <summary>
-/// Clean, zero-dependency parser and validator for declarative `aorg.&lt;env&gt;.toml` binding overlays.
+/// TOML parser and validator for declarative `aorg.&lt;env&gt;.toml` binding overlays.
 /// Enforces that every `[tunables]` override stays strictly within its `.aorg`-verified `tunable(default, min..max)` range!
 /// </summary>
 public static class OrgBindingsLoader
@@ -389,8 +393,15 @@ public static class OrgBindingsLoader
     public static OrgBindingsConfig LoadFile(string path)
     {
         var full = Path.GetFullPath(path);
-        var dotenv = LoadNearestDotEnv(Path.GetDirectoryName(full));
-        return Parse(File.ReadAllText(full), dotenv);
+        try
+        {
+            var dotenv = LoadNearestDotEnv(Path.GetDirectoryName(full));
+            return Parse(File.ReadAllText(full), dotenv);
+        }
+        catch (OrgBindingsValidationException ex)
+        {
+            throw new OrgBindingsValidationException($"Invalid bindings file '{full}': {ex.Message}");
+        }
     }
 
     public static OrgBindingsConfig Parse(string toml, IReadOnlyDictionary<string, string>? fallbackEnv = null)
@@ -403,6 +414,7 @@ public static class OrgBindingsLoader
         string toml, IReadOnlyDictionary<string, string>? fallbackEnv, IReadOnlySet<string>? blockedEnvironmentVariables,
         bool expandEnvironmentVariables = true)
     {
+        var document = ParseToml(toml);
         string Expand(string value) => expandEnvironmentVariables
             ? ExpandEnvVars(value, fallbackEnv, blockedEnvironmentVariables)
             : value;
@@ -447,6 +459,7 @@ public static class OrgBindingsLoader
 
         void FlushSection()
         {
+            ValidateSection(section, sectionIsArrayTable, currentRawProps, currentProps);
             if (MessagingTables.Owns(section))
             {
                 messaging.Add(section, sectionIsArrayTable, currentRawProps, value => TomlValue(value, Expand));
@@ -590,9 +603,11 @@ public static class OrgBindingsLoader
                     foreach (var (rk, rv) in existingPrincipals) rolePrincipals[rk] = rv;
                 foreach (var (pk, pv) in currentProps)
                 {
-                    if (pk.StartsWith("role_principal.", StringComparison.Ordinal))
+                    var prefix = pk.StartsWith("role_principal.", StringComparison.Ordinal) ? "role_principal."
+                        : pk.StartsWith("role_principals.", StringComparison.Ordinal) ? "role_principals." : null;
+                    if (prefix is not null)
                     {
-                        var roleName = pk["role_principal.".Length..];
+                        var roleName = pk[prefix.Length..];
                         var items = pv.Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
                         if (items.Length > 0) rolePrincipals[roleName] = items;
                     }
@@ -662,7 +677,7 @@ public static class OrgBindingsLoader
                     throw new OrgBindingsValidationException($"[mcp_server.tools.{toolName}] is declared more than once.");
                 mcpServerTools[toolName] = ParseMcpServerToolSection(toolName, currentRawProps, currentProps);
             }
-            else if (section.StartsWith("mcp_server.", StringComparison.Ordinal))
+            else if (section.StartsWith("mcp_server.", StringComparison.Ordinal) && section != "mcp_server.tools")
                 throw new OrgBindingsValidationException($"Unknown section [{section}]. Expected [mcp_server.tools.<name>].");
             else if (section == "events" || section.StartsWith("events.", StringComparison.Ordinal))
             {
@@ -841,43 +856,25 @@ public static class OrgBindingsLoader
                         SandboxWorkspace: trimmedWorkspace);
                 }
             }
+            else if (section.Length > 0 && !IsProviderSection(section) && !IsParentSection(section))
+                throw new OrgBindingsValidationException($"Unknown section [{section}].");
             currentProps.Clear();
             currentRawProps.Clear();
         }
 
-        foreach (var rawLine in toml.Split('\n'))
+        void Assign(KeyValueSyntax assignment)
         {
-            var line = StripComment(rawLine).Trim();
-            if (line.Length == 0) continue;
-            if (line.StartsWith('[') && !line.EndsWith(']') && MessagingTables.Owns(line.TrimStart('[').Trim()))
-                throw new OrgBindingsValidationException("Unterminated messaging section.");
-
-            if (line.StartsWith("[[", StringComparison.Ordinal) && line.EndsWith("]]", StringComparison.Ordinal))
-            {
-                FlushSection();
-                section = line[2..^2].Trim();
-                sectionIsArrayTable = true;
-                continue;
-            }
-
-            if (line.StartsWith('[') && line.EndsWith(']'))
-            {
-                FlushSection();
-                section = line[1..^1].Trim();
-                sectionIsArrayTable = false;
-                continue;
-            }
-
-            int eq = line.IndexOf('=');
-            if (MessagingTables.Owns(section) && (eq <= 0 || line.StartsWith('[')))
-                throw new OrgBindingsValidationException($"Invalid assignment in [{section}].");
-            if (eq <= 0) continue;
-            var key = Unquote(line[..eq].Trim());
-            var val = line[(eq + 1)..].Trim();
+            var keyText = Slice(toml, assignment.Key!).Trim();
+            var key = MessagingTables.Owns(section) ? Unquote(keyText) : AssignmentKey(assignment.Key!);
+            var val = Slice(toml, assignment.Value!);
+            if (assignment.Value is not StringValueSyntax) val = StripValueComments(val);
+            var expanded = assignment.Value is StringValueSyntax str ? str.Value ?? "" : Unquote(val);
+            if (section.Length == 0)
+                throw new OrgBindingsValidationException($"Unknown key '{key}' at the top level. Expected a bindings section such as [actors] or [server].");
 
             if (MessagingTables.Owns(section))
             {
-                if (key.Contains('.') && key == line[..eq].Trim())
+                if (key.Contains('.') && key == keyText)
                     throw new OrgBindingsValidationException($"Quote dotted destinations in [{section}].");
                 if (!currentRawProps.TryAdd(key, val))
                     throw new OrgBindingsValidationException($"Duplicate key '{key}' in [{section}].");
@@ -889,17 +886,32 @@ public static class OrgBindingsLoader
                     bag = new Dictionary<string, string>(StringComparer.Ordinal);
                     providerSections[section] = bag;
                 }
-                bag[key] = Expand(Unquote(val));
+                if (!bag.TryAdd(key, Expand(expanded)))
+                    throw new OrgBindingsValidationException($"Duplicate key '{key}' in [{section}].");
             }
             else if (section == "tunables")
-                tunables[key] = double.Parse(val, CultureInfo.InvariantCulture);
+            {
+                if (!double.TryParse(val, CultureInfo.InvariantCulture, out var tunable))
+                    throw new OrgBindingsValidationException($"[tunables].{key} must be a number.");
+                if (!tunables.TryAdd(key, tunable))
+                    throw new OrgBindingsValidationException($"Duplicate key '{key}' in [{section}].");
+            }
             else
             {
-                if ((section == "mcp_server" || section.StartsWith("mcp_server.tools.", StringComparison.Ordinal) || section.StartsWith("events.", StringComparison.Ordinal)) && currentRawProps.ContainsKey(key))
+                if (currentRawProps.ContainsKey(key))
                     throw new OrgBindingsValidationException($"Duplicate key '{key}' in [{section}].");
-                currentProps[key] = Expand(Unquote(val));
+                currentProps[key] = Expand(expanded);
                 currentRawProps[key] = val;
             }
+        }
+
+        foreach (var assignment in document.KeyValues) Assign(assignment);
+        foreach (var table in document.Tables)
+        {
+            FlushSection();
+            section = TableName(table.Name!);
+            sectionIsArrayTable = table is TableArraySyntax;
+            foreach (var assignment in table.Items) Assign(assignment);
         }
         FlushSection();
         if (ingressTargets.Count > 0)
@@ -964,6 +976,173 @@ public static class OrgBindingsLoader
             mcpServerBinding) { Events = events, Messaging = messaging.Build() };
     }
 
+    private static DocumentSyntax ParseToml(string toml)
+    {
+        var document = SyntaxParser.Parse(toml, "bindings.toml", validate: true);
+        var problem = document.Diagnostics.FirstOrDefault(d => d.Kind == DiagnosticMessageKind.Error);
+        if (problem is not null)
+        {
+            var line = problem.Span.Start.Line;
+            var key = toml.Split('\n').ElementAtOrDefault(line);
+            var eventArgument = key is null ? null : Regex.Match(key, @"^\s*(with\.[A-Za-z0-9_-]+)\s*=");
+            var hint = eventArgument?.Success == true
+                ? $" '{eventArgument.Groups[1].Value}' must be text in quotes, a number, true, false, a list, or an object such as {{ key = \"value\" }}, on one line."
+                : "";
+            throw new OrgBindingsValidationException($"Invalid TOML at line {line + 1}, column {problem.Span.Start.Column + 1}: {problem.Message}{hint}");
+        }
+        try
+        {
+            // Syntax parsing alone does not reject duplicate or conflicting dotted keys/tables.
+            _ = TomlSerializer.Deserialize<TomlTable>(toml);
+        }
+        catch (TomlException ex)
+        {
+            throw new OrgBindingsValidationException($"Invalid TOML: {ex.Message}");
+        }
+        return document;
+    }
+
+    private static string Slice(string toml, SyntaxNode node) => toml.Substring(node.Span.Offset, node.Span.Length);
+
+    private static string KeyPart(BareKeyOrStringValueSyntax part) =>
+        part is StringValueSyntax str ? str.Value ?? "" : ((BareKeySyntax)part).Key!.Text ?? "";
+
+    private static string AssignmentKey(KeySyntax key) =>
+        string.Join(".", new[] { KeyPart(key.Key!) }.Concat(key.DotKeys.Select(d => KeyPart(d.Key!))));
+
+    private static string TableName(KeySyntax key)
+    {
+        static string Part(BareKeyOrStringValueSyntax part)
+        {
+            var text = KeyPart(part);
+            return text.Contains('.') || text.Any(c => !char.IsAsciiLetterOrDigit(c) && c is not '_' and not '-') ? $"\"{text}\"" : text;
+        }
+        return string.Join(".", new[] { Part(key.Key!) }.Concat(key.DotKeys.Select(d => Part(d.Key!))));
+    }
+
+    private static readonly string[] StructuralSections =
+        ["models", "judges", "memories", "tools", "externs", "skills", "tunables", "threads", "actors", "files",
+         "checkpointer", "telemetry", "shadow", "copilot", "server", "ingress", "delivery", "sandboxes", "agents",
+         "mcp_server", "events", "messaging", "inputs", "outputs"];
+
+    private static readonly string[] ParentSections =
+        ["models", "models.tiers", "judges", "judges.decision_tiers", "memories", "tools", "externs", "skills", "agents",
+         "sandboxes.profiles", "ingress.targets", "delivery.targets", "mcp_server.tools", "tunables"];
+
+    private static bool IsParentSection(string section) => ParentSections.Contains(section, StringComparer.Ordinal);
+
+    private static readonly string[] ServerKeys =
+        ["ingress_hmac_secret", "egress_webhook_url", "egress_hmac_secret", "role_task_mode", "role_task_hmac_secret",
+         "role_task_webhook_url", "admin_api_key", "oidc_authority", "oidc_audience", "jwt_hmac_secret", "jwt_issuer",
+         "jwt_audience", "ingress_require_timestamp", "ingress_max_skew_sec", "admin_role", "cluster_forward_timeout_sec",
+         "orleans_response_timeout_sec"];
+    private static readonly string[] ToolKeys =
+        ["backend", "transport", "command", "args", "url", "cwd", "timeout_sec", "cost_usd_per_call", "sandbox_profile",
+         "sandbox_scope", "sandbox_workspace"];
+    private static readonly string[] ExternKeys = ["backend", "url", "timeout_sec", "module", "export", "fuel"];
+    private static readonly string[] CompactionKeys =
+        ["strategy", "trigger_tokens", "trigger_ratio", "keep_last_turns", "summarizer_tier", "max_tool_result_chars"];
+
+    private static void ValidateSection(string section, bool array, Dictionary<string, string> raw, Dictionary<string, string> expanded)
+    {
+        if (section.Length == 0) return;
+        if (array && !MessagingTables.Owns(section) && !(section.StartsWith("sandboxes.profiles.", StringComparison.Ordinal)
+            && (section.EndsWith(".seed_files", StringComparison.Ordinal) || section.EndsWith(".credentials", StringComparison.Ordinal))))
+            throw new OrgBindingsValidationException($"[{section}] cannot be an array of tables.");
+        if (section == "models") AllowKeys(section, raw, ["tiers"], ["tiers."]);
+        else if (section == "judges") AllowKeys(section, raw, ["decision_tiers"], ["decision_tiers."]);
+        if (IsParentSection(section))
+        {
+            if (raw.Count > 0)
+                throw new OrgBindingsValidationException($"Assignments in [{section}] are not supported. Use a named table such as [{section}.<name>].");
+            return;
+        }
+
+        if (section == "server") AllowKeys(section, raw, ServerKeys, ["role_principal.", "role_principals."]);
+        else if (section == "telemetry") AllowKeys(section, raw, ["otlp_endpoint", "service_name", "replay_log"]);
+        else if (section == "shadow") AllowKeys(section, raw, ["bundle", "tunables_file", "divergence_log", "sample_rate"]);
+        else if (section == "copilot") AllowKeys(section, raw, ["cwd", "github_token", "use_logged_in_user", "cli_path"]);
+        else if (section == "threads.compaction" || section.StartsWith("agents.", StringComparison.Ordinal) && section.EndsWith(".compaction", StringComparison.Ordinal))
+            AllowKeys(section, raw, CompactionKeys);
+        else if (section.StartsWith("agents.", StringComparison.Ordinal))
+            AllowKeys(section, raw, ["sandbox_profile", "sandbox_workspace"]);
+        else if (section.StartsWith("tools.", StringComparison.Ordinal))
+            AllowKeys(section, raw, ToolKeys, ["map.", "subcommand.", "env.", "header."]);
+        else if (section.StartsWith("externs.", StringComparison.Ordinal))
+            AllowKeys(section, raw, ExternKeys, ["header."]);
+        else if (section.StartsWith("skills.", StringComparison.Ordinal))
+            AllowKeys(section, raw, ["source"]);
+        else if (section == "actors")
+        {
+            expanded.TryGetValue("backend", out var value);
+            string[]? actorKeys = value?.Trim().ToLowerInvariant() switch
+            {
+                null or "" or "in_memory" or "json_dir" => ["backend", "path"],
+                "postgres" => ["backend", "path", "connection_string", "host", "port", "database", "db", "username", "user", "password",
+                    "password_file", "password_refresh_sec", "ssl_mode", "trust_server_certificate", "max_pool_size", "pool_timeout_sec", "max_pool_waiters"],
+                "azure_table" => ["backend", "path", "connection_string", "table_endpoint", "account_url", "account_name",
+                    "managed_identity_client_id", "azure_managed_identity_client_id", "table", "reminders_table", "inbox_table"],
+                "cosmos" => ["backend", "path", "connection_string", "endpoint", "managed_identity_client_id", "database", "container",
+                    "reminders_container", "inbox_container", "disable_ssl_verify"],
+                _ => null // Plugin backends own their option bags.
+            };
+            if (actorKeys is not null)
+                AllowKeys(section, raw, actorKeys, allowUnknown: value?.Trim().ToLowerInvariant() is "postgres" or "azure_table" or "cosmos");
+        }
+        else if (section == "threads")
+        {
+            var backend = expanded.TryGetValue("backend", out var value) ? value.Trim().ToLowerInvariant() : "in_memory";
+            if (backend is "in_memory" or "json_dir") AllowKeys(section, raw, ["backend", "path", "ttl_hours"]);
+        }
+        else if (section == "checkpointer")
+        {
+            var backend = expanded.TryGetValue("backend", out var value) ? value.Trim().ToLowerInvariant() : "memory";
+            if (backend is "memory" or "sqlite") AllowKeys(section, raw, ["backend", "path", "connection_string"]);
+        }
+        else if (section.StartsWith("models.", StringComparison.Ordinal) && !section.StartsWith("models.tiers.", StringComparison.Ordinal)
+            || section.StartsWith("judges.", StringComparison.Ordinal) && !section.StartsWith("judges.decision_tiers.", StringComparison.Ordinal)
+            || section.StartsWith("threads.", StringComparison.Ordinal) && section != "threads.compaction"
+            || section.StartsWith("ingress.", StringComparison.Ordinal) && !section.StartsWith("ingress.targets.", StringComparison.Ordinal)
+            || section.StartsWith("delivery.", StringComparison.Ordinal) && !section.StartsWith("delivery.targets.", StringComparison.Ordinal)
+            || section.StartsWith("sandboxes.", StringComparison.Ordinal) && !section.StartsWith("sandboxes.profiles.", StringComparison.Ordinal))
+            throw new OrgBindingsValidationException($"Unknown section [{section}].");
+        else if (section.StartsWith("sandboxes.profiles.", StringComparison.Ordinal))
+        {
+            var rest = section["sandboxes.profiles.".Length..];
+            if (rest.EndsWith(".seed_files", StringComparison.Ordinal))
+                AllowKeys(section, raw, ["src", "file_store_scope", "file_id", "dest", "readonly"]);
+            else if (rest.EndsWith(".credentials", StringComparison.Ordinal))
+                AllowKeys(section, raw, ["name", "hosts", "header", "scheme", "secret_env", "secret_value"]);
+            else if (rest.EndsWith(".cloud_identity", StringComparison.Ordinal))
+                AllowKeys(section, raw, ["aws_role_arn", "aws_region", "aws_sts_endpoint", "azure_managed_identity_client_id",
+                    "azure_tenant_id", "azure_token_endpoint", "gcp_service_account", "gcp_token_endpoint", "token_ttl_sec"]);
+        }
+    }
+
+    private static void AllowKeys(string section, Dictionary<string, string> raw, string[] keys, string[]? groups = null, bool allowUnknown = false)
+    {
+        foreach (var key in raw.Keys)
+            if (!keys.Contains(key, StringComparer.Ordinal)
+                && !(groups?.Any(group => key.StartsWith(group, StringComparison.Ordinal) && key.Length > group.Length) ?? false)
+                && (!allowUnknown || keys.Any(known => IsLikelyTypo(key, known))))
+                throw new OrgBindingsValidationException($"Unknown key '{key}' in [{section}]. Expected one of: {string.Join(", ", keys.Concat(groups?.Select(g => g + "<name>") ?? []))}.");
+    }
+
+    private static bool IsLikelyTypo(string key, string known)
+    {
+        if (Math.Abs(key.Length - known.Length) > 1) return false;
+        if (key.Length == known.Length)
+        {
+            var different = Enumerable.Range(0, key.Length).Where(i => key[i] != known[i]).ToArray();
+            return different.Length == 1 || different.Length == 2 && different[1] == different[0] + 1
+                && key[different[0]] == known[different[1]] && key[different[1]] == known[different[0]];
+        }
+        var (shorter, longer) = key.Length < known.Length ? (key, known) : (known, key);
+        var i = 0;
+        while (i < shorter.Length && shorter[i] == longer[i]) i++;
+        return shorter.AsSpan(i).SequenceEqual(longer.AsSpan(i + 1));
+    }
+
     private static readonly string[] EventKeys =
         ["url", "command", "args", "tool", "resource", "event", "every", "items", "id", "message", "sender", "target", "max_per_hour", "backfill"];
     private static readonly string[] EventKeyGroups = ["header.", "env.", "with.", "map.", "ignore."];
@@ -978,9 +1157,6 @@ public static class OrgBindingsLoader
             if (!EventKeys.Contains(key, StringComparer.Ordinal) && !EventKeyGroups.Any(g => key.StartsWith(g, StringComparison.Ordinal) && key.Length > g.Length))
                 throw new OrgBindingsValidationException(
                     $"Unknown key '{key}' in {where}. Expected one of: {string.Join(", ", EventKeys.Concat(EventKeyGroups.Select(g => g + "<name>")))}.");
-
-        // Other sections keep the backslashes of double-quoted text as they are, and changing that would change existing files.
-        expanded = raw.ToDictionary(p => p.Key, p => p.Value.StartsWith('"') ? ParseStringArray(p.Value, expand)[0] : expanded[p.Key], StringComparer.Ordinal);
 
         Exception No(string what) => new OrgBindingsValidationException($"{where}: {what}");
         string? Text(string key) => expanded.TryGetValue(key, out var v) && !string.IsNullOrWhiteSpace(v) ? v.Trim() : null;
@@ -1398,7 +1574,7 @@ public static class OrgBindingsLoader
     private static bool IsProviderSection(string section) =>
         section.Length > 0
         && !section.Contains('.', StringComparison.Ordinal)
-        && section is not ("tunables" or "threads" or "actors" or "files" or "checkpointer" or "telemetry" or "shadow" or "copilot" or "server" or "ingress" or "delivery" or "sandboxes" or "agents" or "mcp_server" or "events" or "messaging" or "inputs" or "outputs");
+        && !StructuralSections.Contains(section, StringComparer.Ordinal);
 
     private static SandboxBindingEntry ParseSandboxesSection(
         Dictionary<string, string> raw,
@@ -2080,15 +2256,51 @@ public static class OrgBindingsLoader
         }
     }
 
-    private static string StripComment(string line)
+    private static string StripValueComments(string value)
     {
         var quote = '\0';
-        for (int i = 0; i < line.Length; i++)
+        var multiline = false;
+        var result = new System.Text.StringBuilder();
+        for (int i = 0; i < value.Length; i++)
         {
-            if (quote == '\0' ? line[i] is '"' or '\'' : line[i] == quote && (quote == '\'' || line[i - 1] != '\\')) quote = quote == '\0' ? line[i] : '\0';
-            else if (line[i] == '#' && quote == '\0') return line[..i];
+            var c = value[i];
+            if (quote == '\0')
+            {
+                if (c == '#')
+                {
+                    while (i < value.Length && value[i] != '\n') i++;
+                    if (i < value.Length) result.Append('\n');
+                    continue;
+                }
+                if (c is '"' or '\'')
+                {
+                    quote = c;
+                    multiline = i + 2 < value.Length && value[i + 1] == c && value[i + 2] == c;
+                    if (multiline) { result.Append(c).Append(c).Append(c); i += 2; continue; }
+                }
+            }
+            else if (quote == '"' && c == '\\' && i + 1 < value.Length)
+            {
+                result.Append(c).Append(value[++i]);
+                continue;
+            }
+            else if (c == quote)
+            {
+                if (!multiline) quote = '\0';
+                else
+                {
+                    var end = i;
+                    while (end < value.Length && value[end] == quote) end++;
+                    if (end - i >= 3)
+                    {
+                        result.Append(value.AsSpan(i, end - i));
+                        i = end - 1; quote = '\0'; multiline = false; continue;
+                    }
+                }
+            }
+            result.Append(c);
         }
-        return line;
+        return result.ToString();
     }
 
     private static string Unquote(string s)
@@ -2098,6 +2310,14 @@ public static class OrgBindingsLoader
 
     private static List<string> ParseStringArray(string raw, Func<string, string> expand)
     {
+        var source = "value = " + raw.Trim();
+        var parsed = SyntaxParser.Parse(source, "bindings.toml", validate: true);
+        if (parsed.KeyValues.FirstOrDefault()?.Value is ArraySyntax array)
+            return [.. array.Items.Select(item => expand(item.Value is StringValueSyntax str
+                ? str.Value ?? "" : Slice(source, item.Value!)))];
+        if (parsed.KeyValues.FirstOrDefault()?.Value is StringValueSyntax single)
+            return [expand(single.Value ?? "")];
+
         var list = new List<string>();
         var s = raw.Trim();
         if (s.StartsWith('[') && s.EndsWith(']')) s = s[1..^1];

@@ -8,6 +8,7 @@
   </PropertyGroup>
 
   <ItemGroup>
+    <PackageReference Include="Tomlyn" Version="2.11.1" />
     <InternalsVisibleTo Include="AutoOrg.Verify" />
     <InternalsVisibleTo Include="AutoOrg.Runtime.Orleans" />
     <InternalsVisibleTo Include="AutoOrg.Tests" />
