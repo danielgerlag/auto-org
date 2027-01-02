@@ -133,7 +133,17 @@ def test_shared_actor_codec_fixture_and_strict_unknown_work():
     assert isinstance(entry.state.fields["metadata"]["__set__"], list)
     assert entry.state.fields["record_count"] == 9223372036854775806
     assert serialize_actor_entry(entry) == raw
-    entry.state.effect_ledger.update({"once:Pay.send", "gate:Manager:request"})
+    assert entry.state.effect_ledger == {"once:Pay.send", "gate:Manager:request"}
+    for mutation in json.loads(fixture.with_name("actor-v1-invalid.json").read_text()):
+        invalid = deepcopy(raw)
+        record = invalid
+        for part in mutation["path"]:
+            record = record[part]
+        if "remove" in mutation:
+            del record[mutation["remove"]]
+        record.update(mutation["add"])
+        with pytest.raises(ValueError, match=mutation["error"]):
+            _deserialize_entry(invalid)
     assert serialize_actor_entry(entry)["state"]["effect_ledger"] == ["gate:Manager:request", "once:Pay.send"]
     for malformed in ("once:Pay.send", [123], None):
         invalid = deepcopy(raw)

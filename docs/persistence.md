@@ -486,6 +486,12 @@ The local `json_kv`, `artifact_dir`, and `foundry_embeddings` formats share atom
 | Multi-node `.NET` or `Python` Rendezvous cluster (AKS) | `[actors] backend = "postgres"` + `OrgClusterRouter` over Kubernetes Headless DNS + 2s background stale-outbox reaper |
 | Multi-node `.NET` Orleans cluster (AKS) | `AutoOrg.Runtime.Orleans` (`OrgActorGrain` + Azure Table `AutoOrgStore` + clustering & durable SLA Reminders) |
 
+## Actor document v1
+
+The complete example in `tests/fixtures/persistence/actor-v1.json` round-trips through both codecs. The top level contains `schema_version` (integer 1), `actor_name`, `key`, `state` and `pending_batches`. In `state`, `set_fields` identifies arrays in `fields` that represent sets. Keep `processed_ids`, `stashed_envelopes` and any `effect_ledger` and `actor_version` together. In-memory names such as Python’s `processed_envelope_ids` differ from the wire contract.
+
+For a noncanonical export, stop writers and back it up. Convert structural names such as `SchemaVersion` to `schema_version` and `PendingBatches` to `pending_batches`. Rename `state.processed_envelope_ids` to `state.processed_ids` and change effect kind `emit_message` to `emit` only after checking its envelope. Preserve application keys in fields, payloads and arguments, all identities, ordering and retry metadata. If two spellings coexist, reconcile them against the authoritative history before importing. Both readers reject aliases even alongside canonical keys and reject unknown effect kinds. Verify a round trip on a copy before resuming delivery.
+
 ## Verifying persistence contracts
 
 The full provider job runs six PostgreSQL takeover cases in a disposable schema. Both MAF and LangGraph start as owner, die after commit, during an unacknowledged call or after a partial checkpoint, then restart with duplicate input after the peer recovers. A local receiver records every attempt and deduplicates applications by key. The partial case loses another response on the peer to check the original retry window.
