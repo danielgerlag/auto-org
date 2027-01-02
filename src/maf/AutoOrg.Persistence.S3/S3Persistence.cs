@@ -149,7 +149,7 @@ public sealed class S3FileStore : ObjectFileStore, IFileStoreStartupCheck, IDisp
             InputStream = stream,
             ContentType = contentType,
             AutoCloseStream = false
-        }, ct), ct).ConfigureAwait(false);
+        }, ct), ct, missingKeyAllowed: false).ConfigureAwait(false);
     }
 
     protected override async Task<Stream> OpenObjectAsync(string key, long maxBytes, CancellationToken ct)
@@ -176,7 +176,7 @@ public sealed class S3FileStore : ObjectFileStore, IFileStoreStartupCheck, IDisp
     public Task CheckAvailabilityAsync(CancellationToken ct = default)
         => CallAsync(() => _client.HeadBucketAsync(new HeadBucketRequest { BucketName = Bucket }, ct), ct, bucketProbe: true);
 
-    private async Task<T> CallAsync<T>(Func<Task<T>> call, CancellationToken ct, bool bucketProbe = false)
+    private async Task<T> CallAsync<T>(Func<Task<T>> call, CancellationToken ct, bool bucketProbe = false, bool missingKeyAllowed = true)
     {
         try
         {
@@ -187,9 +187,11 @@ public sealed class S3FileStore : ObjectFileStore, IFileStoreStartupCheck, IDisp
         {
             // S3-compatible stores can return a generic 404 for both a missing key and a missing bucket.
             await CheckAvailabilityAsync(ct).ConfigureAwait(false);
+            if (!missingKeyAllowed)
+                throw new FileStoreException(FileStoreErrorKind.Unavailable, "S3 file store is unavailable (request failed).", ex);
             throw;
         }
-        catch (AmazonS3Exception ex) when (!bucketProbe && IsNotFound(ex))
+        catch (AmazonS3Exception ex) when (!bucketProbe && missingKeyAllowed && IsNotFound(ex))
         {
             throw;
         }

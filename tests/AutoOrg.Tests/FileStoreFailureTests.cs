@@ -86,6 +86,54 @@ public sealed class FileStoreFailureTests : IDisposable
         Assert.Equal(2, s3.HeadCalls);
     }
 
+    [Theory]
+    [InlineData(null)]
+    [InlineData("NotFound")]
+    [InlineData("NoSuchKey")]
+    public async Task S3_MissingKeyOnUpload_IsUnavailable_WhileReadAndDeleteKeepMissingSemantics(string? code)
+    {
+        var s3 = FakeS3Client.Create();
+        using var store = new S3FileStore(s3.Proxy, "bucket");
+        var file = await store.PutBytesAsync("scope", new byte[] { 1 }, "text/plain");
+        s3.Failure = new AmazonS3Exception("private upload detail") { ErrorCode = code, StatusCode = HttpStatusCode.NotFound };
+
+        var upload = await Assert.ThrowsAsync<FileStoreException>(() => store.PutBytesAsync("scope", new byte[] { 1 }, "text/plain"));
+        Assert.Equal(FileStoreErrorKind.Unavailable, upload.Kind);
+        Assert.DoesNotContain("private upload detail", upload.Message);
+        Assert.IsType<AmazonS3Exception>(upload.InnerException);
+        Assert.Equal(code == "NoSuchKey" ? 0 : 1, s3.HeadCalls);
+
+        s3.Failure = null;
+        Assert.Null(await store.OpenReadAsync("scope", "missing"));
+        Assert.Null(await store.StatAsync("scope", "missing"));
+        Assert.False(await store.DeleteAsync("scope", "missing"));
+        Assert.NotNull(await store.StatAsync("scope", file.Id));
+    }
+
+    [Fact]
+    public async Task Appliance_S3Generic404OnUpload_Returns503EvenWhenBucketProbeSucceeds()
+    {
+        var s3 = FakeS3Client.Create();
+        using var store = new S3FileStore(s3.Proxy, "bucket");
+        var port = FreePort();
+        await using var server = await BuildAsync(port, "[files]\nbackend = \"s3\"\nbucket = \"bucket\"\n",
+            providers => providers.RegisterFile("s3", (_, _) => store));
+        await server.App.StartAsync();
+        try
+        {
+            s3.Failure = new AmazonS3Exception("private upload detail") { StatusCode = HttpStatusCode.NotFound };
+            using var http = new HttpClient { BaseAddress = new Uri($"http://127.0.0.1:{port}") };
+            var response = await http.PostAsync("/v1/files", new ByteArrayContent([1]));
+            Assert.Equal(HttpStatusCode.ServiceUnavailable, response.StatusCode);
+            Assert.Equal(TimeSpan.FromSeconds(1), response.Headers.RetryAfter?.Delta);
+            using var json = JsonDocument.Parse(await response.Content.ReadAsStringAsync());
+            Assert.Equal("store_unavailable", json.RootElement.GetProperty("code").GetString());
+            Assert.DoesNotContain("private upload detail", json.RootElement.GetRawText());
+            Assert.Equal(2, s3.HeadCalls);
+        }
+        finally { await server.App.StopAsync(); }
+    }
+
     [Fact]
     public async Task S3_LazyReadFailures_AreTranslated_AndSeekableResponsesStillSupportRanges()
     {
