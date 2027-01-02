@@ -1292,6 +1292,8 @@ public sealed class OrgFabricEngine : IOrgIngressEngine, IOutboxStatsSource, IAs
 
     public async Task DeliverOutputAsync(ExternalOutputEvent output, CancellationToken ct)
     {
+        using var delivery = EnterDelivery(ct, allowClosing: _enclosing.Exists);
+        ct = delivery.Token;
         if (DeliverExternalOutput is { } deliveries)
             foreach (Func<ExternalOutputEvent, CancellationToken, Task> deliver in deliveries.GetInvocationList())
             {

@@ -401,6 +401,39 @@ public sealed class OrgFabricEngineDisposalTests
         Assert.Empty(engine.GetExternalOutputs("K"));
     }
 
+    [Fact]
+    public async Task DirectOutputDelivery_IsCancelledByEngineShutdownAndRejectedAfterward()
+    {
+        await using var engine = Engine(new BlockingExtern());
+        var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var cancelled = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        engine.DeliverExternalOutput += async (_, ct) =>
+        {
+            using var registration = ct.Register(() => cancelled.TrySetResult());
+            entered.TrySetResult();
+            await release.Task.ConfigureAwait(false);
+            if (ct.IsCancellationRequested) cancelled.TrySetResult();
+        };
+        var output = new ExternalOutputEvent(DateTimeOffset.UtcNow, "e1", "K", "Worker", "Done", Payload("K", 1));
+        var delivery = engine.DeliverOutputAsync(output, CancellationToken.None);
+        await entered.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        var stopping = engine.DisposeAsync().AsTask();
+        try
+        {
+            await cancelled.Task.WaitAsync(TimeSpan.FromSeconds(10));
+            await stopping.WaitAsync(TimeSpan.FromSeconds(5));
+            Assert.False(delivery.IsCompleted);
+            release.TrySetResult();
+            await Assert.ThrowsAnyAsync<OperationCanceledException>(() => delivery.WaitAsync(TimeSpan.FromSeconds(5)));
+            Assert.Empty(engine.GetExternalOutputs("K"));
+            var error = await Assert.ThrowsAsync<ObjectDisposedException>(() =>
+                engine.DeliverOutputAsync(output, CancellationToken.None));
+            Assert.Equal(nameof(OrgFabricEngine), error.ObjectName);
+        }
+        finally { release.TrySetResult(); }
+    }
+
     [Theory]
     [InlineData(false)]
     [InlineData(true)]
