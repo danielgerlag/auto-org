@@ -17,6 +17,11 @@ internal partial class OrleansCertificationAdapter
         var actions = parameters["actions"]!.AsArray().Select(a => a!.GetValue<string>()).ToArray();
         return parameters["model"]!.GetValue<string>() switch
         {
+            "distributed-budget" => BudgetModelAsync(actions, ct),
+            "role-decisions" => RoleModelAsync(actions, ct),
+            "reminder" or "stash-replay" => TemporalAsync(parameters["model"]!.GetValue<string>(), actions, ct),
+            "crash-recovery" => RunCrashAsync(parameters, ct),
+            "concurrent-turns" => ScheduleAsync(actions, ct),
             "ordered-tool-delivery" => OrderedDeliveryAsync(actions, ct),
             "reentrant-upgrade" => ReentrantUpgradeAsync(actions, ct),
             var name => throw new ArgumentException($"Unknown Orleans model: {name}")

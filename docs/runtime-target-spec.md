@@ -337,28 +337,43 @@ aorg certify --adapter "node dist/tck-adapter.js" --json
 ### Checking live executions against TLA+ models
 
 ```bash
+aorg certify --builtin dotnet --model all
+aorg certify --builtin orleans --model all --json
+aorg certify --adapter "python -m autoorg.tck_adapter" --model all
 aorg certify --builtin dotnet --model ordered-tool-delivery
 aorg certify --builtin orleans --model reentrant-upgrade --json
 aorg certify --adapter "python -m autoorg.tck_adapter" --model reentrant-upgrade
 aorg certify --builtin orleans --replay /path/to/counterexample.json
 ```
 
-Use either model with any of these three targets. Orleans needs the matching `aorg-server` beside the CLI or on PATH. LangGraph uses SQLite. Each history starts with fresh storage. The CLI checks the sequence of observations at controlled barriers and the identity of each tool attempt against a finite model. The host can take internal steps between barriers. Only the external tool is scripted.
+Use `--model all` for all 33 histories, or select one of the eight profiles below. Each profile runs on all three targets. Orleans needs the matching `aorg-server` beside the CLI or on PATH. LangGraph uses SQLite. Each history starts with fresh storage. The CLI checks the sequence of observations at controlled barriers and the identity of each tool attempt against a finite model. The host can take internal steps between barriers. External services are local test doubles.
 
 | Model | Required histories | What the CLI checks |
 |---|---:|---|
 | `ordered-tool-delivery` | 8 | Fail A before application or lose its acknowledgement after application. Commit B on the same key. Optionally reopen storage or reactivate the grain. Retry A or release the hold. B must wait until retry succeeds or the operator intervenes. Retries keep the same operation ID and B has a distinct ID. |
 | `reentrant-upgrade` | 2 | Suspend Work on a read-only tool. Start an upgrade during suspension or after Work commits. Rename amount to total. Check the committed value 12 and a single processed Work ID before and after redelivery. |
+| `concurrent-turns` | 10 | Explore all six start and finish orders for two distinct reentrant turns plus four overlapping schedules for two deliveries of one ID. Check that staged output stays private during suspension and that commits preserve counter updates, processed IDs and output counts. |
+| `crash-recovery` | 3 | Terminate an isolated worker before commit, after commit before dispatch, or after external application before acknowledgement. Start another process on the same store. Inspect state, processed IDs, pending work and destination applications, recover, redeliver and repeat. |
+| `reminder` | 4 | Arm, optionally replace under another correlation, optionally cancel, restart and tick. Check the registration, callback correlation, tick count and removal. |
+| `stash-replay` | 2 | Stash Work behind a closed gate. Optionally restart. Open the gate, interrupt delivery after the replay is queued, recover and repeat Work. Inspect stash, pending replay, hit count and deduplication state. |
+| `distributed-budget` | 2 | Hold a 60-cent reservation against a one-dollar cap. Try a competing 60-cent charge from another key and a control charge on an independent correlation in both orders. Check rejection, dead-lettering, correlation isolation and settlement. |
+| `role-decisions` | 2 | Evaluate a midpoint, equality and above-threshold input in two orders. Observe rounded scores, committed decisions and role assignments in actual outbox order. |
 
-For ordering, the fake destination deduplicates by operation ID. The operator action discards A in standalone stores and releases its hold in Orleans. Later manual requeue after release is outside this profile. Recovery exercises a retained store or grain reactivation, without simulating a process crash. The check covers these finite schedules on one key. It establishes neither general liveness nor correctness for every interleaving.
+**Scope of the evidence**
 
-Use `--depth N` to bound input actions per history (default 5). Larger values cannot extend the embedded model. A cutoff that excludes required histories returns `incomplete`. Use `--timeout-ms N` for the adapter operation deadline (default 60000). Use `--json` to capture the model digest, total TLC state count across both profiles, required and completed histories and actual observations. Exit 0 means `bounded-pass` for the selected histories. A replay checks just one history. All model results leave `certified` false. Exit 1 means `violation`, `incomplete` or `harness-error`. Exit 2 indicates usage errors and 130 indicates cancellation.
+* The crash profile terminates only the disposable local adapter processes launched for that history. MAF uses a JSON directory, LangGraph uses SQLite and Orleans uses a single-grain file store for the test silo. The destination records attempts and deduplicates applications by operation ID. These tests do not simulate disk loss or provider failover.
+* In the other recovery histories, Orleans deactivates and reactivates a grain. Standalone engines reopen local stores. Releasing a dead-letter hold discards A in standalone stores and permits overtaking in Orleans. Later manual requeue after release is outside this profile.
+* Reminder probes advance a controlled clock and poll due rows on standalone engines. Orleans invokes the callback for a registered reminder directly. They check scheduling semantics without measuring wall-clock latency.
+* The budget profile checks concurrent actor keys on every host. The two .NET targets additionally exercise two MAF engines sharing an in-memory distributed agent ledger, including reconciliation of a 60-cent reservation to 40 cents of usage. LangGraph's actor budget is local. A pass makes no claim about a multi-node deployment.
+* The schedules cover the listed barriers and bounds. A bounded pass cannot establish general liveness or correctness for arbitrary interleavings.
+
+Use `--depth N` to bound input actions per history (default 5). Larger values cannot extend the embedded model. A cutoff that excludes required histories returns `incomplete`. Use `--timeout-ms N` for the adapter operation deadline (default 60000). Use `--json` to capture the model digest, total TLC state count across the five specifications, required and completed histories per profile, action and adjacent-pair coverage, and actual observations. Exit 0 means `bounded-pass` for the selected histories. A replay checks just one history. All model results leave `certified` false. Exit 1 means `violation`, `incomplete` or `harness-error`. Exit 2 indicates usage errors and 130 indicates cancellation.
 
 The CLI tries the shortest histories first and reports the first divergent event. On violation it writes a temporary counterexample file. Copy it to retain it. Replay takes the target from the command line, validates the model digest and matches the input schedule to the embedded oracle. It ignores expectations in the file.
 
 #### Generating the histories
 
-The CLI works offline. CI uses TLC to explore `specs/tla/certify/RuntimeCompliance.tla` and verify the embedded histories. Each reachable state includes its input and observation history, preserving paths with identical final business state. The model allows termination when a history finishes. The exporter checks coverage of all prefixes and requires TLC to detect mutants for overtaking, stale migration and duplicate processing. Run `python scripts/export_certify_models.py` to regenerate the artifact or append `--check` to verify it. Set `TLA2TOOLS_JAR` or install TLC at `~/.aorg/tools/tla2tools.jar`.
+The CLI works offline. CI uses TLC to explore the five specifications in `specs/tla/certify/` and verify the embedded histories. Each reachable state includes its input and observation history, preserving paths with identical final business state. The model allows termination when a history finishes. The exporter checks coverage of all prefixes and requires TLC to detect 17 injected faults across the specifications. Run `python scripts/export_certify_models.py` to regenerate the artifact or append `--check` to verify it. Set `TLA2TOOLS_JAR` or install TLC at `~/.aorg/tools/tla2tools.jar`.
 
 #### Implementing the model adapter
 
@@ -366,6 +381,9 @@ Advertise `run_model` in `hello.capabilities` for an external adapter that suppo
 
 * For `park` or `lose`, submit Changed with label and envelope ID A and fail the first write permanently before or after recording it. For `queue`, submit B. For `recover`, reopen and recover. For `retry` or `release`, intervene on A and drain. Append each actual label on invocation and its operation ID to the parallel ID list. Append `held` or `clear` after each action according to the observed hold.
 * For `init`, `suspend`, `migrate`, `resume` and `replay`, use Desk on key K, messages Init and Work and their names as IDs. Report the field and value at initialization, `suspended` at tool entry and `pending` when migration waits. At completed barriers report the actual field, value and processed Work ID count, for example `total=12:1`. Report premature completion as `early`. The ID list is empty for this model.
+* For concurrent turns, `distinct` uses IDs left and right with increments 1 and 2. `copies` uses ID left and increment 1 for both calls. Block each start in the read tool, then release only the named turn on `finishleft` or `finishright`. Report output count initially and at each suspension, and state, ID count and output count after each finish.
+* For crash recovery, both local workers receive the same temporary directory basename in `session`. The first receives `point` set to `precommit`, `postcommit` or `postapply`. Create `barrier` in the session directory at that point and block until terminated. Persist each write attempt before blocking at postapply. The second receives `point` set to `restart`. Return the complete attempt log with stable IDs and snapshots in the order hits, processed count, pending count, distinct applications.
+* For reminders, stash, budgets and decisions, use the supplied bundle and the action sequences in `Temporal.tla` and `Policy.tla`. Return observed values at the barriers in the table above. The embedded `RuntimeCompliance.json` lists exact event encodings for adapter implementers.
 
 ### Comparing generated workflows
 

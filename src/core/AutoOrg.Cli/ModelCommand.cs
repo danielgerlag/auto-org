@@ -8,7 +8,7 @@ namespace AutoOrg.Cli;
 internal static class ModelCommand
 {
     internal const string Usage = "aorg certify (--builtin dotnet|orleans | --adapter <command>) "
-        + "(--model ordered-tool-delivery|reentrant-upgrade [--depth N] | --replay <file>) [--timeout-ms N] [--json]";
+        + "(--model all|ordered-tool-delivery|reentrant-upgrade|concurrent-turns|crash-recovery|distributed-budget|reminder|stash-replay|role-decisions [--depth N] | --replay <file>) [--timeout-ms N] [--json]";
 
     internal sealed record History(string Model, string[] Actions, string[] Events);
     private sealed record Profile(string Digest, int States, History[] Histories);
@@ -74,12 +74,13 @@ internal static class ModelCommand
             model = saved.Model;
             required = profile.Histories.Where(h => h.Model == model && h.Actions.SequenceEqual(saved.Actions)).ToArray();
         }
-        else required = profile.Histories.Where(h => h.Model == model).OrderBy(h => h.Actions.Length).ToArray();
+        else required = profile.Histories.Where(h => model == "all" || h.Model == model).OrderBy(h => h.Actions.Length).ToArray();
         if (required.Length == 0) throw new ArgumentException(Usage);
 
         var evidence = new List<object>();
         string runtime = builtin ?? "external";
         int completed = 0;
+        History? current = null;
         static object Coverage(IEnumerable<History> histories) => new
         {
             actions = histories.SelectMany(h => h.Actions).Distinct().Order(StringComparer.Ordinal).ToArray(),
@@ -89,12 +90,21 @@ internal static class ModelCommand
         int Report(string status, string? error = null, string? path = null)
         {
             bool passed = status == "bounded-pass";
+            var profiles = required.GroupBy(h => h.Model).Select(g => new
+            {
+                model = g.Key,
+                required = g.Count(),
+                completed = required.Take(completed).Count(h => h.Model == g.Key)
+            }).ToArray();
             var report = new { status, passed, certified = false, runtime, model, profile.Digest,
                 modelStates = profile.States, depth, replay = replay != null, required = required.Length,
-                completed, coverage = new { required = Coverage(required), passed = Coverage(required.Take(completed)) },
+                completed, profiles, current = current == null ? null : new { current.Model, current.Actions },
+                coverage = new { required = Coverage(required), passed = Coverage(required.Take(completed)) },
                 evidence, error, counterexample = path };
             stdout.WriteLine(options.ContainsKey("--json") ? JsonSerializer.Serialize(report, Json)
                 : $"{model} on {runtime}: {status} ({completed}/{required.Length} histories, depth {depth})"
+                + (model == "all" ? string.Concat(profiles.Select(p => $"\n  {p.model} {p.completed}/{p.required}")) : "")
+                + (current == null ? "" : $"\n{current.Model} [{string.Join(", ", current.Actions)}]")
                 + (error == null ? "" : $"\n{error}") + (path == null ? "" : $"\nCounterexample: {path}"));
             return passed ? 0 : 1;
         }
@@ -114,32 +124,52 @@ internal static class ModelCommand
                 if (!hello.Capabilities.Contains("run_model")) return Report("incomplete", "Missing run_model capability");
             }
             JsonObject Manifest(string source) => new ComparisonCase(source, "", new JsonObject()).Manifest();
-            var request = new JsonObject { ["model"] = model, ["protocol"] = RuntimeCertificationHarness.ProtocolVersion };
-            if (command != null)
-            {
-                request["bundle"] = Manifest(model == "reentrant-upgrade" ? ActorModelSources.BeforeModel : ActorModelSources.OrderedModel);
-                if (model == "reentrant-upgrade") request["nextBundle"] = Manifest(ActorModelSources.AfterModel);
-            }
+            var requests = new Dictionary<string, JsonObject>();
             foreach (var history in required)
             {
+                current = history;
                 if (history.Actions.Length > depth) return Report("incomplete", "Depth excludes a required schedule");
+                if (!requests.TryGetValue(history.Model, out var template))
+                {
+                    template = new JsonObject { ["model"] = history.Model, ["protocol"] = RuntimeCertificationHarness.ProtocolVersion };
+                    if (command != null && history.Model != "crash-recovery")
+                    {
+                        template["bundle"] = Manifest(history.Model switch
+                        {
+                            "concurrent-turns" => TurnSchedule.Source,
+                            "reentrant-upgrade" => ActorModelSources.BeforeModel,
+                            "ordered-tool-delivery" => ActorModelSources.OrderedModel,
+                            "distributed-budget" => ActorPolicySources.BudgetModel,
+                            "role-decisions" => ActorPolicySources.RoleModel,
+                            "reminder" => ActorTemporalSources.ReminderModel,
+                            "stash-replay" => ActorTemporalSources.StashModel,
+                            _ => throw new InvalidDataException($"Unknown profile {history.Model}")
+                        });
+                        if (history.Model == "reentrant-upgrade") template["nextBundle"] = Manifest(ActorModelSources.AfterModel);
+                    }
+                    requests.Add(history.Model, template);
+                }
+                var request = template.DeepClone().AsObject();
                 request["actions"] = JsonSerializer.SerializeToNode(history.Actions);
-                var response = await adapter.InvokeAsync("run_model", request.DeepClone().AsObject(), ct);
+                var response = history.Model == "crash-recovery"
+                    ? new TckResponse(true, await CrashProbe.RunAsync(builtin, command, request, timeout, ct))
+                    : await adapter.InvokeAsync("run_model", request, ct);
                 if (!response.Ok) return Report("incomplete", response.Describe());
                 string[] Read(string name) => response.Result?[name]?.AsArray()
                     .Select(v => v!.GetValue<string>()).ToArray() ?? throw new InvalidDataException($"Missing {name}");
                 var events = Read("events");
                 var ids = Read("ids");
                 var error = Check(history, events, ids);
-                evidence.Add(new { history.Actions, events, ids, error });
+                evidence.Add(new { history.Model, history.Actions, events, ids, error });
                 if (error != null)
                 {
                     var path = Path.Combine(Directory.CreateTempSubdirectory("aorg-model-").FullName, "counterexample.json");
-                    var trace = new { profile.Digest, model, history.Actions, expected = history.Events, events, ids, runtime, error };
+                    var trace = new { profile.Digest, history.Model, history.Actions, expected = history.Events, events, ids, runtime, error };
                     await File.WriteAllTextAsync(path, JsonSerializer.Serialize(trace, Json), ct);
                     return Report("violation", error, path);
                 }
                 completed++;
+                current = null;
             }
             return Report("bounded-pass");
         }

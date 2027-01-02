@@ -19,9 +19,21 @@ def run_model(params: dict[str, Any]) -> dict[str, Any]:
     actions = params["actions"]
     if not isinstance(actions, list) or not all(isinstance(a, str) for a in actions):
         raise ValueError("Expected a list of model actions")
+    if params["model"] == "crash-recovery":
+        from .tck_crash import run_crash
+        return run_crash(params)
     with TemporaryDirectory(prefix="aorg-model-") as directory:
         config = Path(directory) / "bindings.toml"
         config.write_text('[actors]\nbackend = "sqlite"\npath = "actors.db"\n', encoding="utf-8")
+        if params["model"] in ("reminder", "stash-replay"):
+            from .tck_temporal import run_temporal
+            return run_temporal(config, params["bundle"], params["model"], actions)
+        if params["model"] in ("distributed-budget", "role-decisions"):
+            from .tck_policy import run_policy
+            return run_policy(config, params["bundle"], params["model"], actions)
+        if params["model"] == "concurrent-turns":
+            from .tck_schedule import run_schedule
+            return run_schedule(config, params["bundle"], actions)
         if params["model"] == "ordered-tool-delivery":
             return _delivery(config, params["bundle"], actions)
         if params["model"] == "reentrant-upgrade":
