@@ -86,6 +86,14 @@ class RoleTaskNotFoundError(LookupError):
 _RECOVERY_CONCURRENCY = 8
 
 
+def _failed_call(batch: dict[str, Any]) -> dict[str, Any] | None:
+    index = failed_effect(batch)
+    if (batch.get("dead") and batch.get("first_failed_at_utc") and not batch.get("never_sent")
+            and index < len(batch["effects"]) and batch["effects"][index]["kind"] == "invoke_tool"):
+        return batch["effects"][index]
+    return None
+
+
 def _describe_effect(batch: dict[str, Any]) -> str:
     """What failed, or what the batch delivers next, for people."""
     effects, index = batch["effects"], failed_effect(batch)
@@ -745,6 +753,7 @@ class AutoOrgLangGraphEngine:
             "correlationId": batch["correlation_id"],
             "createdAtUtc": batch["created_at_utc"],
             "effect": _describe_effect(batch),
+            "canConfirmCall": _failed_call(batch) is not None,
             "attempts": batch.get("attempts", 0),
             "lastError": batch.get("last_error"),
             "firstFailedAtUtc": batch.get("first_failed_at_utc"),
@@ -817,15 +826,39 @@ class AutoOrgLangGraphEngine:
         return next(((entry.actor_name, entry.key, batch) for entry in self.actor_store.load_all()
                      for batch in entry.pending_batches if batch["batch_id"] == batch_id), None)
 
-    def discard_dead_outbox_batch(self, batch_id: str) -> BatchResult:
-        found = self._find_batch(batch_id)
-        if found is None:
-            return BatchResult(BatchChange.NOT_FOUND)
-        actor, key, batch = found
-        if not self.actor_store.discard_dead_batch(actor, key, batch_id):
-            return BatchResult(BatchChange.WRONG_STATUS, actor, key)
-        self._record_flight(batch["correlation_id"], f"{actor}[{key}]", "OUTBOX_BATCH_DISCARDED", f"batch={batch_id}")
-        return BatchResult(BatchChange.DONE, actor, key)
+    def confirm_dead_outbox_call(
+        self, batch_id: str, version: str | None = None, decided_by: str = "operator",
+    ) -> BatchResult:
+        """The service verified success. Skip this call and resume the remaining work at recovery."""
+        def change(actor: str, key: str, batch: dict[str, Any], owner: str) -> BatchChange:
+            call = _failed_call(batch)
+            if call is None:
+                return BatchChange.NO_FAILED_CALL
+            if not self.actor_store.requeue_batch(actor, key, batch_id, owner, dead=True, restart_window=False,
+                                                  delivered_through=failed_effect(batch) + 1):
+                return BatchChange.DELIVERING
+            self._record_flight(batch["correlation_id"], f"{actor}[{key}]", "OUTBOX_CALL_CONFIRMED",
+                                f"batch={batch_id} by={decided_by} call={_describe_effect(batch)} "
+                                f"idem={call['idempotency_key']} effect={call['effect_id']}")
+            return BatchChange.DONE
+
+        return self._change_failed(batch_id, True, version, change)
+
+    def discard_dead_outbox_batch(
+        self, batch_id: str, version: str | None = None, decided_by: str = "operator",
+    ) -> BatchResult:
+        """Discard the failed effect and all remaining work under the operator lease."""
+        def change(actor: str, key: str, batch: dict[str, Any], owner: str) -> BatchChange:
+            if not self.actor_store.acknowledge(actor, key, batch_id, owner=owner):
+                return BatchChange.DELIVERING
+            index = failed_effect(batch)
+            dropped = [e["effect_id"] for e in batch["effects"][index:]]
+            dropped.extend(e["envelope_id"] for e in batch["replay_envelopes"][max(0, index - len(batch["effects"])):])
+            self._record_flight(batch["correlation_id"], f"{actor}[{key}]", "OUTBOX_BATCH_DISCARDED",
+                                f"batch={batch_id} by={decided_by} effect={_describe_effect(batch)} dropped={','.join(dropped)}")
+            return BatchChange.DONE
+
+        return self._change_failed(batch_id, True, version, change)
 
     def _recover_entries(self, entries: list[Any], reason: str = "reaper", catch_per_batch: bool = False) -> int:
         recovered = 0

@@ -567,6 +567,7 @@ class ActorStateStore:
 
     def requeue_batch(
         self, actor_name: str, key: str, batch_id: str, owner: str, *, dead: bool, restart_window: bool,
+        delivered_through: int = 0,
     ) -> bool:
         """Makes a batch due now, with a new count of attempts. `dead` is the state it must be in: dead, or failed and tried
         again by itself. False when it isn't, or when `owner` no longer holds a live lease on it. `restart_window` also
@@ -575,6 +576,9 @@ class ActorStateStore:
             batch = _find_batch(current, batch_id)
             if batch is None or not is_failed(batch, dead):
                 return False
+            if delivered_through:
+                # Record a verified success and requeue the suffix in the same fenced write.
+                advance(batch, delivered_through)
             clear_failure(batch, keep_first=not restart_window)
             batch.pop("dead", None)
             return True

@@ -135,6 +135,14 @@ Meanwhile, later tool calls of the same actor instance wait. To see what is wait
 
 In .NET, give the calls of a custom tool a timeout. A sweep doesn't wait for a call that hangs, so other actors are still retried. But the call blocks its own actor instance until it returns or the host restarts, and one engine retries at most 8 actor instances at once.
 
+#### Reconciling a lost tool response in LangGraph
+
+If a payment times out, look it up at the provider using its idempotency key. Pass the version you reviewed from `engine.list_dead_outbox_batches()`. A changed version means you must inspect the new failure before deciding.
+
+- If the provider verifies success and `canConfirmCall` is true, use `engine.confirm_dead_outbox_call(batch_id, version=version, decided_by="reviewer")` or admin `POST /outbox/dead/{batchId}/confirm-call?version=...`. The next recovery delivers the remaining effects without repeating the payment.
+- If repeating is safe, `engine.requeue_dead_outbox_batch(batch_id, confirmed=True, version=version)` authorizes a retry with the same key and a new retry window.
+- If the result is uncertain, leave it parked. Discarding with `engine.discard_dead_outbox_batch(batch_id, version=version, decided_by="reviewer")` drops the remaining work too.
+
 #### Failed deliveries on Orleans
 
 Grains use the same settings, kinds of failures, window and warnings. These things differ:
