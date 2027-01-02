@@ -54,7 +54,7 @@ backend = "azure_table"
 table_endpoint = "https://mystorageaccount.table.core.windows.net"
 managed_identity_client_id = "${AZURE_CLIENT_ID}"
 
-# .NET only (Python's built-in [files] store supports in_memory and local_dir)
+# .NET only (Python supports in_memory, local and optional s3 or gcs for [files])
 [files]
 backend = "azure_blob"
 blob_endpoint = "https://mystorageaccount.blob.core.windows.net"

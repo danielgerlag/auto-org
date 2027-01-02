@@ -1574,6 +1574,6 @@ public static class ActorStateStoreFactory
             var path = string.IsNullOrWhiteSpace(binding.Path) ? "data/actors" : binding.Path;
             return new JsonDirActorStateStore(Path.IsPathRooted(path) ? path : Path.Combine(baseDirectory ?? Directory.GetCurrentDirectory(), path));
         }
-        throw new NotSupportedException($"Actor store backend '{binding.Backend}' is not registered.");
+        throw new NotSupportedException($".NET [actors] backend '{binding.Backend}' is not registered. Use json_dir or register a shared storage provider such as Postgres.");
     }
 }
