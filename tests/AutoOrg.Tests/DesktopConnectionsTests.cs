@@ -1,4 +1,6 @@
 using System.Net;
+using System.Net.Sockets;
+using AutoOrg.Runtime.Maf;
 using System.Text;
 using AutoOrg.Core;
 using AutoOrg.Runtime;
@@ -448,6 +450,57 @@ public sealed class DesktopConnectionsTests : IDisposable
         Assert.True(model.ServesOrg(WithAgent, null));
 
         Assert.Contains("can't be limited", model.ProblemFor(WithAgent, Config("[models.tiers.careful]\nprovider = \"copilot_sdk\"\ndeployment = \"x\"\n")));
+    }
+
+    private sealed class ExampleDriver(string endpoint) : IModelKeyConnectionProvider
+    {
+        public string Name => "example";
+        public string DefaultEndpoint => endpoint;
+        public ModelKeyForm KeyForm => new("Example", "small", "judge");
+        public HttpRequestMessage Probe(string address, bool defaultService) => new(HttpMethod.Get, address + "/models");
+        public IOrgModelDriver Create(OrgRuntimeConfig config) => throw new NotSupportedException();
+        public IOrgModelDriver Create(OrgRuntimeConfig config, HttpClient outbound) => throw new NotSupportedException();
+    }
+
+    [Fact]
+    public async Task Plugin_key_form_obeys_host_policy_and_uses_the_registered_endpoint()
+    {
+        using var server = new TcpListener(IPAddress.Loopback, 0);
+        server.Start();
+        var endpoint = $"http://{server.LocalEndpoint}";
+        var plugins = new AutoOrg.Plugin.Abstractions.ServerProviders();
+        plugins.RegisterModel(new ExampleDriver(endpoint));
+        var store = new FileHostStore(_dir);
+        var vault = new SecretVault(new FileSecretStore(Path.Combine(_dir, "keys.json")), store, new SecretRedactor());
+        ModelConnections Connections(string exports) => new(store, vault, endpoint, OutboundHttp.ForDesktop,
+            false, plugins, HostedPluginPolicy.Create(plugins, exports));
+        var request = new ModelConnectionRequest("example", "example-test-key", "https://ignored.example", null, null, null, null);
+        var denied = Connections("none");
+        Assert.Empty(denied.KeyForms);
+        await Assert.ThrowsAsync<OrgBindingsValidationException>(() => denied.ConnectAsync(request, _ => throw new Exception(), default));
+        var allowed = Connections("model:example");
+        Assert.Single(allowed.KeyForms);
+        Assert.False(allowed.OffersOpenRouter);
+        Assert.True(allowed.ServesOrg(WithAgent, OrgBindingsLoader.Parse("[models.tiers.careful]\nprovider = \"example\"\ndeployment = \"chosen\"")));
+        using var limit = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+        var connect = allowed.ConnectAsync(request, save =>
+        {
+            Assert.Null(allowed.Current);
+            save();
+            return Task.CompletedTask;
+        }, limit.Token);
+        using var client = await server.AcceptTcpClientAsync(limit.Token);
+        using var stream = client.GetStream();
+        using var reader = new StreamReader(stream);
+        Assert.Equal("GET /models HTTP/1.1", await reader.ReadLineAsync(limit.Token));
+        while (await reader.ReadLineAsync(limit.Token) is { Length: > 0 }) { }
+        await stream.WriteAsync("HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n"u8.ToArray(), limit.Token);
+        await connect;
+        var saved = Connections("model:example").Current!;
+        Assert.Equal(("example", "Example", endpoint, "small", "judge"),
+            (saved.Driver, saved.Label, saved.Endpoint, saved.AgentModel, saved.JudgeModel));
+        Assert.Equal("example-test-key", allowed.ApplyTo(OrgBindingsLoader.Parse(""), WithAgent).Providers["example"]["api_key"]);
+        Assert.False(denied.ApplyTo(OrgBindingsLoader.Parse(""), WithAgent).Providers.ContainsKey("example"));
     }
 
     private ModelConnections Connected(ModelConnection connection)

@@ -77,7 +77,20 @@ var startupBudget = StartupRetry.BudgetFromEnvironment(Environment.GetEnvironmen
 BuiltApplianceServer server;
 try
 {
-    server = await StartupRetry.RunAsync(ct => ApplianceHostBuilder.BuildAsync(options, ct), startupBudget, Console.Error);
+    // Each attempt builds a fresh registry. Keep its classifiers until retry handling completes.
+    AutoOrg.Plugin.Abstractions.ServerProviders? providers = null;
+    server = await StartupRetry.RunWithPluginsAsync(ct =>
+    {
+        providers = null;
+        return ApplianceHostBuilder.BuildAsync(options with
+        {
+            ConfigurePlugins = plugins =>
+            {
+                providers = plugins;
+                options.ConfigurePlugins?.Invoke(plugins);
+            }
+        }, ct);
+    }, startupBudget, Console.Error, () => providers);
 }
 catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or InvalidDataException or AutoOrg.Core.OrgBindingsValidationException)
 {

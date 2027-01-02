@@ -1,0 +1,11 @@
+<Project Sdk="Microsoft.NET.Sdk" TreatAsLocalProperty="Version">
+  <PropertyGroup>
+    <TargetFramework>net10.0</TargetFramework>
+    <!-- SDK releases follow contract changes independently of server release tags. -->
+    <Version>1.0.0</Version>
+    <AssemblyVersion>1.0.0.0</AssemblyVersion>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+    <Description>Registration and lifecycle interfaces for trusted AutoOrg plugins.</Description>
+  </PropertyGroup>
+</Project>

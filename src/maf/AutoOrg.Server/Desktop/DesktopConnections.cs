@@ -337,6 +337,7 @@ internal sealed class DesktopConnections
                 spending.Add(new { org.OrgId, org.OrgName, live = !org.IsDraft, status = mine.Spend.For(org.OrgId, org.InboxScope, org.IsDraft), note = await mine.PriceNoteAsync(org, spec, ct) });
             return Results.Json(new
             {
+                keyForms = mine.Model.KeyForms, mine.Model.OffersOpenRouter,
                 model = mine.Model.Current is { } m ? new { m.Kind, m.Label, m.AgentModel, m.JudgeModel, m.ConnectedAt, problem = mine.Model.Problem } : null,
                 store = new { mine.Secrets.Store.Description, mine.Secrets.Store.Warning },
                 secrets = mine.Secrets.List().Select(s => new { s.Name, s.UpdatedAt, usedBy = known.Where(k => DesktopProfile.SecretNames(k.Org.BindingsToml).Contains(s.Name)).Select(k => k.Org.OrgName) }),

@@ -3,6 +3,7 @@ using System.Reflection;
 using System.Runtime.Loader;
 using AutoOrg.Core;
 using AutoOrg.Plugin.Abstractions;
+using AutoOrg.Plugin.Sdk;
 using AutoOrg.Runtime;
 using AutoOrg.Runtime.Maf;
 
@@ -11,7 +12,7 @@ namespace AutoOrg.Server;
 internal static class ServerPlugins
 {
     private static readonly Assembly[] Shared = [
-        typeof(IAutoOrgPlugin).Assembly, typeof(IMessagingProviderFactory).Assembly,
+        typeof(IPlugin<>).Assembly, typeof(IAutoOrgPlugin).Assembly, typeof(IMessagingProviderFactory).Assembly,
         typeof(RuntimeProviders).Assembly, typeof(IOrgModelDriverFactory).Assembly,
         // HostRetriedClientPolicy crosses the driver boundary as a System.ClientModel pipeline policy.
         typeof(System.ClientModel.Primitives.PipelinePolicy).Assembly, typeof(BinaryData).Assembly,
@@ -26,10 +27,7 @@ internal static class ServerPlugins
             foreach (var connection in bindings.Connections.Values) names.Add($"messaging:{connection.Provider}");
         if (config.MemoryBindings is { } stores)
             foreach (var store in stores.Values)
-            {
                 names.Add($"memory:{store.Backend}");
-                if (store.Backend is "foundry_embeddings" or "postgres_pgvector") names.Add("model:foundry");
-            }
         foreach (var tier in config.ModelTiers.Values)
         {
             names.Add($"model:{tier.Provider}");
@@ -38,10 +36,7 @@ internal static class ServerPlugins
         foreach (var tier in config.DecisionTiers.Values) names.Add($"model:{tier.Provider}");
         foreach (var name in config.ProviderSettings.Keys) names.Add($"model:{name}");
         if (config.SandboxBinding is { } sandbox)
-        {
             names.Add($"sandbox:{sandbox.Backend}");
-            if (sandbox.Backend == "aca_sandbox") names.Add("model:foundry");
-        }
         if (config.FileBinding is { } file) names.Add($"file:{file.Backend}");
         if (config.ThreadBinding is { } thread) names.Add($"thread:{thread.Backend}");
         if (config.ActorBinding is { } actor)
@@ -80,6 +75,22 @@ internal static class ServerPlugins
 
     public static IEnumerable<PluginManifest> Bundled => Bundles.Value.Select(b => b.Manifest);
 
+    // Installed files are immutable until process restart, just like the embedded packages.
+    // Each host still registers its own providers. Avoid loading another copy on every startup retry.
+    private static readonly System.Collections.Concurrent.ConcurrentDictionary<(string Path, string Version), Lazy<Assembly>> Installed = new();
+
+    private static Assembly OpenInstalled(string directory, PluginManifest package)
+    {
+        var key = (Path.Combine(directory, package.EntryAssembly), package.Version);
+        var entry = Installed.GetOrAdd(key, _ => new Lazy<Assembly>(() => Open(directory, package)));
+        try { return entry.Value; }
+        catch
+        {
+            Installed.TryRemove(new(key, entry));
+            throw;
+        }
+    }
+
     private static Assembly Open(string directory, PluginManifest package)
     {
         var path = Path.Combine(directory, package.EntryAssembly);
@@ -92,10 +103,8 @@ internal static class ServerPlugins
 
     private static readonly Lazy<ServerProviders> Stores = new(() =>
     {
-        var providers = new ServerProviders();
-        foreach (var bundle in Bundles.Value.Where(b => b.Manifest.Exports.Any(e => e.StartsWith("storage:", StringComparison.Ordinal))))
-            Register(providers, bundle.Manifest, bundle.Assembly.Value, null);
-        return providers;
+        var storage = Bundled.SelectMany(b => b.Exports).Where(e => e.StartsWith("storage:", StringComparison.Ordinal));
+        return LoadSelected(null, storage.ToHashSet(StringComparer.Ordinal), null);
     });
     public static IEnumerable<IControlPlaneStorage> StorageProviders => Stores.Value.Storage.Values;
 
@@ -110,28 +119,36 @@ internal static class ServerPlugins
     // Null config means explicit verification of the entire catalog.
     public static ServerProviders Load(string? root, OrgRuntimeConfig? config = null, Action<string, string>? verified = null, string? orleansStorage = null)
     {
-        var providers = new ServerProviders();
         var requested = config is null ? null : Requested(config);
         if (orleansStorage is not null) requested?.Add($"storage:{orleansStorage}");
+        return LoadSelected(root, requested, verified);
+    }
+
+    private static ServerProviders LoadSelected(string? root, ISet<string>? requested, Action<string, string>? verified)
+    {
+        var providers = new ServerProviders();
         string? id = null;
         try
         {
-            foreach (var bundle in Bundles.Value)
-            {
-                id = bundle.Manifest.Id;
-                if (requested == null || bundle.Manifest.Exports.Any(requested.Contains))
-                    Register(providers, bundle.Manifest, bundle.Assembly.Value, verified);
-            }
+            var bundles = Bundles.Value.ToDictionary(b => b.Manifest.Id);
+            var packages = Bundled.ToList();
             if (root != null)
             {
-                id = null;
                 root = Path.GetFullPath(root);
-                foreach (var package in PluginPackages.List(root, requested))
-                {
-                    id = package.Id;
-                    PluginPackages.EnsureExternal(package);
-                    Register(providers, package, Open(Path.Combine(root, id), package), verified);
-                }
+                packages.AddRange(PluginPackages.List(root, manifestOnly: true));
+            }
+            var selected = PluginCatalog.Resolve(packages, requested);
+            foreach (var package in selected)
+            {
+                id = package.Id;
+                if (!bundles.ContainsKey(id)) PluginPackages.ValidateFiles(Path.Combine(root!, id), package);
+            }
+            foreach (var package in selected)
+            {
+                id = package.Id;
+                var assembly = bundles.TryGetValue(id, out var bundle)
+                    ? bundle.Assembly.Value : OpenInstalled(Path.Combine(root!, id), package);
+                Register(providers, package, assembly, verified);
             }
             return providers;
         }
@@ -151,6 +168,8 @@ internal static class ServerPlugins
             if (!type.IsVisible) throw new InvalidDataException($"Expected a public plugin type: {typeName}");
             switch (Activator.CreateInstance(type))
             {
+                // Contravariance also admits plugins targeting just IRuntimeRegistrar.
+                case IPlugin<IServerRegistrar> sdk: sdk.Register(providers); break;
                 case IAutoOrgPlugin plugin: plugin.Register(providers); break;
                 case IRuntimePlugin runtime: runtime.Register(providers); break;
                 case IOrgModelDriverFactory model: providers.RegisterModel(model); break;

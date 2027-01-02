@@ -45,6 +45,7 @@ public sealed class ServerSecurityPolicy
     public static void ConfigureBuilder(WebApplicationBuilder builder, AutoOrgServerOptions options, ServerBindingEntry? cfg)
     {
         ConfigureLogging(builder, options);
+        if (options.Plugins is { } plugins) builder.Services.AddSingleton(plugins);
 
         var urls = new List<string> { $"http://{options.BindHost}:{options.Port}" };
         if (options.AdminPort is { } adminPort && adminPort != options.Port)

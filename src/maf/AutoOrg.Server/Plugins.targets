@@ -1,5 +1,8 @@
 <Project>
   <!-- The release packager also reads this catalog. Only bundled projects participate in server builds. -->
+  <ItemDefinitionGroup>
+    <ServerPlugin><Requires>{}</Requires></ServerPlugin>
+  </ItemDefinitionGroup>
   <ItemGroup>
     <ServerPlugin Include="../AutoOrg.Runtime.Foundry/AutoOrg.Runtime.Foundry.csproj" Id="foundry" Bundle="true"
                   Entry="AutoOrg.Runtime.Foundry.FoundryChatDriverFactory" Exports='["model:foundry"]' />
@@ -14,10 +17,12 @@
     <ServerPlugin Include="../AutoOrg.Runtime.CopilotSdk/AutoOrg.Runtime.CopilotSdk.csproj" Id="copilot-sdk" Bundle="true"
                   Entry="AutoOrg.Runtime.CopilotSdk.CopilotSdkDriverFactory" Exports='["model:copilot_sdk"]' />
     <ServerPlugin Include="../AutoOrg.Plugin.Local/AutoOrg.Plugin.Local.csproj" Id="local" Bundle="true"
+                  Requires='{"memory:foundry_embeddings":["model:foundry"]}'
                   Entry="AutoOrg.Plugin.Local.Plugin" Exports='["memory:in_memory","memory:json_kv","memory:jsonl_hash_log","memory:artifact_dir","memory:foundry_embeddings","memory:git_memory_graph","actor:json_dir","thread:json_dir","reminder:json_dir","inbox:json_dir","file:local","file:file","file:filesystem","sandbox:local_dir"]' />
     <ServerPlugin Include="../AutoOrg.Plugin.Postgres/AutoOrg.Plugin.Postgres.csproj" Id="postgres" Bundle="true"
                   Entry="AutoOrg.Plugin.Postgres.Plugin" Exports='["storage:postgres","actor:postgres","inbox:postgres","reminder:postgres","thread:postgres","memory:postgres_kv","memory:postgres_log"]' />
     <ServerPlugin Include="../AutoOrg.Plugin.Pgvector/AutoOrg.Plugin.Pgvector.csproj" Id="pgvector" Bundle="false"
+                  Requires='{"memory:postgres_pgvector":["model:foundry"]}'
                   Entry="AutoOrg.Plugin.Pgvector.Plugin" Exports='["memory:postgres_pgvector"]' />
     <ServerPlugin Include="../AutoOrg.Sandbox.Docker/AutoOrg.Sandbox.Docker.csproj" Id="docker" Bundle="true"
                   Entry="AutoOrg.Sandbox.Docker.Plugin" Exports='["sandbox:docker","sandbox:oci"]' />
@@ -28,6 +33,7 @@
     <ServerPlugin Include="../AutoOrg.Sandbox.Kubernetes/AutoOrg.Sandbox.Kubernetes.csproj" Id="kubernetes" Bundle="false"
                   Entry="AutoOrg.Sandbox.Kubernetes.Plugin" Exports='["sandbox:k8s_agent_sandbox"]' />
     <ServerPlugin Include="../AutoOrg.Persistence.AzureStorage/AutoOrg.Persistence.AzureStorage.csproj" Id="azure" Bundle="false"
+                  Requires='{"sandbox:aca_sandbox":["model:foundry"]}'
                   Entry="AutoOrg.Persistence.AzureStorage.Plugin" Exports='["actor:azure_table","inbox:azure_table","reminder:azure_table","thread:azure_table","memory:azure_blob","memory:azure_table","file:azure_blob","sandbox:aca_sandbox"]' />
     <ServerPlugin Include="../AutoOrg.Persistence.Cosmos/AutoOrg.Persistence.Cosmos.csproj" Id="cosmos" Bundle="false"
                   Entry="AutoOrg.Persistence.Cosmos.Plugin" Exports='["actor:cosmos","inbox:cosmos","reminder:cosmos","thread:cosmos","memory:cosmos_kv"]' />
@@ -43,6 +49,9 @@
                   Exports='["messaging:azure-storage"]' />
     <ServerPlugin Include="../../messaging/AutoOrg.Messaging.Kafka/AutoOrg.Messaging.Kafka.csproj" Id="kafka" Bundle="false"
                   Exports='["messaging:kafka"]' />
+    <!-- Supply the existing implicit dependencies for schema 2 packages built before requires. -->
+    <_LegacyRequires Include="@(ServerPlugin->WithoutMetadataValue('Requires','{}'))" />
+    <AssemblyMetadata Include="@(_LegacyRequires->'PluginRequires.%(Id)')" Value="%(Requires)" />
     <_Bundle Condition="'$(BundleServerPlugins)' != 'false'" Include="@(ServerPlugin->WithMetadataValue('Bundle','true'))" />
     <ProjectReference Include="@(_Bundle)" Exclude="@(ProjectReference)" ReferenceOutputAssembly="false" PrivateAssets="all" />
   </ItemGroup>
@@ -65,11 +74,11 @@
              RemoveProperties="RuntimeIdentifier;PublishAot;PublishTrimmed;PublishReadyToRun;IncludeNativeLibrariesForSelfExtract;IncludeAllContentForSelfExtract;EnableCompressionInSingleFile;UseAppHost;NoBuild;PublishRelease;_CommandLineDefinedRuntimeIdentifier" />
     <!-- The shared contract assemblies are resolved by the host load context. -->
     <ItemGroup>
-      <_Shared Include="$(_BundleRoot)*/*.pdb;$(_BundleRoot)*/AutoOrg.Core.dll;$(_BundleRoot)*/AutoOrg.Runtime.dll;$(_BundleRoot)*/AutoOrg.Runtime.Maf.dll;$(_BundleRoot)*/AutoOrg.Plugin.Abstractions.dll" />
+      <_Shared Include="$(_BundleRoot)*/*.pdb;$(_BundleRoot)*/AutoOrg.Core.dll;$(_BundleRoot)*/AutoOrg.Runtime.dll;$(_BundleRoot)*/AutoOrg.Runtime.Maf.dll;$(_BundleRoot)*/AutoOrg.Plugin.Abstractions.dll;$(_BundleRoot)*/AutoOrg.Plugin.Sdk.dll" />
     </ItemGroup>
     <Delete Files="@(_Shared)" />
     <WriteLinesToFile File="$(_BundleRoot)%(_Bundle.Id)/plugin.json" Overwrite="true"
-      Lines='{"schemaVersion":2,"contractVersion":1,"id":"%(_Bundle.Id)","version":"$(Version)","entryAssembly":"%(_Bundle.Filename).dll","entryType":"%(_Bundle.Entry)","exports":%(_Bundle.Exports)}' />
+      Lines='{"schemaVersion":2,"contractVersion":1,"id":"%(_Bundle.Id)","version":"$(Version)","entryAssembly":"%(_Bundle.Filename).dll","entryType":"%(_Bundle.Entry)","exports":%(_Bundle.Exports),"requires":%(_Bundle.Requires)}' />
     <ZipDirectory SourceDirectory="$(_BundleRoot)%(_Bundle.Id)" DestinationFile="$(_BundleRoot)%(_Bundle.Id).zip" Overwrite="true" />
     <ItemGroup>
       <EmbeddedResource Include="$(_BundleRoot)%(_Bundle.Id).zip" LogicalName="plugins/%(_Bundle.Id).zip" />

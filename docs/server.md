@@ -189,6 +189,11 @@ package. The local package supplies default memory. The server reserves bundled
 IDs and export names. Use `plugin verify --all` to load all bundled and installed
 packages, including those absent from the current bindings.
 
+Every export must have one owner across the whole catalog. Installation rejects
+a duplicate even if a different package ID or different capitalization is used.
+You can install dependencies in any order. Run `plugin verify --all` after
+installation to check for missing dependencies and cycles before startup.
+
 ### Building a minimal server
 
 Provider projects are build inputs for the bundled ZIPs. The server loads their
@@ -199,8 +204,8 @@ accounts and history. Orleans obtains its ADO.NET driver from the package.
 To omit every embedded plugin, run
 `dotnet publish src/maf/AutoOrg.Server -p:BundleServerPlugins=false -o out/minimal`.
 A basic actor-only appliance can run with in-memory state. Install the required
-packages in the host plugin directory for additional capabilities. Desktop and
-hosted connections use OpenRouter and GitHub Copilot. The hosted profile also
+packages in the host plugin directory for additional capabilities. The default hosted allowlist
+uses OpenRouter and GitHub Copilot. The hosted profile also
 requires PostgreSQL. Keep those packages available when customizing the bundle.
 
 ### Optional packages
@@ -281,6 +286,25 @@ before `--plugin-dir`. The CLI resolves `<prefix>/<id>:<version>`, checks the
 layer digest, downloads that blob by digest, and checks the ZIP, ID and version
 before installing. It never retries against a different registry.
 
+### Plugin resource ownership
+
+Keep registration free of side effects. The verification command registers
+providers without starting their resources. For resources shared by one server
+host, such as a worker or connection pool, implement
+`AutoOrg.Plugin.Sdk.IPluginLifecycle` and call `registrar.RegisterLifecycle(resource)`
+during registration. The server calls `StartAsync` in registration order and
+`StopAsync` in reverse order after consumers shut down. Startup failure also
+stops the resource whose start failed. Handle partial initialization and honor
+the shared five-second cancellation budget on shutdown. Store error classifiers
+must work even before startup completes and after cleanup, when the server
+decides whether to retry a failed startup.
+
+Keep organization-specific resources in factories. Each host registers fresh
+providers, but the process reuses loaded assemblies across startup attempts.
+Avoid mutable static state. Restart the process to replace a package.
+Assembly loading separates dependencies only. Keep untrusted code outside the
+server process and use a separately isolated service when needed.
+
 ### Build a memory plugin
 
 The [memory example](https://github.com/danielgerlag/auto-org/tree/main/examples/MemoryPlugin)
@@ -316,6 +340,9 @@ their own options when opening.
 Register factories during startup. Open stores when the host calls the factory.
 The memory broker still manages access, upgrades, retirement and disposal.
 The backend implements `IMemoryStoreBackend`, including staging and curation.
+See the [server plugin SDK](/sdk/server-plugins) for `dotnet new autoorg-plugin`,
+typed registrars and conformance checks.
+
 Use a matching server SDK version. The registration assembly shares the
 runtime's domain types, so test compatibility before upgrading.
 
@@ -327,6 +354,19 @@ validation, `ISandboxCredentialProvider` for sandbox credentials, or
 interactive sign-in, catalog URLs and price parsing. These interfaces live in
 `AutoOrg.Runtime.Maf`. Implementing them does not change the hosted allowlist.
 
+For an interactive bearer-key connection, implement
+`IModelKeyConnectionProvider` and return a `ModelKeyForm` with a display label
+and default agent model. Supply a judge model only if the driver supports judges.
+The owner page and `connect_model` list these forms by provider name. The
+built-in GitHub Copilot driver retains its `copilot` connection name.
+The names `copilot`, `api_key` and `openrouter` are reserved for existing flows.
+
+The host probes the provider's fixed `DefaultEndpoint` with the owner's key
+and requires a successful response before saving it. Drivers receive
+`api_key` and `endpoint` settings. Use the host-supplied HTTP client and
+support metered chat without built-in tools. Hosted forms are filtered by
+`AORG_HOSTED_PLUGIN_EXPORTS`. Owner approval still applies to live changes.
+
 Control-plane packages implement `IAutoOrgPlugin` and call
 `ServerProviders.RegisterStorage` with an `IControlPlaneStorage` implementation.
 The store and hosted contracts live in `AutoOrg.Plugin.Abstractions`.
@@ -337,6 +377,25 @@ and `messaging`. A persistence package can supply several factories under one
 backend name. Declare each separately. Schema 2 manifests select packages
 by the configured bindings. The host compares actual registrations with the
 declared set. All packages require schema 2 and explicit exports.
+
+If one export needs a capability from another package, repeat
+`--require EXPORT=DEPENDENCY` for each dependency. For example,
+`--require memory:postgres_pgvector=model:foundry` adds this optional field to
+`plugin.json`.
+
+```json
+{
+  "requires": {"memory:postgres_pgvector": ["model:foundry"]}
+}
+```
+
+Use the exact spelling of the target export. In appliance mode, selecting an
+export also selects its transitive dependencies. Other exports in the same
+package are registered but do not activate additional dependencies. Full
+catalog loads, including API mode and `verify --all`, follow every dependency.
+The server resolves the graph before registration and registers dependencies
+first. Dependencies cannot target the same package. Older schema 2 servers
+reject the new field, so upgrade the server before installing such packages.
 
 `plugin list` checks installed package metadata without executing factories.
 `plugin verify --all` loads every installed package and checks registrations,

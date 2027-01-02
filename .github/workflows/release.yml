@@ -95,6 +95,8 @@ jobs:
           mkdir -p dist-nuget
           for proj in \
             src/core/AutoOrg.Core/AutoOrg.Core.csproj \
+            src/core/AutoOrg.Plugin.Sdk/AutoOrg.Plugin.Sdk.csproj \
+            src/core/AutoOrg.Plugin.Templates/AutoOrg.Plugin.Templates.csproj \
             src/core/AutoOrg.Runtime/AutoOrg.Runtime.csproj \
             src/core/AutoOrg.Verify/AutoOrg.Verify.csproj \
             src/core/AutoOrg.Visualizer/AutoOrg.Visualizer.csproj \

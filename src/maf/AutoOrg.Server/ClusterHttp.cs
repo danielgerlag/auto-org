@@ -84,7 +84,7 @@ internal static class ClusterHttp
         {
             return Results.Json(org.Body(("ok", false), ("code", "invalid_payload"), ("error", ex.Message), correlation), statusCode: StatusCodes.Status400BadRequest);
         }
-        catch (Exception ex) when (StoreErrorHttp.IsTransientStoreError(ex, out var retryAfter))
+        catch (Exception ex) when (StoreErrorHttp.IsTransientStoreError(ctx, ex, out var retryAfter))
         {
             app.Logger.LogWarning(ex, "Transient store error on internal delivery for scope={Scope} correlationId={CorrelationId} envelopeId={EnvelopeId} target={Target} msgType={MsgType}",
                 org.OrgId ?? org.Spec.Name, envelope.CorrelationId, envelope.EnvelopeId, envelope.Target, envelope.MsgType);

@@ -11,17 +11,35 @@ internal static class HostedHost
     private static readonly string[] ServerKeys =
         ["OPENROUTER_API_KEY", "OPENROUTER_BASE_URL", "OPENROUTER_SITE_URL", "OPENROUTER_APP_NAME", "GITHUB_COPILOT_TOKEN", "FOUNDRY_API_KEY", "FOUNDRY_ENDPOINT"];
 
-    private static async Task<HostedServer> OpenAsync(string? pluginDirectory = null)
+    private static Task<HostedServer> OpenAsync(PluginLifetime lifetime, string? pluginDirectory = null)
+        => OpenAsync(lifetime, () => HostedOptions.Read(Environment.GetEnvironmentVariable, pluginDirectory),
+            StartupRetry.BudgetFromEnvironment(Environment.GetEnvironmentVariable("AORG_STARTUP_RETRY_SEC")));
+
+    internal static async Task<HostedServer> OpenAsync(PluginLifetime lifetime, Func<HostedOptions> read, TimeSpan budget)
     {
-        var options = HostedOptions.Read(Environment.GetEnvironmentVariable, pluginDirectory);
-        var budget = StartupRetry.BudgetFromEnvironment(Environment.GetEnvironmentVariable("AORG_STARTUP_RETRY_SEC"));
-        try { return await StartupRetry.RunAsync(_ => Task.FromResult(new HostedServer(options)), budget, Console.Error).ConfigureAwait(false); }
-        catch (Exception ex) when (ex is System.Data.Common.DbException or TimeoutException) { throw new InvalidOperationException($"The database can't be used: {ex.Message}"); }
+        HostedOptions? options = null;
+        try
+        {
+            // Classify failures while the registry is still active. Roll back before retrying
+            // and let the caller's await using own the final attempt, successful or otherwise.
+            return await StartupRetry.RunWithPluginsAsync(async ct =>
+            {
+                options = null;
+                options = read();
+                await lifetime.StartAsync(options.Plugins, ct).ConfigureAwait(false);
+                return new HostedServer(options) { PluginsStarted = true };
+            }, budget, Console.Error, () => options?.Plugins, beforeRetry: lifetime.StopAsync).ConfigureAwait(false);
+        }
+        catch (Exception ex) when (ex is System.Data.Common.DbException or TimeoutException)
+        {
+            throw new InvalidOperationException($"The database can't be used: {ex.Message}", ex);
+        }
     }
 
     public static async Task<int> RunAsync(bool listRoutes, string? pluginDirectory = null)
     {
-        var hosted = await OpenAsync(pluginDirectory).ConfigureAwait(false);
+        await using var lifetime = new PluginLifetime();
+        var hosted = await OpenAsync(lifetime, pluginDirectory).ConfigureAwait(false);
         foreach (var name in ServerKeys) Environment.SetEnvironmentVariable(name, null);
         var output = Console.Out;
         Console.SetOut(SecretRedactor.Wrap(listRoutes ? Console.Error : Console.Out, hosted.RedactForLog));
@@ -51,13 +69,15 @@ internal static class HostedHost
 
     public static async Task<int> ListUsersAsync()
     {
-        foreach (var person in (await OpenAsync().ConfigureAwait(false)).People()) Console.WriteLine($"{person.Subject}\t{person.Name}\t{person.Issuer}");
+        await using var lifetime = new PluginLifetime();
+        foreach (var person in (await OpenAsync(lifetime).ConfigureAwait(false)).People()) Console.WriteLine($"{person.Subject}\t{person.Name}\t{person.Issuer}");
         return 0;
     }
 
     public static async Task<int> ResetAsync(string user, bool confirmed)
     {
-        var hosted = await OpenAsync().ConfigureAwait(false);
+        await using var lifetime = new PluginLifetime();
+        var hosted = await OpenAsync(lifetime).ConfigureAwait(false);
         var found = hosted.People().Where(p => p.Subject == user).ToList();
         if (found.Count != 1)
         {

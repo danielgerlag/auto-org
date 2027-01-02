@@ -54,35 +54,38 @@ export async function connections({ el, show, action, api, approve, when, needsS
     'tool-failed': 'The sign-in didn’t work. Nothing was stored.',
   };
 
-  function modelForms(model, wanted) {
+  function modelForms(model, wanted, forms, offersOpenRouter) {
     const agent = field('Model for agents', { placeholder: 'Recommended model' }), judge = field('Model for judges', { placeholder: 'Recommended model' });
-    const token = secret('GitHub token'), copilotModel = field('Model for agents', { placeholder: 'Recommended model' });
     const key = secret('Key'), endpoint = field('Service address', { type: 'url', placeholder: 'https://… (empty for OpenRouter)' });
     const ownAgent = field('Model for agents'), ownJudge = field('Model for judges');
     const input = field('US dollars per million tokens read (optional)', { type: 'number', min: 0, step: 'any' });
     const output = field('US dollars per million tokens written (optional)', { type: 'number', min: 0, step: 'any' });
     const price = text => text === '' ? undefined : Number(text);
     return [
-      section('OpenRouter: sign in, no key needed', wanted === 'openrouter' || (!model && !wanted),
+      offersOpenRouter && section('OpenRouter: sign in, no key needed', wanted === 'openrouter' || (!model && !wanted),
         el('p', { class: 'muted' }, 'One account for models from many companies. You pay OpenRouter for what is used.'), agent.node, judge.node,
         el('div', { class: 'actions' }, change('Sign in with OpenRouter', 'POST', '/desktop/model', () => {
           const [agentModel, judgeModel] = read(agent, judge);
           return { provider: 'openrouter', agentModel: optional(agentModel), judgeModel: optional(judgeModel) };
         }, '', 'primary'))),
-      section('GitHub Copilot', wanted === 'copilot',
-        el('p', { class: 'muted' }, 'Uses your Copilot plan. Needs a GitHub token that is allowed to make Copilot requests. Copilot can’t run judges.'), token.node, copilotModel.node,
-        el('div', { class: 'actions' }, change('Connect Copilot', 'POST', '/desktop/model', () => {
-          const [value, agentModel] = read(token, copilotModel);
-          return { provider: 'copilot', key: value, agentModel: optional(agentModel) };
-        }, 'GitHub Copilot is connected.', 'primary'))),
-      section('Your own key', wanted === 'api_key',
+      ...forms.map(({ provider, form }) => {
+        const token = secret(form.keyLabel), agentModel = field('Model for agents', { placeholder: form.agentModel });
+        const judgeModel = form.judgeModel && field('Model for judges', { placeholder: form.judgeModel });
+        return section(form.label, wanted === provider,
+          form.description && el('p', { class: 'muted' }, form.description), token.node, agentModel.node, judgeModel?.node,
+          el('div', { class: 'actions' }, change(form.button || `Connect ${form.label}`, 'POST', '/desktop/model', () => {
+            const [key, agent, judge] = read(token, agentModel, ...(judgeModel ? [judgeModel] : []));
+            return { provider, key, agentModel: optional(agent), judgeModel: optional(judge) };
+          }, `${form.label} is connected.`, 'primary')));
+      }),
+      offersOpenRouter && section('Your own key', wanted === 'api_key',
         el('p', { class: 'muted' }, 'For OpenRouter or any service with an OpenAI-compatible API.'), key.node, endpoint.node, ownAgent.node, ownJudge.node, input.node, output.node,
         el('div', { class: 'actions' }, change('Connect', 'POST', '/desktop/model', () => {
           const [value, address, agentModel, judgeModel, inputPrice, outputPrice] = read(key, endpoint, ownAgent, ownJudge, input, output);
           return { provider: 'api_key', key: value, endpoint: optional(address), agentModel: optional(agentModel), judgeModel: optional(judgeModel),
             inputUsdPer1M: price(inputPrice), outputUsdPer1M: price(outputPrice) };
         }, 'The service is connected.', 'primary'))),
-    ];
+    ].filter(Boolean);
   }
 
   function spending({ orgId, orgName, live, status, note }) {
@@ -146,7 +149,7 @@ export async function connections({ el, show, action, api, approve, when, needsS
     const response = await fetch(path, { cache: 'no-store' });
     if (response.status === 401) await api('items');
     if (!response.ok) throw Object.assign(new Error(`Request failed (${response.status}).`), { status: response.status });
-    const { model, store, secrets, tools, spending: orgs, events } = await response.json();
+    const { model, keyForms, offersOpenRouter, store, secrets, tools, spending: orgs, events } = await response.json();
     const query = new URLSearchParams(location.search);
     const wanted = query.get('model'), wantedTool = query.get('tool');
     const name = field('Name', { required: true, pattern: '[A-Za-z0-9][A-Za-z0-9_\\-]{0,63}', placeholder: 'letters, digits, - and _', value: query.get('secret') ?? '' });
@@ -159,7 +162,7 @@ export async function connections({ el, show, action, api, approve, when, needsS
         model.problem ? el('p', { class: 'error' }, model.problem) : null,
         el('div', { class: 'actions' }, change('Disconnect', 'DELETE', '/desktop/model', undefined, 'The AI model was disconnected and its key removed.')))
         : el('p', { class: 'muted' }, 'None yet. Organizations run without one, except for their AI agents and judges.'),
-      model ? el('p', { class: 'muted' }, 'Connect something else instead:') : null, modelForms(model, wanted),
+      model ? el('p', { class: 'muted' }, 'Connect something else instead:') : null, modelForms(model, wanted, keyForms, offersOpenRouter),
       orgs.length ? el('h2', {}, 'Daily AI spending') : null, orgs.map(spending),
       el('h2', {}, 'Tools'),
       tools.length ? tools.map(item => tool(item, wantedTool)) : el('p', { class: 'muted' }, 'None yet. Ask your AI app to connect one.'),
