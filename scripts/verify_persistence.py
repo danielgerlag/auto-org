@@ -174,6 +174,9 @@ def verify(report_dir: Path, only: str, with_cosmos: bool = False) -> None:
                 f"TableEndpoint=http://127.0.0.1:{table_port}/devstoreaccount1;"
             ),
         })
+        if only == "all":
+            # Run both SDKs against the same actor key in the provider turn contracts.
+            env["AUTOORG_LEASE_PEER"] = sys.executable
         if only in ("all", "dotnet"):
             run([
                 "dotnet", "test", "tests/AutoOrg.Tests/AutoOrg.Tests.csproj",

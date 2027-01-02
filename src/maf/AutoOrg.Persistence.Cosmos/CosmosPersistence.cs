@@ -319,8 +319,8 @@ public sealed class CosmosActorStateStore : IActorStateStore
 {
     private readonly Container _container;
     private readonly ConditionalBatchLeases _leases;
-    public bool IsDistributed => false;
-    public string Capabilities => "durable Cosmos item; conditional atomic record mutation; ETag-conditional outbox leases; single-writer turns; at-least-once delivery";
+    public bool IsDistributed => true;
+    public string Capabilities => "durable Cosmos item; conditional atomic record mutation; ETag-conditional outbox leases; renewable ETag-fenced actor turns; at-least-once delivery";
 
     private sealed class ActorDoc
     {
@@ -339,7 +339,74 @@ public sealed class CosmosActorStateStore : IActorStateStore
     }
 
     public Task<IAsyncDisposable> AcquireDistributedLockAsync(string actorName, string key, CancellationToken ct = default)
-        => Task.FromResult<IAsyncDisposable>(NoopAsyncDisposable.Instance);
+        => new CosmosTurn(_container, actorName, key).OpenAsync(ct);
+
+    // Match CosmosActorStateStore._lock_doc in autoorg-core. No payloadJson, so
+    // actor scans ignore these documents even when the owner has crashed.
+    private sealed record LockDoc(string id, string pk, string owner, long expiresAtMs, string kind = "actor_lock");
+
+    private sealed class CosmosTurn(Container container, string actor, string key) : LeasedActorTurn
+    {
+        private readonly PartitionKey _pk = new(actor);
+        private readonly string _id = CosmosKvMemoryBackend.SanitizeId(key);
+        private string LockId => "actor-lock~" + _id;
+        private LockDoc Lease(long expires) => new(LockId, actor, Owner, expires);
+
+        public Task<IAsyncDisposable> OpenAsync(CancellationToken ct) => AcquireAsync(ct);
+
+        protected override async Task<string?> TryAcquireAsync(long now, long expires, CancellationToken ct)
+        {
+            ItemResponse<LockDoc>? old = null;
+            try { old = await container.ReadItemAsync<LockDoc>(LockId, _pk, cancellationToken: ct); }
+            catch (CosmosException ex) when (ex.StatusCode == HttpStatusCode.NotFound) { }
+            if (old is not null && old.Resource.expiresAtMs > now) return null;
+            try
+            {
+                return old is null
+                    ? (await container.CreateItemAsync(Lease(expires), _pk, cancellationToken: ct)).ETag
+                    : await RenewAsync(old.ETag, expires, ct);
+            }
+            catch (CosmosException ex) when (ex.StatusCode is HttpStatusCode.Conflict or HttpStatusCode.NotFound
+                or HttpStatusCode.PreconditionFailed) { return null; }
+        }
+
+        protected override async Task<string?> RenewAsync(string etag, long expires, CancellationToken ct)
+            => (await container.ReplaceItemAsync(Lease(expires), LockId, _pk,
+                new ItemRequestOptions { IfMatchEtag = etag }, ct)).ETag;
+
+        protected override async Task ReleaseAsync(string etag, CancellationToken ct)
+        {
+            try { await container.DeleteItemAsync<LockDoc>(LockId, _pk, new ItemRequestOptions { IfMatchEtag = etag }, ct); }
+            catch (CosmosException ex) when (ex.StatusCode is HttpStatusCode.NotFound or HttpStatusCode.PreconditionFailed) { }
+        }
+
+        protected override async Task<string?> WriteAsync(string etag, long expires, ActorInstanceState state,
+            ActorDeliveryBatch? batch, CancellationToken ct)
+        {
+            for (int attempt = 0; attempt < 32; attempt++)
+            {
+                ItemResponse<ActorDoc>? current = null;
+                try { current = await container.ReadItemAsync<ActorDoc>(_id, _pk, cancellationToken: ct); }
+                catch (CosmosException ex) when (ex.StatusCode == HttpStatusCode.NotFound) { }
+                var doc = new ActorDoc
+                {
+                    id = _id, pk = actor,
+                    payloadJson = ActorStateCodec.Merge(current?.Resource.payloadJson, actor, key, state, batch)
+                };
+                var tx = container.CreateTransactionalBatch(_pk).ReplaceItem(LockId, Lease(expires),
+                    new TransactionalBatchItemRequestOptions { IfMatchEtag = etag });
+                if (current is null) tx.CreateItem(doc);
+                else tx.ReplaceItem(_id, doc, new TransactionalBatchItemRequestOptions { IfMatchEtag = current.ETag });
+                using var result = await tx.ExecuteAsync(ct);
+                if (result.IsSuccessStatusCode) return result[0].ETag;
+                if (result.StatusCode is not (HttpStatusCode.PreconditionFailed or HttpStatusCode.Conflict or HttpStatusCode.NotFound))
+                    throw new InvalidOperationException($"Cosmos actor turn transaction failed with status {result.StatusCode}.");
+                // Re-read and merge only on an actor conflict (e.g. concurrent acknowledgement).
+                if (result[0].StatusCode != HttpStatusCode.FailedDependency) return null;
+            }
+            throw new InvalidOperationException("Too many concurrent Cosmos actor mutations.");
+        }
+    }
 
     public async Task<IReadOnlyList<ActorPersistedEntry>> LoadAllAsync(
         IReadOnlyDictionary<string, ActorDecl> actors,

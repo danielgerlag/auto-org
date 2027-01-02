@@ -266,10 +266,12 @@ JSON cannot distinguish `2.0` from `2` or a set from a list, so both runtimes de
 | `json_dir` | Yes, on retained storage | Single writer process | Startup pending batches |
 | `sqlite` (Python only) | Yes, on retained storage | Single writer deployment | Startup pending batches |
 | `postgres` | Yes | Distributed advisory actor locks | Startup and per-batch stale recovery |
-| `azure_table` | Yes | .NET: single writer deployment. Python: renewable ETag lease lock per actor key | Startup pending batches |
-| `cosmos` | Yes | .NET: single writer deployment. Python: renewable `_etag` lease lock per actor key | Startup pending batches |
+| `azure_table` | Yes | Renewable ETag lease row per key on participating SDKs | Startup and per-batch recovery |
+| `cosmos` | Yes | Renewable `_etag` lease item per key on participating SDKs | Startup and per-batch recovery |
 
-Table/Cosmos conditional record mutations protect batch append/acknowledgement races; on their own they do **not** make concurrent actor execution across pods safe. The Python Table/Cosmos stores add a lease lock document per actor key (30 s lease, renewed while the turn runs) so replicas serialize turns; .NET deployments still need a single writer. Python warns when a plugin actor store has no distributed lock. Check the concrete store's capabilities rather than inferring coordination from shared storage.
+Python uses leases for both stores. Check the installed .NET provider before scaling out. It must report `IsDistributed = true` and advertise renewable ETag-fenced actor turns in `Capabilities`. A provider that reports single-writer turns requires one writer, even when other workers use leases. Python warns when a plugin actor store has no distributed lock.
+
+For shared writers, every participant must use the same per-key lease protocol. Keep a single writer during upgrades until every writer supports it. The lease lasts 30 seconds and renews during a turn. The state and pending outbox update must commit in the same partition transaction as the conditional lease renewal. In custom .NET hosts, open the turn with `OpenTurnAsync` before loading state and commit through the returned `IActorTurn`. Direct administrative writes bypass the turn. After lease loss, start a new turn and reload state. Keep clocks synchronized and reserve write access to lease records for the runtime.
 
 Pending batches remain inside the actor document. Azure Table property/entity limits, Cosmos item limits, and local/database capacity therefore bound backlog. Oversize writes fail rather than truncating pending work or splitting an atomic commit across objects. Mounted-volume and database durability still depend on the chosen filesystem/service configuration.
 
@@ -322,6 +324,8 @@ In both .NET (`IReminderStore.ClaimDueAsync` / `CompleteAsync`) and Python (`cla
 | `cosmos` | `_etag`-conditional lease and completion + `nextDueEpochMs` query | Exact-deadline sleep + safety reconcile | `connection_string` or `endpoint` (+ optional `managed_identity_client_id`), `database`, `reminders_container` (default `autoorg-reminders`) |
 
 **Cosmos DB Entra ID / Managed Identity.** Both .NET (`AutoOrg.Persistence.Cosmos`) and Python (`autoorg-core[cosmos]` / `autoorg-langgraph[cosmos]`) support key-based `connection_string` as well as Microsoft Entra ID (`DefaultAzureCredential`) via `endpoint` (and optional `managed_identity_client_id` for user-assigned managed identities) across `[actors]`, `[threads]`, `[memories.*]` (`cosmos_kv`), reminders, and inbox:
+
+The .NET Cosmos actor store shares Python's per-key lease document. Use a single write region and the same `/pk` partition scheme so the actor and lease participate in one transactional batch. Grant read, create, replace and delete access for lease items.
 
 ```toml
 [actors]
