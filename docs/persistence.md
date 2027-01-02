@@ -54,7 +54,7 @@ backend = "azure_table"
 table_endpoint = "https://mystorageaccount.table.core.windows.net"
 managed_identity_client_id = "${AZURE_CLIENT_ID}"
 
-# .NET only (Python's built-in [files] store supports in_memory and local_dir)
+# .NET only (Python supports in_memory, local and optional s3 or gcs for [files])
 [files]
 backend = "azure_blob"
 blob_endpoint = "https://mystorageaccount.blob.core.windows.net"
@@ -134,6 +134,24 @@ Meanwhile, later tool calls of the same actor instance wait. To see what is wait
 - If the process crashed during the very first attempt, no failure was recorded, so recovery sends the call again whatever its age. After a host was down for longer than a tool remembers its keys, check that tool's last calls before you start the host.
 
 In .NET, give the calls of a custom tool a timeout. A sweep doesn't wait for a call that hangs, so other actors are still retried. But the call blocks its own actor instance until it returns or the host restarts, and one engine retries at most 8 actor instances at once.
+
+#### Reconciling a lost tool response in LangGraph
+
+If a payment times out, look it up at the provider using its idempotency key. Pass the version you reviewed from `engine.list_dead_outbox_batches()`. A changed version means you must inspect the new failure before deciding.
+
+- If the provider verifies success and `canConfirmCall` is true, use `engine.confirm_dead_outbox_call(batch_id, version=version, decided_by="reviewer")` or admin `POST /outbox/dead/{batchId}/confirm-call?version=...`. The next recovery delivers the remaining effects without repeating the payment.
+- If repeating is safe, `engine.requeue_dead_outbox_batch(batch_id, confirmed=True, version=version)` authorizes a retry with the same key and a new retry window.
+- If the result is uncertain, leave it parked. Discarding with `engine.discard_dead_outbox_batch(batch_id, version=version, decided_by="reviewer")` drops the remaining work too.
+
+#### Migrating an appliance to Orleans
+
+Call `OrleansActorSettings.ValidateDeployment(bundle.Spec, config, watch, roleTaskMode)` with the resolved settings during deployment validation. Appliance startup runs the same check before creating brokers. Portable runtime certification does not cover grain placement, queues, reminders or migration. Exercise the Orleans provider profile on the intended storage backend.
+
+1. Inventory actor keys, outstanding approvals, timers and pending deliveries. Quiesce writers, reconcile or drain work and back up the source. Configure durable grain storage named `AutoOrgStore` and durable reminders. Grain records include Orleans-specific outbox and activation state. Never copy portable actor-v1 files into the provider. For an existing deployment, rehearse a domain-specific import or replay into an isolated cluster with external effects disabled. Verify state and duplicate protection before switching traffic.
+2. A timer lives only for the activation. Durable reminders survive reactivation and require both `after` and any `every` to be at least one minute. Use `reminder wake after 1m` if the business deadline permits it. Keep an embedded host for durable sub-minute schedules. Reconcile old short reminder items before upgrading.
+3. Remove `max_waiters_per_key` from both `[ingress]` and `[delivery]`. Orleans owns its queue. Use `[ingress] max_inflight` for host admission or delivery target concurrency limits. Keep an embedded host if exact per-key shedding is essential.
+4. Choose `--role-tasks deferred` for assignments. List pending decisions at `GET /v1/role-tasks/pending` and respond at `POST /v1/role-tasks/{taskId}/respond`. Webhook mode requires a different host for these assignments. Replace `--watch` with a rolling deployment of compatible silos or plan explicit `OrgActorGrain.MigrateStateAsync` calls for existing grains.
+5. For a warning naming `Desk` and key `A`, inspect `GET /v1/state/Desk/A`. Match the item ID in `pendingOutbox` or `deadOutbox` and check the external result before authorizing another attempt. A later turn may already have delivered other work.
 
 #### Failed deliveries on Orleans
 
@@ -468,7 +486,17 @@ The local `json_kv`, `artifact_dir`, and `foundry_embeddings` formats share atom
 | Multi-node `.NET` or `Python` Rendezvous cluster (AKS) | `[actors] backend = "postgres"` + `OrgClusterRouter` over Kubernetes Headless DNS + 2s background stale-outbox reaper |
 | Multi-node `.NET` Orleans cluster (AKS) | `AutoOrg.Runtime.Orleans` (`OrgActorGrain` + Azure Table `AutoOrgStore` + clustering & durable SLA Reminders) |
 
+## Actor document v1
+
+The complete example in `tests/fixtures/persistence/actor-v1.json` round-trips through both codecs. The top level contains `schema_version` (integer 1), `actor_name`, `key`, `state` and `pending_batches`. In `state`, `set_fields` identifies arrays in `fields` that represent sets. Keep `processed_ids`, `stashed_envelopes` and any `effect_ledger` and `actor_version` together. In-memory names such as Python’s `processed_envelope_ids` differ from the wire contract.
+
+For a noncanonical export, stop writers and back it up. Convert structural names such as `SchemaVersion` to `schema_version` and `PendingBatches` to `pending_batches`. Rename `state.processed_envelope_ids` to `state.processed_ids` and change effect kind `emit_message` to `emit` only after checking its envelope. Preserve application keys in fields, payloads and arguments, all identities, ordering and retry metadata. If two spellings coexist, reconcile them against the authoritative history before importing. Both readers reject aliases even alongside canonical keys and reject unknown effect kinds. Verify a round trip on a copy before resuming delivery.
+
 ## Verifying persistence contracts
+
+The full provider job runs six PostgreSQL takeover cases in a disposable schema. Both MAF and LangGraph start as owner, die after commit, during an unacknowledged call or after a partial checkpoint, then restart with duplicate input after the peer recovers. A local receiver records every attempt and deduplicates applications by key. The partial case loses another response on the peer to check the original retry window.
+
+To reproduce just these cases, install the persistence dependencies below, set `AUTOORG_PERSISTENCE_POSTGRES` (Npgsql) and `AUTOORG_PERSISTENCE_POSTGRES_DSN` (psycopg) for the same disposable database and run `aorg certify --interop --builtin dotnet --adapter "python -m autoorg.tck_adapter" --store postgres --report-dir /tmp/new-takeover-run`. Use a fresh directory. The first target is left and the second is right. Match the writer and interruption point under `actor-takeover/` to inspect the manifest, requests and canonical snapshots in `trace.jsonl`. Worker output is discarded because provider diagnostics can expose credentials.
 
 Run the dedicated provider contracts without a live model, Jaeger, or cloud account:
 
@@ -503,3 +531,7 @@ These are exhaustive **finite-state protocol checks**, not a machine-checked ref
 Terminal-state deadlock reports are disabled because completed and deliberately blocked-sink states are valid outcomes. The named temporal properties check required progress instead, including upstream acknowledgement despite blocked descendants.
 
 The runner also requires counterexamples for deliberately broken append/ack, context, age, emit identity, receiver handoff, replay, namespace and curation variants. Provider atomicity, collision-resistant IDs, JSON/codec conformance, authorization decisions and storage service behavior remain assumptions at this abstraction level; executable contracts above check the implementation side. Existing `ThreadAndQuarantine`, `LiveBundleUpgrade` and other models remain relevant abstractions, not new implementation-refinement proofs.
+
+### LangGraph SQLite reminder restart timing
+
+On orderly shutdown the scheduler returns claimed SQLite ticks that have yet to start dispatch. They are due immediately on restart. If a worker disappears after claiming a tick or dispatch fails with uncertain delivery, the lease remains. The same schedule ID and tick sequence become eligible 60 seconds after claim by default. Actual delivery also requires a running scheduler and an available actor. Completion removes a one-shot tick or advances a periodic tick. Rescheduling creates a fresh identity.

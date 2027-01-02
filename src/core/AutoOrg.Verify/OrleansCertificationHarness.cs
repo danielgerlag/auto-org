@@ -130,6 +130,10 @@ public static class OrleansCertificationHarness
         };
     }
 
+    public static Dictionary<string, string[]> Operations => Probes
+        .SelectMany(p => p.Checks.Select(c => (Op: c.Operation ?? p.Name, c.Id)))
+        .GroupBy(c => c.Op).ToDictionary(g => g.Key, g => g.Select(c => c.Id).ToArray());
+
     public static string SuiteNames => string.Join(", ", Probes.Select((p, i) => $"{i + 1} ({p.Name})"));
 
     public static void ValidateSuite(string? filter) => Select(filter);

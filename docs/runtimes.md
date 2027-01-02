@@ -21,6 +21,28 @@ Compile and verify a `.aorg` spec once into an `OrgBundle` (`*.orgir.json`). Put
 
 ---
 
+## Moving bindings between hosts
+
+| Capability | Embedded MAF | LangGraph | Orleans | aorg-server |
+|---|---|---|---|---|
+| Compile source / load bundle | .NET compiler or load JSON | Run `aorg build` separately, load JSON with `from_files` | Compile before deploying grains, load the bundle in the .NET host | Deploy compiled bundles with the CLI |
+| Actor persistence | Built-in `json_dir` or register AutoOrg.Persistence.Postgres | Also SQLite. Install `autoorg-core[postgres]` for shared actors | Configure grain storage and reminders in the silo | MAF with installed plugins, or Orleans with `--cluster orleans` |
+| Graph checkpoints | Use actor and thread stores | SQLite or Postgres checkpointer packages | Use grain state | No LangGraph checkpoint reader |
+| Files | `local`, or register AzureStorage, S3 or Gcs persistence packages | `local`, `autoorg-core[s3]` or `autoorg-core[gcs]`. Blob files require a custom adapter | Configure files separately through MAF | Install the matching file plugin or use local disk on one node |
+| Memory | AzureStorage persistence supports `azure_blob` | `autoorg-core[azure]` supports `azure_blob` memory | Same as MAF, separate from grains | Requires a memory plugin for the chosen backend |
+| Agent harness | Native loop or AutoOrg.Runtime.CopilotSdk with Copilot CLI | Native loop or `autoorg-langgraph[deepagents]` | Same as hosting MAF process for agents | Native or installed Copilot SDK provider |
+| Model provider | Register e.g. AutoOrg.Runtime.Foundry | Foundry driver or install vendor extras | Configure on the agent host | Load corresponding provider plugin and credentials |
+| Extensions | Register .NET adapters in process | Register Python factories or callables | Install .NET dependencies on each applicable node | Server plugin packages and multi-org API require the appliance |
+
+### Migration checklist
+
+The offline examples in [maf.toml](https://github.com/danielgerlag/auto-org/blob/main/examples/host-migration/maf.toml) and [langgraph.toml](https://github.com/danielgerlag/auto-org/blob/main/examples/host-migration/langgraph.toml) bind the same tier. Supply the host's Postgres connection string in `POSTGRES_CONN` and configure [Foundry credentials](/runtimes#model-providers-and-agent-harnesses) before use.
+
+1. Stop writers, back up SQLite, drain pending work and migrate or replay actor state into an empty Postgres store. Check keys, processed IDs and outstanding reminders before cutover. Changing `[actors].backend` alone starts with an empty database. Finish suspended graphs in Python before removing `[checkpointer]`. For grains follow the [Orleans deployment restrictions](/persistence#migrating-an-appliance-to-orleans).
+2. Copy Blob attachments to the example's local store on a single node, preserving IDs and verifying reads. For shared files use `backend = "s3"` or `"gcs"` and set `bucket` with credentials on each host. Leave Blob-backed `[memories.*]` independent.
+3. Replace `copilot_sdk` with `deepagents` and select the underlying provider with `backend_provider`. Review permissions and tool limits again. A shared deployment can produce different prose, usage and tool choices.
+4. Replace a server plugin such as a custom model driver with an embedded `OrgModelDriverRegistry.Register` factory or Python `autoorg.register_model_driver` factory. Alternatively expose a tool through a shared HTTP service. Check registrations before startup. An unknown name needs a supported binding or custom registration. A recognized provider with a missing dependency needs the package and host registration listed above.
+
 ## Shared runtime behavior
 
 Every runtime executes actors through the same Sans-I/O `OrgStepKernel` and passes the conformance suite from `aorg conformance`:

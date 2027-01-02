@@ -183,8 +183,10 @@ public partial class DotNetRuntimeTckAdapter
             var steps = request["steps"]!.AsArray();
             var tools = bundle.Spec.Tools.Select(t => t.Name).Concat(steps.Where(s => s?["bundle"] is not null)
                 .SelectMany(s => s!["bundle"]!["ir"]!["tools"]!.AsArray().Select(t => Text(t!, "name"))));
+            int schedule = 0;
+            var reminders = new InMemoryReminderStore(this, () => Interlocked.Increment(ref schedule).ToString("x8"));
             await using var engine = new OrgFabricEngine(bundle, ProofPolicy.DevBfs, cfg, tools.Distinct().Select(n => new Tool(this, n)),
-                this, this, timeProvider: this, modelDrivers: providers.Distinct(StringComparer.OrdinalIgnoreCase).Select(n => new Driver(this, n)))
+                this, this, reminderStore: reminders, timeProvider: this, modelDrivers: providers.Distinct(StringComparer.OrdinalIgnoreCase).Select(n => new Driver(this, n)))
                 { OnErrorLog = _ => { } };
             engine.OutboxRetry = engine.OutboxRetry with { Jitter = false };
             engine.InternalDelivery.AutomaticDeferredRetries = false;
@@ -254,7 +256,7 @@ public partial class DotNetRuntimeTckAdapter
                 case "advance":
                     if (step["ms"]!.Deserialize<long>() < 0) throw new InvalidDataException("Negative advance");
                     break;
-                case "retry": break;
+                case "retry" or "pollReminders": break;
                 case "hotSwap" or "upgrade":
                     if (step["bundle"] is not JsonObject) throw new InvalidDataException("Missing bundle");
                     if (step.AsObject().ContainsKey("policy") && Text(step, "policy") is not ("drain_in_flight" or "migrate_in_place"))
@@ -285,6 +287,9 @@ public partial class DotNetRuntimeTckAdapter
                         break;
                     case "advance":
                         _ms = checked(_ms + step["ms"]!.Deserialize<long>());
+                        break;
+                    case "pollReminders":
+                        await engine.PollDueRemindersAsync(ct);
                         break;
                     case "retry":
                         await engine.RecoverPendingOutboxesAsync(ct);

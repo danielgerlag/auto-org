@@ -5,6 +5,18 @@ description: Run native C# tools inside portable sandboxes, attach custom thread
 
 # .NET SDK: Sandboxes & Custom Plugins
 
+## Choose how to register a provider
+
+| Who starts the engine? | How the provider becomes available |
+| --- | --- |
+| Your .NET application | Reference the provider package and register it before constructing the engine. The static calls below use the process-wide registry. For host-specific runtime stores, register them on a separate `RuntimeProviders` instance for each host and set `OrgRuntimeConfig.Plugins` to that instance. |
+| `aorg-server` | The server builds its own registry from bundled and installed packages. Follow the [server plugin SDK](/sdk/server-plugins) to declare exports and package the entry type. The operator installs the ZIP and restarts the server. |
+
+For example, an embedded app can call `GitHubCopilotModelDriver.Register()`.
+The standard server already bundles that driver. Both select it with
+`provider = "github_copilot"` in a model tier. A binding selects an available
+provider and cannot install code.
+
 ## 1. Run custom tools inside a portable sandbox
 
 When `[sandboxes]` is configured in `bindings/aorg.<env>.toml` (`local_dir`, `docker`, `k8s_agent_sandbox`, `aca_sandbox`, `e2b`, or `daytona`), register the provider before booting the engine and acquire a per-correlation sandbox from `engine.Sandboxes`:
@@ -40,7 +52,7 @@ engine.ThreadCompactor = new MyDomainCompactor();
 
 ## 3. Custom memory, storage, sandbox, and model plugins
 
-Every pluggable subsystem in `AutoOrg.Runtime` and `AutoOrg.Runtime.Maf` exposes a static `Register(...)` factory so you can bind your own backend name in `bindings/aorg.<env>.toml` (`backend = "my_custom"`) without modifying `.aorg`:
+In an embedded app using the default registry, use these calls to make your own provider names available in `bindings/aorg.<env>.toml`.
 
 | Extension point | Interface | Registration call |
 | :--- | :--- | :--- |

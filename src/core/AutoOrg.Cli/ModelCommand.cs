@@ -37,7 +37,7 @@ internal static class ModelCommand
         return ids.Length == attempt ? null : "Unexpected operation IDs";
     }
 
-    internal static async Task<int> RunAsync(string[] args, TextWriter stdout, CancellationToken ct)
+    internal static async Task<int> RunAsync(string[] args, TextWriter stdout, CancellationToken ct, bool verbose = false, EvidenceRun? run = null)
     {
         var options = new Dictionary<string, string>();
         for (int i = 0; i < args.Length; i++)
@@ -89,6 +89,8 @@ internal static class ModelCommand
         };
         int Report(string status, string? error = null, string? path = null)
         {
+            if (error != null) error = CertifyDiagnostics.Safe(error);
+            runtime = CertifyDiagnostics.Safe(runtime);
             bool passed = status == "bounded-pass";
             var profiles = required.GroupBy(h => h.Model).Select(g => new
             {
@@ -97,15 +99,19 @@ internal static class ModelCommand
                 completed = required.Take(completed).Count(h => h.Model == g.Key)
             }).ToArray();
             var report = new { status, passed, certified = false, runtime, model, profile.Digest,
+                checkId = current == null ? null : $"model.{current.Model}.{Array.IndexOf(profile.Histories,current) + 1}",
                 modelStates = profile.States, depth, replay = replay != null, required = required.Length,
                 completed, profiles, current = current == null ? null : new { current.Model, current.Actions },
                 coverage = new { required = Coverage(required), passed = Coverage(required.Take(completed)) },
                 evidence, error, counterexample = path };
+            run?.Capture(report);
             stdout.WriteLine(options.ContainsKey("--json") ? JsonSerializer.Serialize(report, Json)
                 : $"{model} on {runtime}: {status} ({completed}/{required.Length} histories, depth {depth})"
                 + (model == "all" ? string.Concat(profiles.Select(p => $"\n  {p.model} {p.completed}/{p.required}")) : "")
                 + (current == null ? "" : $"\n{current.Model} [{string.Join(", ", current.Actions)}]")
-                + (error == null ? "" : $"\n{error}") + (path == null ? "" : $"\nCounterexample: {path}"));
+                + (error == null ? "" : $"\n{error}") + (path == null ? "" : $"\nCounterexample: {path}\nReplay: aorg certify {CertifyDiagnostics.Target(builtin, command)} --replay \"{path}\""));
+            if (verbose && !options.ContainsKey("--json"))
+                foreach (var item in evidence.TakeLast(5)) stdout.WriteLine(CertifyDiagnostics.Safe(JsonSerializer.Serialize(item, Json)));
             return passed ? 0 : 1;
         }
 
@@ -160,11 +166,14 @@ internal static class ModelCommand
                 var events = Read("events");
                 var ids = Read("ids");
                 var error = Check(history, events, ids);
+                events = events.Select(CertifyDiagnostics.Safe).ToArray();
+                ids = ids.Select(CertifyDiagnostics.Safe).ToArray();
+                if (error != null) error = CertifyDiagnostics.Safe(error);
                 evidence.Add(new { history.Model, history.Actions, events, ids, error });
                 if (error != null)
                 {
                     var path = Path.Combine(Directory.CreateTempSubdirectory("aorg-model-").FullName, "counterexample.json");
-                    var trace = new { profile.Digest, history.Model, history.Actions, expected = history.Events, events, ids, runtime, error };
+                    var trace = new { schema = "aorg.model.v1", profile.Digest, history.Model, history.Actions, expected = history.Events, events, ids, runtime = CertifyDiagnostics.Safe(runtime), error };
                     await File.WriteAllTextAsync(path, JsonSerializer.Serialize(trace, Json), ct);
                     return Report("violation", error, path);
                 }

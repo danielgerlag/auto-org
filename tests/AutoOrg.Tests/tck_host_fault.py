@@ -3,6 +3,7 @@ from pathlib import Path
 import sys
 
 from autoorg import engine
+from autoorg.tck_recovery import run_recovery
 from autoorg_core.tck_adapter import run_stdio_tck_adapter
 
 
@@ -35,4 +36,4 @@ class FaultyHost(engine.AutoOrgLangGraphEngine):
         super().close()
 
 
-run_stdio_tck_adapter(runtime_name="faulty-langgraph", engine_factory=FaultyHost)
+run_stdio_tck_adapter(recovery_runner=run_recovery, runtime_name="faulty-langgraph", engine_factory=FaultyHost)

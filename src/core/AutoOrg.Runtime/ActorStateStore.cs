@@ -1432,28 +1432,42 @@ public static class ActorStateCodec
         return ParseBatch(doc.RootElement);
     }
 
-    private static ActorDeliveryBatch ParseBatch(JsonElement b) => new(
-        S(b, "batch_id"), S(b, "input_envelope_id"), S(b, "correlation_id"),
-        DateTimeOffset.Parse(S(b, "created_at_utc"), CultureInfo.InvariantCulture), S(b, "law_sha256"),
-        b.GetProperty("memory_groups").EnumerateArray().Select(s => s.GetString()!).ToArray(),
-        Map(b.GetProperty("approval_fields")), b.GetProperty("effects").EnumerateArray().Select(Effect).ToArray(),
-        b.GetProperty("replay_envelopes").EnumerateArray().Select(Envelope).ToArray(),
-        OptionalNonNegativeInt(b, "attempts"), OptionalNullableString(b, "last_error"), OptionalBool(b, "dead"),
-        OptionalNonNegativeInt(b, "delivered_through"), OptionalNonNegativeInt(b, "hop_count"))
+    // Check only structural records. Application fields, payloads and arguments retain their own casing.
+    private static void CheckActorKeys(JsonElement record)
     {
-        LimitedAttempts = OptionalNonNegativeInt(b, "limited_attempts"),
-        FailedEffect = OptionalNonNegativeInt(b, "failed_effect"),
-        NeverSent = b.TryGetProperty("never_sent", out var neverSent) && neverSent.ValueKind == JsonValueKind.True,
-        FirstFailedAtUtc = OptionalTime(b, "first_failed_at_utc"),
-        NextAttemptAtUtc = OptionalTime(b, "next_attempt_at_utc")
-    };
+        foreach (var key in record.EnumerateObject())
+            if (key.NameEquals("processed_envelope_ids") || key.Name.AsSpan().IndexOfAnyInRange('A', 'Z') >= 0)
+                throw new JsonException($"Unsupported actor key '{key.Name}'. Use snake_case and state.processed_ids.");
+    }
+
+    private static ActorDeliveryBatch ParseBatch(JsonElement b)
+    {
+        CheckActorKeys(b);
+        return new(
+            S(b, "batch_id"), S(b, "input_envelope_id"), S(b, "correlation_id"),
+            DateTimeOffset.Parse(S(b, "created_at_utc"), CultureInfo.InvariantCulture), S(b, "law_sha256"),
+            b.GetProperty("memory_groups").EnumerateArray().Select(s => s.GetString()!).ToArray(),
+            Map(b.GetProperty("approval_fields")), b.GetProperty("effects").EnumerateArray().Select(Effect).ToArray(),
+            b.GetProperty("replay_envelopes").EnumerateArray().Select(Envelope).ToArray(),
+            OptionalNonNegativeInt(b, "attempts"), OptionalNullableString(b, "last_error"), OptionalBool(b, "dead"),
+            OptionalNonNegativeInt(b, "delivered_through"), OptionalNonNegativeInt(b, "hop_count"))
+        {
+            LimitedAttempts = OptionalNonNegativeInt(b, "limited_attempts"),
+            FailedEffect = OptionalNonNegativeInt(b, "failed_effect"),
+            NeverSent = b.TryGetProperty("never_sent", out var neverSent) && neverSent.ValueKind == JsonValueKind.True,
+            FirstFailedAtUtc = OptionalTime(b, "first_failed_at_utc"),
+            NextAttemptAtUtc = OptionalTime(b, "next_attempt_at_utc")
+        };
+    }
 
     public static ActorPersistedEntry DeserializeEntry(string json)
     {
         using var doc = JsonDocument.Parse(json);
         var root = doc.RootElement;
+        CheckActorKeys(root);
         if (root.GetProperty("schema_version").GetInt32() != 1) throw new JsonException("Unsupported actor schema version.");
         var state = root.GetProperty("state");
+        CheckActorKeys(state);
         var fields = Map(state.GetProperty("fields"));
         foreach (var setField in state.GetProperty("set_fields").EnumerateArray())
         {
@@ -1486,8 +1500,10 @@ public static class ActorStateCodec
     }
     private static ActorDeliveryEffect Effect(JsonElement e)
     {
+        CheckActorKeys(e);
         OrgEnvelope? envelope = null;
-        OutboxEffect effect = S(e, "kind") switch
+        var kind = S(e, "kind");
+        OutboxEffect effect = kind switch
         {
             "invoke_tool" => new InvokeIrreversibleToolOutbox(S(e, "idempotency_key"), S(e, "tool_name"), S(e, "op_name"), Map(e.GetProperty("args"))),
             "emit" => Emit(envelope = Envelope(e.GetProperty("envelope"))),
@@ -1499,7 +1515,7 @@ public static class ActorStateCodec
             "cancel_timer" => new CancelTimerOutbox(S(e, "timer_name")),
             "schedule_reminder" => new ScheduleReminderOutbox(S(e, "reminder_name"), S(e, "after_duration"), OptionalString(e, "every_duration")),
             "cancel_reminder" => new CancelReminderOutbox(S(e, "reminder_name")),
-            _ => throw new JsonException("Unknown actor effect kind.")
+            _ => throw new JsonException($"Unknown actor effect kind '{kind}'.")
         };
         return new(S(e, "effect_id"), effect, envelope);
     }
@@ -1532,8 +1548,11 @@ public static class ActorStateCodec
         return prop.GetBoolean();
     }
     private static OrgEnvelope Envelope(JsonElement e)
-        => new(S(e, "envelope_id"), S(e, "correlation_id"), S(e, "sender"), S(e, "target"), S(e, "msg_type"), Map(e.GetProperty("payload")),
+    {
+        CheckActorKeys(e);
+        return new(S(e, "envelope_id"), S(e, "correlation_id"), S(e, "sender"), S(e, "target"), S(e, "msg_type"), Map(e.GetProperty("payload")),
             e.TryGetProperty("root_envelope_id", out var r) && r.ValueKind != JsonValueKind.Null ? S(e, "root_envelope_id") : null);
+    }
     private static Dictionary<string, object?> Map(JsonElement e)
         => e.EnumerateObject().ToDictionary(p => p.Name, p => Value(p.Value), StringComparer.Ordinal);
     private static object? Value(JsonElement e) => OrgValueTypes.FromJson(e);
@@ -1555,6 +1574,6 @@ public static class ActorStateStoreFactory
             var path = string.IsNullOrWhiteSpace(binding.Path) ? "data/actors" : binding.Path;
             return new JsonDirActorStateStore(Path.IsPathRooted(path) ? path : Path.Combine(baseDirectory ?? Directory.GetCurrentDirectory(), path));
         }
-        throw new NotSupportedException($"Actor store backend '{binding.Backend}' is not registered.");
+        throw new NotSupportedException($".NET [actors] backend '{binding.Backend}' is not registered. Use json_dir or register a shared storage provider such as Postgres.");
     }
 }

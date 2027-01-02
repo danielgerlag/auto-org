@@ -23,7 +23,7 @@ public sealed class RuntimeCertificationFaultTests
         var output = new StringWriter();
         Assert.Equal(1, await AorgCliRunner.RunAsync(["certify", "--adapter", Peer("refuse"), "--json"], output, new StringWriter()));
         var report = JsonNode.Parse(output.ToString())!;
-        Assert.Equal(112, report["totalChecks"]!.GetValue<int>());
+        Assert.Equal(118, report["totalChecks"]!.GetValue<int>());
         Assert.Equal(0, report["passedChecks"]!.GetValue<int>());
         Assert.Equal(0, report["notRunChecks"]!.GetValue<int>());
         Assert.Contains("Expected SIGNATURE_REQUIRED, got UNSUPPORTED_OP", output.ToString());
@@ -83,7 +83,7 @@ public sealed class RuntimeCertificationFaultTests
             Assert.Equal(1, await AorgCliRunner.RunAsync(["certify", "--adapter", command, "--json"], output, new StringWriter()));
             var report = JsonNode.Parse(output.ToString())!;
             Assert.False(report["certified"]!.GetValue<bool>());
-            Assert.Equal(100, report["notRunChecks"]!.GetValue<int>());
+            Assert.Equal(106, report["notRunChecks"]!.GetValue<int>());
             var suites = report["suites"]!.AsArray();
             Assert.Equal(15, suites.Count);
             Assert.All(suites.Skip(2), s =>
@@ -91,7 +91,8 @@ public sealed class RuntimeCertificationFaultTests
                 Assert.True(s!["notRun"]!.GetValue<bool>());
                 Assert.False(s["passed"]!.GetValue<bool>());
             });
-            Assert.Contains("restart failed", output.ToString());
+            Assert.Contains("Restart failed:", output.ToString());
+            Assert.DoesNotContain("stderr:", output.ToString());
         }
         finally { File.Delete(marker); }
     }

@@ -140,6 +140,12 @@ an enum member and a nonblank string for each `Id`. A boolean cannot stand
 in for a number. An extern declared to return `Int` must return an integer
 value. Use an optional return type to allow `None`.
 
+Concurrent submissions can share a `correlation_id`; overlapping deliveries
+use separate LangGraph threads so one cannot overwrite another's queue.
+Use distinct `envelope_id` values for distinct inputs. The same ID is deduplicated
+at a stateful actor. Retries retain an irreversible tool's idempotency key so
+the tool can deduplicate an ambiguous first attempt.
+
 ---
 
 ## 5. Async pause and resume over HTTP (FastAPI and native `interrupt()`)
@@ -155,6 +161,11 @@ connection_string = "${POSTGRES_URL}"
 ```
 
 Let the engine create, initialize, and close its checkpointer from those bindings. `PostgresSaver.from_conn_string(...)` returns a context manager, not a checkpointer you can pass directly to the engine.
+
+The default in-memory checkpointer does not survive a restart. Use a persistent
+checkpointer to resume parked role tasks across restarts; configure durable
+`[actors]` storage separately to recover committed outboxes with
+`engine.recover_pending_outboxes()`.
 
 ```python
 from contextlib import asynccontextmanager

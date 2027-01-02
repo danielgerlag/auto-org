@@ -4,6 +4,7 @@ from __future__ import annotations
 from concurrent.futures import ThreadPoolExecutor
 from copy import deepcopy
 from dataclasses import replace
+from itertools import count
 from pathlib import Path
 from threading import Event
 from types import SimpleNamespace
@@ -11,6 +12,7 @@ from typing import Any, Callable
 
 from .actor_store import serialize_actor_entry
 from .bindings import load_bindings
+from .schedulers import InMemoryReminderStore
 from .value_types import to_json_value
 
 
@@ -148,6 +150,8 @@ class _Scenario:
                                        e.get("payload", {}), envelope_id=e["envelopeId"])
             elif op == "advance":
                 self.elapsed += step["ms"]
+            elif op == "pollReminders":
+                engine.poll_due_reminders()
             elif op == "retry":
                 engine.recover_pending_outboxes()
             elif op == "hotSwap":
@@ -243,7 +247,7 @@ def _validate_step(step: dict[str, Any]) -> None:
             fields.append("value")
         if not all(isinstance(step[f], str) for f in fields):
             raise ValueError("Invalid memory step")
-    elif op != "retry":
+    elif op not in ("retry", "pollReminders"):
         raise ValueError(f"Unknown step: {op}")
 
 
@@ -268,8 +272,10 @@ def run_scenario(p: dict[str, Any], engine_factory: Callable[..., Any]) -> dict[
     bundles = [p["bundle"], *(s["bundle"] for s in p["steps"] if "bundle" in s)]
     # Each suspended turn holds a worker until its resume step. Threads start lazily.
     workers = 1 + sum(s["op"] in ("submit", "retry") for s in p["steps"])
+    schedules = count(1)
+    reminders = InMemoryReminderStore(clock=lambda: run.elapsed / 1000, schedule_id=lambda: f"{next(schedules):08x}")
     with engine_factory(
-        p["bundle"], bindings, clock=lambda: run.elapsed / 1000,
+        p["bundle"], bindings, reminder_store=reminders, clock=lambda: run.elapsed / 1000,
         tools={t["name"]: run.tool(t["name"]) for b in bundles for t in b["ir"]["tools"]},
         externs={t["name"]: run.extern(t["name"]) for b in bundles for t in b["ir"].get("externFns") or []},
         model_drivers=[_Driver(name, run) for name in providers], role_task_handler=run.role,

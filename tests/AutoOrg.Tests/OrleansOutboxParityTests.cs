@@ -506,6 +506,51 @@ public sealed partial class OrleansOutboxParityTests
         if (refused is null) OrleansTestSettings.For(CycleBundle, config);
         else Assert.Contains(refused, Assert.Throws<OrgBindingsValidationException>(() => OrleansTestSettings.For(CycleBundle, config)).Message);
     }
+    [Theory]
+    [InlineData("59s", "1m", "after 59s")]
+    [InlineData("1m", "30s", "every 30s")]
+    [InlineData("60s", "1m", null)]
+    public void DeploymentChecksBothReminderDurations(string after, string every, string? refused)
+    {
+        var source = $$"""
+            org Clock version "1.0"
+              msg Arm(id: Id)
+              actor Alarm[id: Id] {
+                state { hits: Int = 0 }
+                on a: Arm from Client { reminder wake after {{after}} every {{every}} }
+                on reminder wake { hits = hits + 1 }
+              }
+            """;
+        var bundle = OrgBundle.Build(AorgParser.Parse(source), source);
+        var config = OrgRuntimeConfig.FromParsed(OrgBindingsLoader.Parse(""), bundle.Spec, null);
+        void Validate() => OrleansActorSettings.ValidateDeployment(bundle.Spec, config, false, "webhook");
+        if (refused is null)
+        {
+            Validate();
+            OrleansTestSettings.For(bundle, config);
+            return;
+        }
+        var error = Assert.Throws<OrgBindingsValidationException>(Validate);
+        Assert.Contains($"Alarm reminder wake {refused}", error.Message);
+        Assert.Contains("1m", error.Message);
+        Assert.Throws<OrgBindingsValidationException>(() => OrleansTestSettings.For(bundle, config));
+    }
+
+    [Fact]
+    public void DeploymentChecksUpgradeQueueAndApprovalModesBeforeStartup()
+    {
+        var config = new OrgRuntimeConfig(new Dictionary<string, ModelTierBinding>(), new Dictionary<string, DecisionTierBinding>());
+        void Validate(bool watch = false, string mode = "deferred", OrgRuntimeConfig? settings = null)
+            => OrleansActorSettings.ValidateDeployment(Bundle.Spec, settings ?? config, watch, mode);
+        Validate();
+        Assert.Contains("--watch", Assert.Throws<NotSupportedException>(() => Validate(true)).Message);
+        Assert.Contains("deferred", Assert.Throws<NotSupportedException>(() => Validate(mode: "webhook")).Message);
+        Assert.Contains("[ingress] max_waiters_per_key", Assert.Throws<OrgBindingsValidationException>(() =>
+            Validate(settings: config with { IngressBinding = new(MaxWaitersPerKey: 1) })).Message);
+        Assert.Contains("[delivery] max_waiters_per_key", Assert.Throws<OrgBindingsValidationException>(() =>
+            Validate(settings: config with { DeliveryBinding = new(MaxWaitersPerKey: 1) })).Message);
+    }
+
     private const string CycleSource = """
         org HopParity version "1.0.0"
           msg Open(id: Id)

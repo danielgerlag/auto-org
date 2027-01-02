@@ -45,12 +45,16 @@ public sealed record CertificationReport(
     public string? Profile { get; init; }
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     public IReadOnlyList<string>? NotApplicable { get; init; }
-    public bool Certified => Passed && !Partial && Profile is null;
+    public string? Evidence { get; init; }
+    public bool Unavailable { get; init; }
+    public string RegistryVersion => "aorg.profiles.v1";
+    public string Verdict => Unavailable ? "unavailable" : !Passed ? "failed" : Partial ? "partial" : "passed";
+    public bool Certified => Passed && !Partial && !Unavailable && Profile is not "orleans" && TotalChecks > 0 && PassedChecks == TotalChecks;
     public int NotRunChecks => Suites.Sum(s => s.Checks.Count(c => c.NotRun));
 }
 
 /// <summary>
-/// Spawns any external runtime TCK adapter command over JSON-lines stdio (`aorg-tck/3.0`).
+/// Spawns any external runtime TCK adapter command over JSON-lines stdio (`aorg-tck/4.0`).
 /// Request line:  {"id":1,"op":"verify_bundle","params":{...}}
 /// Response line: {"id":1,"ok":true,"result":{...}} or {"id":1,"ok":false,"error":{"code":"...","message":"..."}}
 /// </summary>
@@ -185,6 +189,25 @@ public sealed class StdioRuntimeTckAdapter : IRuntimeTckAdapter
         {
             _ioLock.Release();
         }
+    }
+
+    public (double CpuMs, long PeakBytes)? Resources()
+    {
+        try
+        {
+            _proc.Refresh();
+            return (_proc.TotalProcessorTime.TotalMilliseconds, _proc.PeakWorkingSet64);
+        }
+        catch (Exception ex) when (ex is InvalidOperationException or NotSupportedException or System.ComponentModel.Win32Exception)
+        {
+            return null;
+        }
+    }
+
+    public async Task InterruptAsync()
+    {
+        await StopAsync().ConfigureAwait(false);
+        if (!_proc.HasExited) throw new InvalidOperationException("Worker did not stop.");
     }
 
     internal async Task<string> StopAsync()
@@ -466,7 +489,7 @@ public static partial class RuntimeCertificationHarness
         }
         """;
 
-    public const string ProtocolVersion = "3.0";
+    public const string ProtocolVersion = "4.0";
 
     private sealed record Suite(int Number, string Id, string Title, int Count, string? Capability = null)
     {
@@ -484,7 +507,7 @@ public static partial class RuntimeCertificationHarness
         new(1, "bundle-integrity", "Bundle Integrity & ProofPolicy", 10),
         new(2, "kernel-conformance", "Sans-I/O Step Kernel Conformance", 8),
         new(3, "hot-swap", "Zero-Downtime Law Hot-Swap", 4),
-        new(4, "crash-recovery", "Two-Phase Crash Recovery & Cross-Runtime Actor Interop", 2),
+        new(4, "crash-recovery", "Two-Phase Crash Recovery & Cross-Runtime Actor Interop", 5),
         new(5, "memory-curation", "Scoped Memory ACLs, Quarantine & Private Isolation", 5),
         new(6, "bindings-validation", "Declarative TOML Bindings & Tunables Validation", 6),
         new(7, "ingress-role-tasks", "Ingress HMAC & Signed Role-Task Cryptography", 5),
@@ -493,10 +516,16 @@ public static partial class RuntimeCertificationHarness
         new(10, "budget-migration", "Enterprise Budgets & Zero-Downtime State Migration", 3),
         new(11, "actor-features", "Actor features & runtime parity", 15),
         new(12, "ingress-inbox", "Durable Ingress Inbox", 7, "ingress_inbox"),
-        new(13, "internal-delivery", "Internal Delivery Flow Control", 16, "internal_delivery"),
+        new(13, "internal-delivery", "Internal Delivery Flow Control", 19, "internal_delivery"),
         new(14, "sandboxes", "Portable Agent Sandboxes & Zero-Secret Egress", 12, "sandboxes"),
         new(15, "runtime-events", "Model Failures & Flight Events", 13, "runtime_events"),
     ];
+
+    public static string[] CheckIds(int number)
+    {
+        var suite = Suites.Single(s => s.Number == number);
+        return Enumerable.Range(0, suite.Count).Select(suite.CheckId).ToArray();
+    }
 
     public static string SuiteNames => string.Join(", ", Suites.Select(s => $"{s.Number} ({s.Id})"));
 
@@ -512,6 +541,11 @@ public static partial class RuntimeCertificationHarness
     public static async Task<(string Runtime, HashSet<string> Capabilities)> HelloAsync(IRuntimeTckAdapter adapter, CancellationToken ct)
     {
         var hello = await adapter.InvokeAsync("hello", new JsonObject(), ct).ConfigureAwait(false);
+        return ValidateHello(hello);
+    }
+
+    public static (string Runtime, HashSet<string> Capabilities) ValidateHello(TckResponse hello)
+    {
         if (!hello.Ok) throw new InvalidOperationException($"TCK hello failed: {hello.Describe()}");
         var version = hello.Result?["protocolVersion"]?.ToString();
         if (hello.Result?["protocolVersion"] is not JsonValue v || !v.TryGetValue<string>(out var text) || text != ProtocolVersion)
@@ -549,10 +583,15 @@ public static partial class RuntimeCertificationHarness
     public static async Task<CertificationReport> RunAsync(
         IRuntimeTckAdapter adapter,
         string? suiteFilter = null,
-        CancellationToken ct = default)
+        CancellationToken ct = default, string? profile = null, Func<int,string[]>? required = null)
     {
         var sw = Stopwatch.StartNew();
         var selected = SelectSuites(suiteFilter);
+        if (profile == "durable")
+        {
+            selected = selected.Where(s => s.Number is 4 or 13).ToArray();
+            if (selected.Length == 0) throw new ArgumentException("Durable suites are 4 and 13.");
+        }
         string runtimeName;
         HashSet<string> capabilities;
         try
@@ -591,6 +630,14 @@ public static partial class RuntimeCertificationHarness
             {
                 ct.ThrowIfCancellationRequested();
                 var checks = new List<CertificationCheckResult>();
+                var missing = required?.Invoke(suite.Number).FirstOrDefault(name => !capabilities.Contains(name));
+                if (missing != null)
+                {
+                    for (int i = 0; i < suite.Count; i++)
+                        checks.Add(new(suite.CheckId(i), $"Requires {missing}", false, $"hello.capabilities lacks '{missing}'", NotRun: true));
+                    suites.Add(new(suite.Number, suite.Id, suite.Title, false, checks));
+                    continue;
+                }
                 var missingCapability = unavailable is null && suite.Capability is { } capability && !capabilities.Contains(capability);
                 if (missingCapability)
                     checks.Add(new($"{suite.Number}.0", $"Requires {suite.Capability}", false, $"hello.capabilities lacks '{suite.Capability}'"));
@@ -617,6 +664,8 @@ public static partial class RuntimeCertificationHarness
                             15 => RunSuite15RuntimeEventsAsync(adapter, checks, tmpDir, ct),
                             _ => throw new InvalidOperationException($"No runner for suite {suite.Number}")
                         }).ConfigureAwait(false);
+                        if (suite.Number is 4 or 13)
+                            await RecoveryChecksAsync(adapter, suite.Number, checks, ct).ConfigureAwait(false);
                     }
                     catch (Exception ex) when (!ct.IsCancellationRequested)
                     {

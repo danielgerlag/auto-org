@@ -192,6 +192,20 @@ public sealed class ActorPersistenceTests
         Assert.True(System.Text.Json.Nodes.JsonNode.DeepEquals(
             expected, actual));
 
+        var mutations = File.ReadAllText(Path.Combine(root.FullName, "tests/fixtures/persistence/actor-v1-invalid.json"));
+        foreach (var mutation in System.Text.Json.Nodes.JsonNode.Parse(mutations)!.AsArray())
+        {
+            var invalid = expected.DeepClone();
+            var record = invalid;
+            foreach (var part in mutation!["path"]!.AsArray())
+                record = part!.GetValueKind() == System.Text.Json.JsonValueKind.Number
+                    ? record[part.GetValue<int>()]! : record[part.GetValue<string>()]!;
+            if (mutation["remove"] is { } remove) Assert.True(record.AsObject().Remove(remove.GetValue<string>()));
+            foreach (var (name, value) in mutation["add"]!.AsObject()) record[name] = value!.DeepClone();
+            var error = Assert.Throws<System.Text.Json.JsonException>(() => ActorStateCodec.DeserializeEntry(invalid.ToJsonString()));
+            Assert.Contains(mutation["error"]!.GetValue<string>(), error.Message);
+        }
+
         var deadRaw = File.ReadAllText(Path.Combine(root.FullName, "tests/fixtures/persistence/actor-v1-dead-batch.json"));
         var deadEntry = ActorStateCodec.DeserializeEntry(deadRaw);
         var deadBatch = Assert.Single(deadEntry.PendingBatches);

@@ -481,4 +481,4 @@ def create_file_store(binding: FileStoreBindingEntry, base_dir: Path | None = No
             session_token=options.text("session_token"),
             **limits,
         )
-    raise ValueError(f"Unknown [files].backend '{backend}'. Expected 'in_memory', 'local', 'gcs', 's3', or a registered plugin.")
+    raise ValueError(f"Python host: unknown [files].backend '{backend}'. Expected 'in_memory', 'local', 'gcs', 's3', or a registered plugin.")

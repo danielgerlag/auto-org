@@ -419,7 +419,7 @@ public static class FileStoreFactory
             "s3" or "gcs" or "azure_blob" => throw new NotSupportedException(
                 $"File store plugin '{backend}' is not installed. Install it with 'aorg-server plugin install <package> --plugin-dir <dir>'."),
             _ => throw new NotSupportedException(
-                $"Unknown [files].backend '{cfg.Backend}'. Built-in backends: 'in_memory', 'local'; file store plugins: 's3', 'gcs', 'azure_blob'.")
+                $".NET host: unknown [files].backend '{cfg.Backend}'. Built-in backends: 'in_memory', 'local'; file store plugins: 's3', 'gcs', 'azure_blob'.")
         };
     }
 

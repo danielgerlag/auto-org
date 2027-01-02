@@ -133,7 +133,17 @@ def test_shared_actor_codec_fixture_and_strict_unknown_work():
     assert isinstance(entry.state.fields["metadata"]["__set__"], list)
     assert entry.state.fields["record_count"] == 9223372036854775806
     assert serialize_actor_entry(entry) == raw
-    entry.state.effect_ledger.update({"once:Pay.send", "gate:Manager:request"})
+    assert entry.state.effect_ledger == {"once:Pay.send", "gate:Manager:request"}
+    for mutation in json.loads(fixture.with_name("actor-v1-invalid.json").read_text()):
+        invalid = deepcopy(raw)
+        record = invalid
+        for part in mutation["path"]:
+            record = record[part]
+        if "remove" in mutation:
+            del record[mutation["remove"]]
+        record.update(mutation["add"])
+        with pytest.raises(ValueError, match=mutation["error"]):
+            _deserialize_entry(invalid)
     assert serialize_actor_entry(entry)["state"]["effect_ledger"] == ["gate:Manager:request", "once:Pay.send"]
     for malformed in ("once:Pay.send", [123], None):
         invalid = deepcopy(raw)
@@ -951,3 +961,48 @@ def test_table_threads_continue_long_documents_in_the_properties_dotnet_uses():
     # A shorter document leaves nothing of the longer one behind.
     store.save("Agent", "k", [])
     assert store.load("Agent", "k") == [] and "SessionJson__1" not in store._table.entity
+
+
+def test_dotnet_unsent_flag_does_not_follow_a_second_tool_across_handoff():
+    from autoorg_core.actor_store import PersistedActorEntry
+    from autoorg_core.outbox_retry import advance, apply_failure
+
+    now = datetime.now(timezone.utc)
+    batch = batch_for()
+    batch["effects"] = [
+        dict(kind="invoke_tool", tool_name="Pay", op_name="send", args={}, effect_id=k, idempotency_key=k)
+        for k in ("first", "second")
+    ]
+    batch.update(never_sent=True, first_failed_at_utc=format_utc(now), attempts=1)
+    state = ActorInstanceState({}, effect_ledger={"once:Pay.send"})
+    original = serialize_actor_entry(PersistedActorEntry("Worker", "key", state, [batch]))
+    entry = _deserialize_entry(original)
+    pending = entry.pending_batches[0]
+    advance(pending, 1)
+    apply_failure(pending, BatchFailure("timeout after dispatch", now, None, effect=1))
+    wire = serialize_actor_entry(entry)
+    assert wire["state"] == original["state"]
+    dead = wire["pending_batches"][0]
+    assert dead["dead"] and dead["delivered_through"] == 1
+    assert dead["effects"] == batch["effects"]
+    assert "never_sent" not in dead  # ActorDeliveryBatch.FailedCall must expose the second call.
+
+
+def test_dispatch_certainty_after_lost_checkpoint_and_requeue():
+    from autoorg_core.outbox_retry import advance, apply_failure, clear_failure
+
+    now = datetime.now(timezone.utc)
+    batch = {}
+    unsent = BatchFailure("before dispatch", now, now, effect=2, not_sent=True)
+    apply_failure(batch, unsent)
+    apply_failure(batch, BatchFailure("earlier replay", now, now, effect=1))
+    advance(batch, 2)
+    clear_failure(batch, keep_first=True)
+    assert batch["never_sent"] and batch["first_failed_at_utc"] == format_utc(now)
+    apply_failure(batch, BatchFailure("lost response", now, now, effect=2))
+    apply_failure(batch, unsent)
+    assert "never_sent" not in batch
+    apply_failure(batch, BatchFailure("new effect", now, now, effect=3, not_sent=True))
+    assert batch["never_sent"]
+    clear_failure(batch)
+    assert "never_sent" not in batch

@@ -69,7 +69,15 @@ def _serialize_state(state: ActorInstanceState) -> dict[str, Any]:
     }
 
 
+def _check_actor_keys(record: dict[str, Any]) -> None:
+    # Only wire records have reserved names. Fields, payloads and arguments are application data.
+    for name in record:
+        if name == "processed_envelope_ids" or any("A" <= c <= "Z" for c in name):
+            raise ValueError(f"Unsupported actor key {name!r}. Use snake_case and state.processed_ids")
+
+
 def _deserialize_state(raw: dict[str, Any]) -> ActorInstanceState:
+    _check_actor_keys(raw)
     if "actor_version" in raw and not isinstance(raw["actor_version"], str):
         raise ValueError("Actor version must be a string")
     fields = deepcopy(raw["fields"])
@@ -98,6 +106,7 @@ def _deserialize_state(raw: dict[str, Any]) -> ActorInstanceState:
 
 
 def decode_envelope(raw: dict[str, Any]) -> OrgEnvelope:
+    _check_actor_keys(raw)
     for name in ("envelope_id", "correlation_id", "sender", "target", "msg_type"):
         if not isinstance(raw[name], str):
             raise ValueError(f"Envelope {name} must be a string")
@@ -156,6 +165,8 @@ def _normalize_batch(batch: dict[str, Any]) -> dict[str, Any]:
         out.pop("attempts", None)
     if out.get("last_error") is None:
         out.pop("last_error", None)
+    if out.get("never_sent") is not True:
+        out.pop("never_sent", None)
     if not out.get("dead", False):
         out.pop("dead", None)
     if out.get("limited_attempts", 0) == 0:
@@ -169,6 +180,7 @@ def _normalize_batch(batch: dict[str, Any]) -> dict[str, Any]:
 
 
 def _validate_batch(batch: dict[str, Any]) -> None:
+    _check_actor_keys(batch)
     for name in ("batch_id", "input_envelope_id", "correlation_id", "created_at_utc", "law_sha256"):
         if not isinstance(batch[name], str):
             raise ValueError(f"Batch {name} must be a string")
@@ -201,6 +213,7 @@ def _validate_batch(batch: dict[str, Any]) -> None:
     for envelope in batch["replay_envelopes"]:
         decode_envelope(envelope)
     for effect in batch["effects"]:
+        _check_actor_keys(effect)
         kind = effect["kind"]
         if kind not in _EFFECT_FIELDS:
             raise ValueError(f"Unknown actor effect kind {kind!r}")
@@ -233,6 +246,7 @@ def serialize_actor_entry(entry: PersistedActorEntry) -> dict[str, Any]:
 
 
 def _deserialize_entry(raw: dict[str, Any]) -> PersistedActorEntry:
+    _check_actor_keys(raw)
     if type(raw.get("schema_version")) is not int or raw["schema_version"] != 1:
         raise ValueError("Unsupported actor schema_version; expected 1")
     for name in ("actor_name", "key"):
@@ -565,6 +579,7 @@ class ActorStateStore:
 
     def requeue_batch(
         self, actor_name: str, key: str, batch_id: str, owner: str, *, dead: bool, restart_window: bool,
+        delivered_through: int = 0,
     ) -> bool:
         """Makes a batch due now, with a new count of attempts. `dead` is the state it must be in: dead, or failed and tried
         again by itself. False when it isn't, or when `owner` no longer holds a live lease on it. `restart_window` also
@@ -573,6 +588,9 @@ class ActorStateStore:
             batch = _find_batch(current, batch_id)
             if batch is None or not is_failed(batch, dead):
                 return False
+            if delivered_through:
+                # Record a verified success and requeue the suffix in the same fenced write.
+                advance(batch, delivered_through)
             clear_failure(batch, keep_first=not restart_window)
             batch.pop("dead", None)
             return True

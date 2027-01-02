@@ -88,9 +88,12 @@ class DeliveryGraph:
     # Entry points
 
     def submit(
-        self, envelope: OrgEnvelope, context: DeliveryContext, thread_id: str, *, stops_at_commit: bool = False,
+        self, envelope: OrgEnvelope, context: DeliveryContext, thread_id: str | None, *, stops_at_commit: bool = False,
         handoff: Handoff | None = None,
     ) -> dict[str, Any]:
+        if thread_id is None:
+            with self.gates.select_thread(envelope.correlation_id, f"env:{envelope.envelope_id}") as selected:
+                return self._start(envelope.correlation_id, selected, DeliverEnvelope(envelope, context), handoff, stops_at_commit)
         return self._start(envelope.correlation_id, thread_id, DeliverEnvelope(envelope, context), handoff, stops_at_commit)
 
     def deliver(
@@ -123,28 +126,29 @@ class DeliveryGraph:
             parked = approval = None
         # A new thread id, so that a late cleanup of this recovery can't release its successor.
         thread_id = parked[0] if parked else f"{corr_id}#batch:{batch_id}:{uuid.uuid4().hex}"
-        lease = self._leases.acquire_durable(actor_name, key, batch, thread_id)
-        if lease is None:
-            return False
-        held = self._leases.thread_leases(thread_id) if parked else (lease,)
-        try:
-            if parked is not None:
-                self.gates.track(corr_id, thread_id, True)
-                if self.role_task_handler is None:
-                    return True
-                if lease not in held:
-                    return False
-                answer = self.role_task_handler(parked[1].interrupts[0].value)
-                if not self._leases.verify_acquisition(lease):
-                    return False
-                graph_input: Any = self._resume_command(approval.request, answer)
-            else:
-                graph_input = self._dispatch_recovered(committed, thread_id, lease)
-        except BaseException as exc:
-            self._abort(exc, held, lease, approval)
-            raise
-        self._run(corr_id, thread_id, graph_input, recovery_lease=lease)
-        return True
+        with self.gates.running(thread_id):
+            lease = self._leases.acquire_durable(actor_name, key, batch, thread_id)
+            if lease is None:
+                return False
+            held = self._leases.thread_leases(thread_id) if parked else (lease,)
+            try:
+                if parked is not None:
+                    self.gates.track(corr_id, thread_id, True)
+                    if self.role_task_handler is None:
+                        return True
+                    if lease not in held:
+                        return False
+                    answer = self.role_task_handler(parked[1].interrupts[0].value)
+                    if not self._leases.verify_acquisition(lease):
+                        return False
+                    graph_input: Any = self._resume_command(approval.request, answer)
+                else:
+                    graph_input = self._dispatch_recovered(committed, thread_id, lease)
+            except BaseException as exc:
+                self._abort(exc, held, lease, approval)
+                raise
+            self._run(corr_id, thread_id, graph_input, recovery_lease=lease)
+            return True
 
     def _resume_command(self, request: dict[str, Any], answer: dict[str, Any]) -> Command:
         # LangGraph persists resume values before the interrupted node runs. Reject a bad answer
@@ -195,11 +199,20 @@ class DeliveryGraph:
     def _run(
         self, correlation_id: str, thread_id: str, graph_input: Any, *, recovery_lease: _Lease | None = None,
     ) -> dict[str, Any]:
+        with self.gates.running(thread_id):
+            return self._run_reserved(correlation_id, thread_id, graph_input, recovery_lease)
+
+    def _run_reserved(
+        self, correlation_id: str, thread_id: str, graph_input: Any, recovery_lease: _Lease | None,
+    ) -> dict[str, Any]:
         config = self.gates.thread_config(thread_id, correlation_id)
         held = approval = lease = None
         try:
             result = self._graph.invoke(graph_input, config=config)
-            while "__interrupt__" in result and self.role_task_handler is not None:
+            while "__interrupt__" in result:
+                self.gates.track(correlation_id, thread_id, True)
+                if self.role_task_handler is None:
+                    break
                 approval = PendingApproval.from_state(result["pending_role_tasks"][0])
                 lease = None
                 if self._is_stored(approval):

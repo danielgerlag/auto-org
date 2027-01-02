@@ -558,7 +558,17 @@ def test_admin_endpoints_list_retry_stop_and_confirm(desk):
         desk.elapsed = 2 * DAY
         status, body = call("POST", f"dead/{batch_id}/requeue")
         assert (status, body["code"]) == (409, "confirmation_required")
+        assert call("POST", f"dead/{batch_id}/confirm-call", token="wrong")[0] == 401
+        assert call("DELETE", f"dead/{batch_id}?version=old")[1]["code"] == "changed"
+        assert call("POST", f"dead/{batch_id}/confirm-call?version=old")[1]["code"] == "changed"
         assert call("POST", f"dead/{batch_id}/requeue?confirm=true")[0] == 200
+        desk.recover()
+        assert desk.calls[0][1] == desk.calls[1][1]
+        assert call("POST", f"retrying/{batch_id}/stop")[0] == 200
+        current, = call("GET", "dead")[1]["batches"]
+        assert call("POST", f"dead/{batch_id}/confirm-call?version={current['version']}")[0] == 200
+        desk.recover()
+        assert len(desk.calls) == 2 and len(desk.engine.external_outputs) == 1
     finally:
         server.stop()
 
@@ -572,3 +582,88 @@ def test_settings(tmp_path):
         path.write_text(f"[delivery]\n{bad}\n")
         with pytest.raises(ValueError, match=bad.split(" ")[0]):
             load_bindings(path)
+
+
+def test_dispatch_flag_tracks_the_adapter_boundary(desk, monkeypatch):
+    from autoorg.delivery import outbox_dispatcher
+
+    with monkeypatch.context() as patch:
+        patch.setattr(outbox_dispatcher, "coerce_tool_args", lambda *args: _raise(TimeoutError("preparation")))
+        desk.pay()
+    assert not desk.calls and desk.batch["never_sent"]
+    desk.answer = lambda: _raise(TimeoutError("response lost"))
+    desk.run_until(5)
+    assert desk.calls and "never_sent" not in desk.batch
+
+
+def test_confirm_success_preserves_the_suffix_across_restart(desk):
+    desk.answer = lambda: _raise(TimeoutError("lost response"))
+    desk.pay()
+    batch = desk.batch
+    batch_id = batch["batch_id"]
+    assert desk.engine.confirm_dead_outbox_call(batch_id).change is BatchChange.WRONG_STATUS
+    desk.engine.stop_retrying_outbox_batch(batch_id)
+    listed, = desk.engine.list_dead_outbox_batches()
+    assert listed["canConfirmCall"]
+    version = listed["version"]
+    for action in (desk.engine.confirm_dead_outbox_call, desk.engine.discard_dead_outbox_batch):
+        assert action(batch_id, "stale").change is BatchChange.CHANGED
+        assert desk.store.try_claim_batch("OrderActor", "A", batch_id, "competing", 60)
+        assert action(batch_id, version).change is BatchChange.DELIVERING
+        desk.store.release_batch_claim("OrderActor", "A", batch_id, "competing")
+    assert desk.engine.confirm_dead_outbox_call(batch_id, version, "reviewer").change is BatchChange.DONE
+    assert desk.engine.confirm_dead_outbox_call(batch_id, version).change is BatchChange.WRONG_STATUS
+    assert desk.batch["delivered_through"] == 1 and "first_failed_at_utc" not in desk.batch
+    flight, = [f for f in desk.engine.flight_log if f["eventKind"] == "OUTBOX_CALL_CONFIRMED"]
+    assert "by=reviewer" in flight["detail"] and desk.calls[0][1] in flight["detail"]
+    desk.restart()
+    desk.recover()
+    desk.recover()
+    assert len(desk.calls) == 1
+    assert len(desk.engine.external_outputs) == 1
+    assert not desk.store.load_one("OrderActor", "A").pending_batches
+
+
+@pytest.mark.parametrize("case", ["unsent", "emit", "legacy"])
+def test_only_a_possible_tool_dispatch_can_be_confirmed(desk, case):
+    desk.answer = lambda: _raise(HttpError(400))
+    desk.pay()
+    def edit(entry):
+        batch = entry.pending_batches[0]
+        batch["dead"] = True
+        if case == "unsent":
+            batch["never_sent"] = True
+        elif case == "emit":
+            batch["delivered_through"] = 1
+        else:
+            batch.pop("first_failed_at_utc")
+        return entry
+    desk.store._mutate("OrderActor", "A", edit)
+    batch = desk.batch
+    assert desk.engine.confirm_dead_outbox_call(batch["batch_id"]).change is BatchChange.NO_FAILED_CALL
+    assert desk.batch == batch
+    assert desk.engine.discard_dead_outbox_batch(batch["batch_id"], decided_by="reviewer").change is BatchChange.DONE
+    flight, = [f for f in desk.engine.flight_log if f["eventKind"] == "OUTBOX_BATCH_DISCARDED"]
+    assert "by=reviewer" in flight["detail"] and batch["effects"][-1]["effect_id"] in flight["detail"]
+
+
+def test_confirm_after_lost_checkpoint_and_lost_operator_write(announcing_desk, monkeypatch):
+    desk = announcing_desk
+    desk.store.loses_checkpoints = True
+    desk.answer = lambda: _raise(TimeoutError("no answer"))
+    desk.pay()
+    batch_id = desk.batch["batch_id"]
+    desk.engine.stop_retrying_outbox_batch(batch_id)
+    before = desk.batch
+    assert before.get("delivered_through", 0) == 0 and before["failed_effect"] == 1
+    with monkeypatch.context() as patch:
+        patch.setattr(desk.store, "requeue_batch", lambda *args, **kwargs: False)
+        assert desk.engine.confirm_dead_outbox_call(batch_id).change is BatchChange.DELIVERING
+    assert desk.batch == before
+    assert not any(f["eventKind"] == "OUTBOX_CALL_CONFIRMED" for f in desk.engine.flight_log)
+    assert desk.engine.confirm_dead_outbox_call(batch_id).change is BatchChange.DONE
+    assert desk.batch["delivered_through"] == 2
+    desk.store.loses_checkpoints = False
+    desk.recover()
+    assert len(desk.calls) == len(desk.engine.external_outputs) == 1
+    assert not desk.store.load_one("OrderActor", "A").pending_batches

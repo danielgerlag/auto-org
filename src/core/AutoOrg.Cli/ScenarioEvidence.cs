@@ -295,6 +295,7 @@ internal static class ScenarioEvidence
         {
             "let_call" => $"tool:{s["toolName"]}.{s["opName"]}",
             "emit" => $"emit:{s["msgType"]}:{s["targets"]![0]}",
+            "schedule_reminder" => $"schedule:{s["reminderName"]}:{s["afterDuration"]}",
             "assign_role_task" => $"role:{s["taskName"]}",
             "append_memory" or "curate_memory" => $"{s["$type"]}:{s["memoryName"]}",
             _ => null
@@ -303,6 +304,7 @@ internal static class ScenarioEvidence
         {
             "invoke_tool" => $"tool:{e["tool_name"]}.{e["op_name"]}",
             "emit" => $"emit:{e["envelope"]!["msg_type"]}:{e["envelope"]!["target"]}",
+            "schedule_reminder" => $"schedule:{e["reminder_name"]}:{e["after_duration"]}",
             "assign_role_task" => $"role:{e["task_name"]}",
             _ => $"{e["kind"]}:{e["memory_name"]}"
         }) ?? [];
@@ -532,7 +534,6 @@ internal static class ScenarioEvidence
                 if (name != "last_error" && batch[name] != null)
                     batch[name] = batch[name]!.GetValue<DateTimeOffset>().UtcTicks;
             }
-            if (mafVsLangGraph) batch.Remove("never_sent");
             Strings(batch["memory_groups"]!.AsArray());
             Fields(batch["approval_fields"]!.AsObject(), fields);
             foreach (var env in Rows(batch, "replay_envelopes")) Envelope(env);
@@ -559,6 +560,9 @@ internal static class ScenarioEvidence
                         break;
                     case "escalate":
                         Require(effect, "role_name reason");
+                        break;
+                    case "schedule_reminder":
+                        Require(effect, "reminder_name after_duration");
                         break;
                     default: throw new InvalidDataException("Unexpected effect kind");
                 }
@@ -667,9 +671,10 @@ internal static class ScenarioEvidence
     {
         int Flights(string kind) => events.Count(e => e["eventKind"]!.ToString() == kind);
         bool submit = input["op"]!.ToString() == "submit";
-        if (Flights("EXTERNAL_IN") != (submit ? 1 : 0) || submit && !events.Any(e => e["eventKind"]!.ToString() == "EXTERNAL_IN"
+        int expectedIngress = input["op"]!.ToString() == "pollReminders" ? 2 : submit ? 1 : 0;
+        if (Flights("EXTERNAL_IN") != expectedIngress || submit && !events.Any(e => e["eventKind"]!.ToString() == "EXTERNAL_IN"
                 && e["correlationId"]!.ToString() == input["envelope"]!["correlationId"]!.ToString()))
-            throw new InvalidDataException("Missing or unexpected ingress event");
+            throw new InvalidDataException($"Missing or unexpected ingress event. Expected {expectedIngress}, got {Flights("EXTERNAL_IN")}");
         if (ir["actors"]!.AsArray().Any(a => a!["isStateless"]!.GetValue<bool>()))
             CheckActorTrace(step, ir, input, events, paused.Count);
         CheckCalls(step, input, events, paused);
@@ -697,16 +702,19 @@ internal static class ScenarioEvidence
 
     private static void CheckStatefulIngress(JsonObject step, JsonNode ir, JsonNode envelope, List<JsonObject> events, JsonObject? previous)
     {
-        // Advanced programs use fresh ingress IDs, unguarded entry handlers and no paused pre-commit work.
+        // A redelivery must not commit a second turn for a processed envelope.
         var target = envelope["target"]!.ToString();
         var correlation = envelope["correlationId"]!.ToString();
         var observations = Rows(step, "observations").ToList();
         if (ir["actors"]!.AsArray().Any(a => a!["name"]!.ToString() == target))
         {
             var key = envelope["payload"]!["id"]!.ToString();
+            bool duplicate = previous != null && Rows(previous, "actors").Any(a =>
+                a["actor_name"]!.ToString() == target && a["key"]!.ToString() == key &&
+                a["state"]!["processed_ids"]!.AsArray().Any(id => id!.ToString() == envelope["envelopeId"]!.ToString()));
             if (observations.Count(o => o["kind"]!.ToString() == "commit" && o["actorName"]!.ToString() == target
                     && o["key"]!.ToString() == key && o["correlationId"]!.ToString() == correlation
-                    && o["envelopeId"]!.ToString() == envelope["envelopeId"]!.ToString()) != 1)
+                    && o["envelopeId"]!.ToString() == envelope["envelopeId"]!.ToString()) != (duplicate ? 0 : 1))
                 throw new InvalidDataException($"Missing or duplicate stateful ingress commit for {target}[{key}]");
         }
         else if (!observations.Any(o => o["kind"]!.ToString() == "model" && o["agent"]!.ToString() == target

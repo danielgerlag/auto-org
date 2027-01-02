@@ -146,6 +146,19 @@ public sealed class RuntimeComparisonTests
                 else if (index is 65 or 97)
                 {
                     var batch = steps[0]!["actors"]![0]!["pending_batches"]![0]!;
+                    var sent = batch["never_sent"]?.DeepClone();
+                    batch["never_sent"] = !(sent?.GetValue<bool>() ?? false);
+                    var dispatch = ScenarioEvidence.Compare(request, result, copy, mafVsLangGraph: true);
+                    Assert.EndsWith("never_sent", Assert.IsType<ScenarioDifference>(dispatch).Field);
+                    if (sent is null) batch.AsObject().Remove("never_sent");
+                    else batch["never_sent"] = sent;
+                    var failure = batch["first_failed_at_utc"]!.GetValue<DateTimeOffset>();
+                    batch["first_failed_at_utc"] = JsonNode.Parse(System.Text.Json.JsonSerializer.Serialize(failure.ToOffset(TimeSpan.FromHours(2))));
+                    Assert.Null(ScenarioEvidence.Compare(request, result, copy));
+                    batch["first_failed_at_utc"] = JsonNode.Parse(System.Text.Json.JsonSerializer.Serialize(failure.AddSeconds(1)));
+                    Assert.EndsWith("first_failed_at_utc", Assert.IsType<ScenarioDifference>(
+                        ScenarioEvidence.Compare(request, result, copy)).Field);
+                    batch["first_failed_at_utc"] = JsonNode.Parse(System.Text.Json.JsonSerializer.Serialize(failure));
                     foreach (var field in new[] { "attempts", "delivered_through" })
                         if (batch[field] is { } number) batch[field] = JsonNode.Parse(number.ToJsonString() + "e0");
                     steps[0]!["elapsedMs"] = JsonNode.Parse("0.0");
@@ -219,6 +232,15 @@ public sealed class RuntimeComparisonTests
             Assert.Contains("EFFECT_VIOLATION", overlap[5]!["observations"]!.ToJsonString());
             Assert.DoesNotContain("OUTBOX_IRREVERSIBLE_CALL", Events(overlap[5]));
             Assert.Equal(["AGENT_EMIT", "DELIVERY_MAX_HOPS_EXCEEDED", "AGENT_RUN"], Events(hops[0])[^3..]);
+            foreach (var (index, family) in new[] { (128,"RecoveryDuplicate"), (129,"OverlapDuplicate"),
+                         (130,"ApprovalDuplicate"), (131,"ReminderUpgrade") })
+            {
+                Assert.Equal(family, ComparisonCase.Generate(42, index).Family);
+                var trace = await Run(index);
+                Assert.DoesNotContain(trace[^2]!["observations"]!.AsArray(), o => o!["kind"]!.ToString() == "commit");
+                if (index == 131)
+                    Assert.Contains(trace[^3]!["observations"]!.AsArray(), o => o!["kind"]!.ToString() == "commit");
+            }
             var capped = ComparisonCase.Generate(42, 72);
             capped.Inputs["models"]!["local"] = new JsonArray(new JsonObject { ["inputTokens"] = 250001 });
             var cappedRequest = capped.Request(dir.FullName, capped.Manifest());
@@ -350,6 +372,11 @@ public sealed class RuntimeComparisonTests
             actors.RemoveAt(0);
             actors.Add(first);
             actors[0]!["schema_version"] = JsonNode.Parse("1.0");
+            foreach (var state in Steps(copy).SelectMany(step => step!["actors"]!.AsArray()).Select(a => a!["state"]!))
+            {
+                var ids = state["processed_ids"]!.AsArray();
+                state["processed_ids"] = new JsonArray(ids.Reverse().Select(id => id!.DeepClone()).ToArray());
+            }
             Trace(copy).First(o => o["kind"]!.ToString() == "tool")["index"] = JsonNode.Parse("0e0");
             Steps(copy)[0]!["actors"]![0]!["state"]!["fields"]!["c"] = JsonNode.Parse("0.0");
             Assert.Null(ScenarioEvidence.Compare(request, response, copy));

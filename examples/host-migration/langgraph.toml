@@ -1,0 +1,12 @@
+[actors]
+backend = "postgres"
+connection_string = "${POSTGRES_CONN}"
+
+[files]
+backend = "local"
+path = "attachments"
+
+[models.tiers.coding]
+deployment = "coding"
+backend_provider = "foundry"
+provider = "deepagents"

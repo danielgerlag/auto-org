@@ -284,7 +284,9 @@ class ReminderStore:
 class InMemoryReminderStore(ReminderStore):
     safety_reconcile_sec: float | None = None  # local instant push; zero background polling!
 
-    def __init__(self, clock: Callable[[], float] | None = None) -> None:
+    def __init__(self, clock: Callable[[], float] | None = None, *,
+                 schedule_id: Callable[[], str] | None = None) -> None:
+        self._schedule_id = schedule_id or (lambda: uuid.uuid4().hex[:8])
         self._clock = clock or time.time
         self._lock = threading.Lock()
         self._entries: dict[tuple[str, str, str], dict[str, Any]] = {}
@@ -302,7 +304,7 @@ class InMemoryReminderStore(ReminderStore):
                 "key": key,
                 "name": reminder_name,
                 "corr_id": correlation_id,
-                "sched_id": uuid.uuid4().hex[:8],
+                "sched_id": self._schedule_id(),
                 "next_due": due_at,
                 "period": period,
                 "seq": 0,
@@ -689,6 +691,18 @@ class SqliteReminderStore(ReminderStore):
                 conn.commit()
         return claimed
 
+    def release_undispatched(self, tick: DueReminderTick) -> None:
+        """Return only this lease. A replacement or a later claimant owns its own deadline."""
+        claimed_ms = round(tick.claimed_at * 1000)
+        with self._lock, self._connect() as conn:
+            conn.execute(
+                """UPDATE autoorg_reminders SET next_due_epoch_ms = ?
+                   WHERE actor_name = ? AND actor_key = ? AND reminder_name = ?
+                     AND schedule_id = ? AND tick_seq = ? AND next_due_epoch_ms = ?""",
+                (claimed_ms, tick.actor_name, tick.key, tick.reminder_name,
+                 tick.schedule_id, tick.tick_seq - 1, claimed_ms + round(self.lease_sec * 1000)),
+            )
+
     def complete(self, tick: DueReminderTick) -> None:
         match = (tick.actor_name, tick.key, tick.reminder_name, tick.schedule_id, tick.tick_seq - 1)
         where = "WHERE actor_name = ? AND actor_key = ? AND reminder_name = ? AND schedule_id = ? AND tick_seq = ?"
@@ -816,8 +830,10 @@ class ReminderScheduler:
             try:
                 self.cycle_count += 1
                 due = self._store.claim_due()
-                # Always finish dispatching every already-claimed tick before exiting on shutdown!
                 for tick in due:
+                    if self._closed and isinstance(self._store, SqliteReminderStore):
+                        self._store.release_undispatched(tick)
+                        continue
                     dispatch_reminder_tick(self._store, self._on_due, tick)
                 with self._cond:
                     if self._closed:

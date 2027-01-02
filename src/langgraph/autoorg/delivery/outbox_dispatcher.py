@@ -133,7 +133,10 @@ class OutboxDispatcher:
         elif kind == "schedule_reminder":
             self._reminders.schedule(actor_name, key, effect["reminder_name"], corr_id, *_schedule(effect))
             self._wake_reminders()
-            self._record_flight(corr_id, principal, "REMINDER_SCHEDULED", effect["reminder_name"])
+            detail = f"{effect['reminder_name']} after {effect['after_duration']}"
+            if effect.get("every_duration") is not None:
+                detail += f" every {effect['every_duration']}"
+            self._record_flight(corr_id, principal, "REMINDER_SCHEDULED", detail)
         elif kind == "cancel_reminder":
             self._reminders.cancel(actor_name, key, effect["reminder_name"])
             self._record_flight(corr_id, principal, "REMINDER_CANCELLED", effect["reminder_name"])
@@ -156,13 +159,26 @@ class OutboxDispatcher:
             "org.tool": f"{tool_name}.{op_name}",
             "org.idempotency_key": idempotency_key,
         }):
-            args = coerce_tool_args(version.kernel.tools, tool_name, op_name, deepcopy(effect["args"]))
-            result, cost = self._budget.invoke_tool(self._tools[tool_name], tool_name, op_name, {
-                "correlation_id": corr_id,
-                "caller_principal": actor_name,
-                "idempotency_key": idempotency_key,
-                "caller_key": key if version.actors[actor_name].get("keyBy") else None,
-            }, args)
+            sent = False
+
+            def dispatch(op, ctx, arguments):
+                nonlocal sent
+                sent = True
+                return adapter(op, ctx, arguments)
+
+            try:
+                adapter = self._tools[tool_name]
+                args = coerce_tool_args(version.kernel.tools, tool_name, op_name, deepcopy(effect["args"]))
+                result, cost = self._budget.invoke_tool(dispatch, tool_name, op_name, {
+                    "correlation_id": corr_id,
+                    "caller_principal": actor_name,
+                    "idempotency_key": idempotency_key,
+                    "caller_key": key if version.actors[actor_name].get("keyBy") else None,
+                }, args)
+            except Exception as exc:
+                # Budget admission and argument preparation can fail before the adapter runs.
+                exc._autoorg_unsent_key = None if sent else idempotency_key
+                raise
             self._record_flight(corr_id, f"Tool:{tool_name}.{op_name}", "OUTBOX_IRREVERSIBLE_CALL",
                                 f"idem={idempotency_key} => {result}", latency_ms=elapsed_ms(started), cost_usd=cost)
 

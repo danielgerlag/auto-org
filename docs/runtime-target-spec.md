@@ -112,7 +112,7 @@ Rules that every runtime and store must keep:
 
 1. **Wait.** The first wait is the minimum of `failure_backoff_sec`. It doubles up to the maximum. Jitter shortens it by at most a fifth. Don't schedule an attempt at or after the end of the window. Dead-letter the batch instead.
 2. **Persist.** Store `first_failed_at_utc` and `next_attempt_at_utc` in the same write as the failure. No recovery, restart or replica delivers the batch before `next_attempt_at_utc`. A waiting tool batch also holds back the later tool batches of its actor instance.
-3. **Reset.** The failure fields belong to the effect that failed. When `delivered_through` advances past it, clear them in the same write. If the progress before it couldn't be stored, record its index as `failed_effect`, and keep the fields while `delivered_through` isn't past that index. Otherwise storing the progress later would restart the window of a call that was already tried. .NET also stores `never_sent: true` while every failure of that effect came before its tool was reached. An operator can't confirm such a call.
+3. **Reset.** The failure fields belong to the effect that failed. When `delivered_through` advances past it, clear them in the same write. If the progress before it couldn't be stored, record its index as `failed_effect`, and keep the fields while `delivered_through` isn't past that index. Otherwise storing the progress later would restart the window of a call that was already tried. Both runtimes store `never_sent: true` while every failure of that effect came before its tool was reached. An operator can't confirm such a call.
 4. **Old calls.** When the window is over, don't deliver a batch that can repeat an irreversible call. Dead-letter it. This covers a host that was down. Such a batch has a tool call, or an emit to an agent or a stateless actor, at or after `delivered_through`. Look at all of them, because a lost checkpoint can hide which one was tried. Check again before each effect up to the one that failed, because repeating the earlier ones takes time. Also check before each effect of a stateless actor and each agent turn that the batch reached, because the message can wait for its receiver or for a conversation. A role's answer, and what follows from it, is still delivered after the window.
 5. **Requeue.** Clear the failure fields except `first_failed_at_utc` and `failed_effect`. After the window, refuse to requeue a batch that rule 4 covers until the caller confirms it, and then clear those two as well. A requeue checks the batch's state in the same write. Refuse it while an attempt is running.
 6. **Warn.** After failed attempt 5 and every 12th one after it, log a warning and record `OUTBOX_BATCH_RETRYING` with the first failure, the next attempt and the end of the window.
@@ -124,7 +124,7 @@ Rule 4 has a gap. If the process dies during the first attempt of a call, no fai
 
 ### Cross-runtime actor and reminder schemas
 
-- **Actor records.** `.NET` and `Python` share the same versioned actor document schema (`fields` with explicit set metadata, `processed_envelope_ids`, `stashed_envelopes`, `effect_ledger`, `pending_batches`). Each pending batch may also carry a lease-fenced `delivered_through` cursor (omitted when `0`, advanced only under an active delivery lease), `hop_count` for internal cycle breaking, and the failure fields `attempts`, `limited_attempts`, `last_error`, `first_failed_at_utc`, `next_attempt_at_utc`, `failed_effect` (omitted unless it is above `delivered_through`), `never_sent` (.NET only, omitted when `false`) and `dead`. Readers accept both `snake_case` and `PascalCase` keys, normalize outbox kind aliases (`emit` / `emit_message`), preserve `effect_ledger` in the same atomic write as state and outbox, and never clear `effect_ledger` when acknowledging a batch.
+- **Actor records.** `.NET` and `Python` share the same versioned actor document schema (`schema_version: 1`, `actor_name`, `key`, `state`, `pending_batches`). Within `state`, store `fields`, `set_fields`, `processed_ids`, `stashed_envelopes` and the optional `effect_ledger` and `actor_version`. Each pending batch may also carry a lease-fenced `delivered_through` cursor (omitted when `0`, advanced only under an active delivery lease), `hop_count` for internal cycle breaking, and the failure fields `attempts`, `limited_attempts`, `last_error`, `first_failed_at_utc`, `next_attempt_at_utc`, `failed_effect` (omitted unless it is above `delivered_through`), `never_sent` (omitted when `false`) and `dead`. Use snake_case wire keys and kind `emit`. Readers reject PascalCase structural names, `processed_envelope_ids`, conflicting aliases and unknown effect kinds including `emit_message`. See `tests/fixtures/persistence/actor-v1.json` and the [migration guide](/persistence#actor-document-v1). Readers preserve `effect_ledger` in the same atomic write as state and outbox, and never clear `effect_ledger` when acknowledging a batch.
 - **Hop counts.** `[delivery] max_hops` limits how many hops can follow one external message (`0` means no limit). An external message has hop count `0`. An actor's emit has one more than the message its turn handled, and so has a message from one agent to another. An agent's message to an actor or to `External` keeps the count of the message that reached the agent, so an actor-agent cycle is counted by the actor's emits. A replayed stashed message keeps the count of the turn that released it. A role's answer or timeout comes from outside the organization, so it starts again at `0`, whether the task was answered at once or parked. The count is stored with the batch and sent along when a message is forwarded to another pod. An emit above the limit is dropped and recorded as `DELIVERY_MAX_HOPS_EXCEEDED`, with the actor instance or `Agent:<name>` as its principal. The rest of the actor's batch, or of the agent's messages, is still delivered. The sender isn't told: an agent's tool call answers as usual, and the turn counts as one that emitted. A message that is delivered again keeps its count, so a redelivery ends at the same message. `max_hops` doesn't stop a cycle that passes through an approval, because each round waits for a new answer. It does limit the emits between two answers.
 - **Reminder records.** Cross-runtime cloud reminder stores (`azure_table`, `cosmos`) store due timestamps as integer Unix epoch milliseconds (`NextDueEpochMs` / `nextDueEpochMs`), avoiding IEEE-754 precision loss on 64-bit ticks in JSON/Cosmos, and claim due rows atomically with ETag optimistic concurrency (`HTTP 412` on Azure Table, `_etag` on Cosmos) or `FOR UPDATE SKIP LOCKED` on Postgres.
 
@@ -377,13 +377,21 @@ The CLI works offline. CI uses TLC to explore the five specifications in `specs/
 
 #### Implementing the model adapter
 
-Advertise `run_model` in `hello.capabilities` for an external adapter that supports the profiles. Each request includes `protocol` equal to `3.0`, `model`, `actions` in order, a manifest object `bundle` and, for upgrades, `nextBundle`. Return string arrays `events` and `ids`. The CLI supplies no expected events. The built-in probes share the same actor sources.
+Advertise `run_model` in `hello.capabilities` for an external adapter that supports the profiles. Each request includes `protocol` equal to `4.0`, `model`, `actions` in order, a manifest object `bundle` and, for upgrades, `nextBundle`. Return string arrays `events` and `ids`. The CLI supplies no expected events. The built-in probes share the same actor sources.
 
 * For `park` or `lose`, submit Changed with label and envelope ID A and fail the first write permanently before or after recording it. For `queue`, submit B. For `recover`, reopen and recover. For `retry` or `release`, intervene on A and drain. Append each actual label on invocation and its operation ID to the parallel ID list. Append `held` or `clear` after each action according to the observed hold.
 * For `init`, `suspend`, `migrate`, `resume` and `replay`, use Desk on key K, messages Init and Work and their names as IDs. Report the field and value at initialization, `suspended` at tool entry and `pending` when migration waits. At completed barriers report the actual field, value and processed Work ID count, for example `total=12:1`. Report premature completion as `early`. The ID list is empty for this model.
 * For concurrent turns, `distinct` uses IDs left and right with increments 1 and 2. `copies` uses ID left and increment 1 for both calls. Block each start in the read tool, then release only the named turn on `finishleft` or `finishright`. Report output count initially and at each suspension, and state, ID count and output count after each finish.
 * For crash recovery, both local workers receive the same temporary directory basename in `session`. The first receives `point` set to `precommit`, `postcommit` or `postapply`. Create `barrier` in the session directory at that point and block until terminated. Persist each write attempt before blocking at postapply. The second receives `point` set to `restart`. Return the complete attempt log with stable IDs and snapshots in the order hits, processed count, pending count, distinct applications.
 * For reminders, stash, budgets and decisions, use the supplied bundle and the action sequences in `Temporal.tla` and `Policy.tla`. Return observed values at the barriers in the table above. The embedded `RuntimeCompliance.json` lists exact event encodings for adapter implementers.
+
+### PostgreSQL interoperability
+
+`aorg certify --interop --builtin dotnet --adapter "python -m autoorg.tck_adapter" --store postgres --report-dir /tmp/new-run` runs all six crash cases. See [database settings](/persistence#verifying-persistence-contracts). Use a disposable PostgreSQL database with schema creation rights and a trusted Python environment on PATH with `autoorg-core[postgres]` and the selected adapter installed. Only trusted peer commands may participate because workers receive the database environment. The supervisor creates a unique schema and drops it on normal exit or a case failure. A hard kill of the supervisor can leave that schema behind.
+
+Supply two distinct targets in either order. The CLI launches each peer with `--handoff-v1 hello` before opening the store. The peer must return the single line `handoff-v1/postgres`. This optional worker interface runs alongside the TCK stdio protocol. Use absolute executable paths or commands available on PATH since each case has its own working directory.
+
+For `--handoff-v1 MODE KEY`, read `desk.json` and `bindings.toml` from that directory and use the scoped database environment. Persist the lease identity in `lease-MODE`. Submit Pay with ID `input-KEY` in commit-only mode for `commit`, otherwise deliver normally. Append one newline-delimited JSON object with `pid`, transfer number `n` and idempotency `key` per attempt to `requests.jsonl` and wait on stdin for `ok` or `fail`. The parent kills `lost` before acknowledging. For `partial`, persist the second call’s timeout. Signal `commit` and `partial` by creating `barrier` and wait for termination. In `recover`, sweep stale batches once and exit. In `duplicate`, submit the identical input and exit. The command exits 0 only after all six cases, 1 for failed or incomplete execution and 2 for invalid selection. This evidence applies to the pair and store tested.
 
 ### Comparing generated workflows
 
@@ -401,6 +409,12 @@ Each case draws a program and inputs from its own SplitMix64 stream. Cases 0–3
 
 Starting at case 40, every 16 cases interleave those programs with ten more families. They vary grants, private writes, staged proposals, curation and appends; token, cost and latency limits across keys; actor/agent and agent/agent routes under `max_hops`; immediate and late role answers and timeouts; temporary, unknown and permanent tool failures, partial delivery and retry windows; scripted model calls, failures and retries; law swaps, in-place upgrades and draining; and shadow tunables. Overlapping turns also add distinct set members before suspension and emit to multiple targets. Valid inputs beyond the proof's bounded value domain and one-input limit exercise live invariant and at-most-once effect checks. The virtual clock advances explicitly. No provider or live SLA scanner participates. The generator uses finite templates and compatible state schemas, not arbitrary programs, external databases or distributed scheduling.
 
+Use `--json` to write one `aorg.compare.v1` object to stdout. The two `runtimes` entries follow target order when both peers answer hello. The report includes `seed`, `limit` (count, seconds or case), `requested`, `completed`, `elapsedMs`, family `coverage` and `replayArgs` for an argument-vector invocation of aorg. An agreeing timed run replays its completed count. Custom adapter commands are replaced with positional placeholders. Supply trusted commands explicitly.
+
+* `agreement` requires at least one complete workflow. Only completed, agreeing cases contribute to coverage. `certified` is always false.
+* `mismatch` includes a zero-based `case`, a `difference` with one-based step, field, left and right values, and `originalPath` and `reducedPath` directories for reproduction.
+* `incomplete` includes the interrupted case, partial coverage and an error. Invalid arguments use the standard certification JSON error with `kind` set to `usage_error`. Exit codes are unchanged.
+
 Every request uses a fresh engine and isolated bindings directory. The first difference reports the one-based step, field, both values and replay command. The printed temporary directory holds `workflow.aorg`, `bindings.toml`, `inputs.json` (including scripts and replacement manifests) and any relative shadow file. `reduced` removes steps while preserving the same first field and values, keeping pause transactions together. Copy it before temporary storage is cleaned.
 
 Comparison uses the raw `run_scenario` results, not TCK verdicts. Keep flight order and cross-kind observation order separately, including duplicates. Compare IDs (including deterministic actor-v1 batch, effect and envelope IDs), root links, caller and idempotency keys, payloads, state, ordered lists and JSON numbers exactly, without a floating-point tolerance. Normalization is limited to:
@@ -408,7 +422,7 @@ Comparison uses the raw `run_scenario` results, not TCK verdicts. Keep flight or
 * Object member order, equivalent JSON number spellings, unordered actor and budget rows, paused names, processed IDs, ledger entries, set-field names and declared sets; omitted batch defaults follow §3. An absent or null optional `root_envelope_id` on a stored envelope means no root link; non-null IDs remain exact.
 * Flight `eventId`, `timestamp`, `latencyMs` and batch `created_at_utc` are host-generated, not virtual time.
 * Host diagnostic text for `EXTERNAL_OUT` (the payload is compared separately) and `ACTOR_GUARD_BLOCK`; compare `CONTRACT_VIOLATION` by code. Map the two hosts' contract exception classes and messages to the same `EVAL_ERROR`, `ENSURES_VIOLATION`, `INVARIANT_VIOLATION` or `EFFECT_VIOLATION` code. Map equivalent scripted HTTP and unknown exception names (including model failure flights and escalations), tool-budget exception names and memory-denial wording. Preserve failure category, grant, principal, operation and ledger.
-* Compare retry timestamps as UTC instants, not ISO formatting. Only between MAF and LangGraph, omit the MAF-only `never_sent` flag (§3); same-runtime comparisons keep it. Ignore the shadow host clock `TimestampUtc` and fold shadow outcome casing, not decisions or intents.
+* Compare retry timestamps as UTC instants, not ISO formatting. Compare `never_sent` across all targets, interpreting omission as false (§3). Ignore the shadow host clock `TimestampUtc` and fold shadow outcome casing, not decisions or intents.
 * Normalize swap policy spelling, `ROLE_TASK_EXPIRED` detail to task name and `AGENT_EMIT` detail to message and target. Hosts render different context in these strings; compare role requests, scripted answers, emitted arguments, deliveries and commits separately.
 * Between MAF and LangGraph only, map the stock turn-ceiling and emit instructions to common wording. Append system messages to instructions as LangGraph does. Keep directives, budget notices, memory contents and inbound user messages with LF endings. Omit assistant/tool transcript formatting (MAF represents a tool result by empty text); compare deployment, agent, correlation, offered functions, every scripted answer (including call arguments), ordering, tokens, costs and effects. Same-runtime comparisons retain raw prompts and transcripts. None of these rules remove similarly named user fields.
 
@@ -420,9 +434,34 @@ With `--json`, gate releases on `certified`, not `passed`: `passed` describes ju
 
 The CLI runs built-in MAF in a child process, using the same stdio transport and **30-second per-operation timeout** as LangGraph. A synchronous loop cannot block the parent indefinitely. If a peer crashes, times out, or sends an invalid protocol response, completed checks stand. The current check fails with the last stderr output and the rest of that suite is not run. Before the next suite the harness starts a fresh process and repeats `hello`, requiring the same runtime, protocol and capabilities. If restart fails, remaining suites are listed as not run. Do not put secrets on stderr. Direct in-process calls to `DotNetRuntimeTckAdapter` are not isolated.
 
+#### Replaying CI comparisons
+
+PRs retain seeds 42, 2 and 2027 with 128 workflows each. The weekly job derives a nonnegative seed from the GitHub run ID and caps the run at 128 workflows and 128 recovery histories. The job summary reports completed cases by family. Download the comparison artifact and check out the revision in `report.json`. Install the local Python core and LangGraph packages, build `src/core/AutoOrg.Cli` with .NET 10, then run the recorded replay command from the repository root.
+
+`python scripts/compare_runtime.py --seed 42 --count 128` runs both suites. The wrapper returns 0 for agreement, 1 for mismatch and 2 for incomplete execution, including missing coverage. A workflow mismatch retains the native `comparison.json` report, first differing field, original and reduced workflow and a direct CLI replay command. For a recovery mismatch, inspect `input.json`, `reduced.json` and the first differing step, field and values in the report. Replay the fixed #454 regression with `python scripts/compare_runtime.py --seed 42 --case 4`.
+
+The recovery suite injects failures at the batch persistence boundary. It compares the two implementations after reload for pre-dispatch refusal, lost response, repeated attempts, missing checkpoints and advancement to a new failed call. It checks operator confirmation keys, the ordered suffix, execution identity and the original retry window. These histories exercise the codecs and operator decisions. The PostgreSQL takeover suite separately tests process death and real delivery.
+
+### Required recovery evidence
+
+TCK 4.0 requires all 118 checks for full certification. Suites 4 and 13 each send three `run_recovery` requests with parameters `{bundle, mode}`. Missing or unsupported responses fail the corresponding checks. Run `aorg certify --builtin dotnet --suite 4` and `--suite 13`, or use `--adapter "python -m autoorg.tck_adapter"`.
+
+Use the supplied law and a fresh durable store per request. Seed Desk[A] at count 1 with processed ID input and pending batch b containing Bank.pay(1), Bank.pay(2), Bank.pay(3), with keys k1, k2, k3. Inject failures at the store boundary. Times below are Unix seconds and effect indexes are zero-based. Use a clock fixed at 200, a 23-hour retry window and a recording tool. Reopen the store before operator actions and sweep twice after successful actions.
+
+| Check | Mode | Required evidence |
+| --- | --- | --- |
+| 4.3 | unsent | Park effect 0 before dispatch at 90. Confirmation returns `nofailedcall`, eligible is false and pending is 1. |
+| 4.4 | late | Lose the checkpoint before failing effect 1 ambiguously at 100. Record an unsent replay failure on effect 0 at 110, checkpoint through 1, then park effect 1 before dispatch at 120. Return first 100, cutoff 82900, cursor 1, key k2 and attempts 3. |
+| 4.5 | fence | With another owner holding the lease, the previous owner’s checkpoint and acknowledged flags are false and competing confirmation returns `delivering`. After release, stale confirm and discard return `changed` and unchanged is true. |
+| 13.17 | confirm | Return keys [k3] and audit [OUTBOX_CALL_CONFIRMED]. |
+| 13.18 | retry | Authorize repeat and return keys [k2, k3] and audit [OUTBOX_BATCH_REQUEUED]. |
+| 13.19 | discard | Return empty keys and audit [OUTBOX_BATCH_DISCARDED]. |
+
+For fence and all three operator modes, record a retryable unsent failure on effect 0 at 90, advance the cursor to 1 and park effect 1 after a lost response at 100. Each operator mode must also return `eligible: true`, `change: "done"` and `pending: 0`. The harness compares the complete response with independent expectations. See `RuntimeCertificationHarness.Recovery.cs` for exact property names.
+
 ### Fault coverage and known gaps
 
-CI runs `Category=CertificationFault` with a LangGraph venv in the .NET job. Each engine case injects one fault **before or during execution** and leaves the evidence collector alone. Tests check the failed IDs and the evidence, not just a nonzero exit. One fault may affect several related checks. The separate refuse-everything stdio peer must score **0/112**, even advertising all capabilities. It tests error handling, not the semantics of each rule.
+CI runs `Category=CertificationFault` with a LangGraph venv in the .NET job. Each engine case injects one fault **before or during execution** and leaves the evidence collector alone. Tests check the failed IDs and the evidence, not just a nonzero exit. One fault may affect several related checks. The separate refuse-everything stdio peer must score **0/118**, even advertising all capabilities. It tests error handling, not the semantics of each rule.
 
 | Live runtime | Fault | Checks |
 | --- | --- | --- |
@@ -493,19 +532,26 @@ python scripts/test_orleans_certification_faults.py -v
 
 The integration tests retain routing, fan-in, numeric rollback, interleaved turns, timers, mixed actor/agent cycles, role-task recovery, workspace locks, concurrent drains and dead-letter requeue cases. The Python tests rebuild the server in a disposable checkout with one source change at a time (hop limit, blocked router, retry cutoff, reentrant deduplication, outbox wake-up, tool ordering, requeue confirmation or limited attempts) and check the complete CLI report against a clean baseline. None contributes to the portable adapter score.
 
+#### Abrupt owner loss with durable Redis storage
+
+Run `bash scripts/verify_orleans.sh` with Docker, Python 3.11+ and .NET 10. The provider job runs this integration profile separately from the loopback certification score. To run only the crash test, point `AUTOORG_ORLEANS_REDIS` at a disposable local Redis instance and run `python3 scripts/verify_orleans_failover.py --report-dir /tmp/new-failover-run` with a new output directory.
+
+The first silo persists a payment with a lost response and a pending notification, a claimed role response and a one-minute actor reminder. The test starts a second silo, waits for both members to be active, then kills the original process. The supervisor observes the retry, notification, decision delivery and tick before inspecting any grain on the survivor. It allows 210 seconds for membership convergence and reminder delivery. The CI artifact contains both logs, tool attempts, execution keys and state snapshots. The receiver is a local idempotent test double. The two-node membership configuration uses a single death vote for this disposable test only.
+
 ### Python runtimes (3-line adapter)
 
-Any Python target implementing the `autoorg-core` engine interfaces (including scripted model drivers, stores and clock injection) can use the `aorg-tck/3.0` stdio adapter by passing its engine constructor to `run_stdio_tck_adapter`:
+Any Python target implementing the `autoorg-core` engine interfaces (including scripted model drivers, stores and clock injection) can use the `aorg-tck/4.0` stdio adapter by passing its engine constructor and recovery runner to `run_stdio_tck_adapter`:
 
 ```python
 from autoorg_core.tck_adapter import run_stdio_tck_adapter
 from autoorg_adk.engine import AutoOrgAdkEngine
+from autoorg_adk.tck_recovery import run_recovery
 
 if __name__ == "__main__":
-    run_stdio_tck_adapter(runtime_name="autoorg-adk/python", engine_factory=AutoOrgAdkEngine)
+    run_stdio_tck_adapter(runtime_name="autoorg-adk/python", engine_factory=AutoOrgAdkEngine, recovery_runner=run_recovery)
 ```
 
-### Non-Python runtimes (`aorg-tck/3.0` JSON-lines stdio protocol)
+### Non-Python runtimes (`aorg-tck/4.0` JSON-lines stdio protocol)
 
 For TypeScript, Go, Rust, or Java targets, implement a small CLI process that reads one JSON request line per call from `stdin` and writes one JSON response line to `stdout`:
 
@@ -520,7 +566,7 @@ For TypeScript, Go, Rust, or Java targets, implement a small CLI process that re
 {"id": 1, "ok": false, "error": {"code": "CONTRACT_HASH_MISMATCH", "message": "..."}}
 ```
 
-Echo the integer `id`. Supply a boolean `ok` and exactly one object: `result` on success, `error` on failure. `error.code` is a nonempty, case-sensitive string, not a language exception name. `error.message` is diagnostic text. Return `UNSUPPORTED_OP` for an unknown operation and `ADAPTER_ERROR` for unexpected failures. Neither satisfies a refusal. `hello` must report exactly the string `"3.0"`; missing and other versions fail before any suite runs.
+Echo the integer `id`. Supply a boolean `ok` and exactly one object: `result` on success, `error` on failure. `error.code` is a nonempty, case-sensitive string, not a language exception name. `error.message` is diagnostic text. Return `UNSUPPORTED_OP` for an unknown operation and `ADAPTER_ERROR` for unexpected failures. Neither satisfies a refusal. `hello` must report exactly the string `"4.0"`; missing and other versions fail before any suite runs.
 
 Version 3 replaces scenario verdicts with observations. Run each scenario on a fresh engine unless the operation explicitly resumes a session. The adapter runs on the harness machine: read `bindingsPath` there, resolve relative paths against its directory, and flush any JSONL and actor files before responding. Use the given `{envelopeId, correlationId, sender, target, msgType, payload}` unchanged. A recorded tool call is `{tool, op, args, idempotencyKey}` with named arguments and the key received by the tool (`null` if absent), not a key reconstructed by the adapter. Return empty collections as `[]`, never omit them. State snapshots are field maps with sets represented by arrays; the kernel's `step_turn` state instead uses `{fields, processedIds, stashed, effectLedger?}` with `{"__set__":[...]}` for sets so it can round-trip. For the GateActor probes use `clamp_bonus(amount) = max(0, amount)`, successful recording tools and approving role responses.
 
@@ -540,7 +586,8 @@ The 31 protocol operations include the `aorg certify` probes and the optional `r
 
 | Operation | Suite(s) | Request `params` and required `result` fields |
 | :--- | :---: | :--- |
-| `hello` | Startup | Params: `{}`. Result: `{runtime, protocolVersion: "3.0", capabilities: [...]}`. Include `ingress_inbox`, `internal_delivery`, `sandboxes`, `runtime_events` for suites 12–15 respectively. |
+| `run_recovery` | 4, 13 | See [required recovery evidence](#required-recovery-evidence). |
+| `hello` | Startup | Params: `{}`. Result: `{runtime, protocolVersion: "4.0", capabilities: [...]}`. Include `ingress_inbox`, `internal_delivery`, `sandboxes`, `runtime_events` for suites 12–15 respectively. |
 | `verify_bundle` | 1 | Params: `{bundle, proofPolicy, trustedKeys?, reverify?}` (`dev_bfs` or `strict_formal`; `trustedKeys` is a list of SubjectPublicKeyInfo PEM strings and is the only trust source for the call; `reverify` is always `false` in the TCK). Succeed with `{contractSha256, lawSha256}` or return `ok: false` on tampering, an untrusted or missing signature, or a certificate that fails binding or strict-formal rules. |
 | `step_turn` | 2 | Params: `{bundle, tunables?, actorName, key, state?, envelope, effectResults?}`. Result: `{outcome, state?, decisionsEvaluated?, outbox?, unstashed?, errorCode?, detail?}`. |
 | `hot_swap` | 3 | Params: `{baseBundle, nextBundle, bindingsPath, proofPolicy, preSwapEnvelope, postSwapEnvelope?}`. Run `preSwapEnvelope`, hot-swap to `nextBundle`, snapshot the existing actor's fields as `state`, replay the exact pre-swap envelope and capture just that submission's flight log as `replayEvents`. Then submit `postSwapEnvelope` if present. Return `{lawSha256, state, replayEvents, toolCalls}` with the active law hash and all `LedgerApi` calls, or refuse the incompatible swap. |
@@ -634,3 +681,176 @@ Full snapshots:
 * `memory`: object keyed by shared store, each `{canonical:[string], staged:[{proposedBy,entry}]}`. `privateMemory`: unordered `{agent,store,entries:[string]}` rows. Preserve backend order for entries, including proposal and append order.
 * `budgets`: unordered ledger rows for submitted correlations `{correlationId,totalTokens,totalUsd,reservedUsd,elapsedMs,breached,breachedBudgetName,onExceededAction,escalateRole,breachReason}`; unset breach fields are null.
 
+
+### Discovering TCK 4.0 capabilities
+
+Run `aorg certify --capabilities --builtin dotnet`, `--builtin orleans` or
+`--adapter "python -m autoorg.tck_adapter"` with optional `--json` and
+`--timeout-ms N` (default 30000). Discovery sends only `hello`. The runtime name,
+exact protocol version and array of capability names are required. An invalid
+response, absent executable or timeout exits 1. A valid inventory exits 0 even
+when some checks are unavailable. It carries no certification verdict.
+
+Portable suites 1 through 15 use `bundle`, `kernel`, `hot_swap`, `crash_recovery`,
+`memory`, `bindings`, `crypto`, `shadow`, `topology`, `budget` and `migration`
+(both suite 10), `actor_features`, `ingress_inbox`, `internal_delivery`, `sandboxes`
+and `runtime_events`. Additional modes use `run_scenario`, `run_model` and
+`handoff_postgres`. Orleans advertises its named grain operations and `run_model`.
+The inventory lists affected IDs and distinguishes unsupported operations,
+unknown names and unavailable provider settings. Configured settings only
+indicate presence. Package availability and connectivity may remain unknown.
+
+### Certification profiles (aorg.profiles.v1)
+
+Use `aorg certify --profile NAME` with the arguments below. Every listed check is mandatory for its profile. Only the named profile earns a verdict. Model and comparison runs are optional diagnostics and never contribute to these totals.
+
+| Profile | Target and requirements | Mandatory evidence |
+|---|---|---|
+| portable | `--builtin dotnet` or one TCK 4.0 adapter with all portable capabilities above | Suites 1–15, 118 checks |
+| durable | Same target with crash_recovery and internal_delivery | Suites 4 and 13, 24 checks |
+| interoperable | `--builtin dotnet --adapter "python -m autoorg.tck_adapter" --store postgres`, both peers advertise handoff_postgres, same environment as --interop | I1–I3 commit, lost response and partial delivery, I4–I6 reverse direction |
+| distributed | `--builtin orleans --faults`, Python, .NET 10, disposable AUTOORG_ORLEANS_REDIS and an absolute AUTOORG_TCK_ROOT pointing to a trusted checkout of this revision | D1 owner death with ordered tool recovery, D2 deferred approval, D3 reminder on the survivor |
+| integration | Opt-in Foundry and local_dir on MAF and LangGraph | L1 tools and faults, L2 usage and budgets, L3 workspace restart and isolation. See [live integration](#live-integration). |
+
+The distributed command executes the checkout's two-silo verifier, kills its test owner and waits for autonomous recovery. Keep its report directory private. Distributed and interoperable accept `--report-dir` for fresh evidence. Plain `--builtin orleans` runs the separate loopback profile and cannot earn distributed certification.
+
+Use `--json` to inspect profile, registryVersion, verdict, passedChecks, totalChecks, notRunChecks and certified. A missing prerequisite or unsupported mandatory capability is unavailable. An observed violation or interrupted run fails. Both exit 1. A passing selection exits 0. A suite filter on portable or durable always produces a partial result and cannot certify. Invalid profiles, filters and arguments exit 2. Cancellation exits 130.
+
+### Reading and replaying failures
+
+The plain summary shows the target, protocol, profile, suite totals and up to
+three failures. Add `--verbose` for individual check IDs and bounded evidence.
+Use `--no-color` for plain logs. A failure entry identifies the step, expected
+and observed evidence and a reproduction command. For custom commands, set
+`AORG_ADAPTER` or the ordered `AORG_LEFT` and `AORG_RIGHT` variables yourself
+before using the printed shell command. Supply credentials through the environment.
+
+Save standard output with `--json`. The `aorg.certify.v1` object includes
+`failures`, `failedChecks`, `unsupportedChecks` and `skippedChecks`. The last
+count excludes unsupported checks. `notRunChecks` includes all unexecuted checks.
+Use the same revision and explicitly choose your trusted targets when replaying.
+
+```sh
+aorg certify --builtin dotnet --replay failed-suite.json
+aorg certify --builtin dotnet --adapter "python -m autoorg.tck_adapter" --replay comparison.json
+aorg certify --builtin dotnet --replay counterexample.json
+```
+
+Suite replay runs the first failing suite and remains partial. A failed
+`aorg.compare.v1` report selects a seed and case. A model counterexample
+(`aorg.model.v1` or a digest and action schedule) must match an embedded history.
+Only selectors are read. Executables, expected values and paths from reports
+are never used to launch processes. Files must be JSON objects of at most
+16 MiB. Run provider profiles explicitly to repeat destructive fault tests.
+
+### Portable evidence bundles
+
+Add `--report-dir ROOT` to certification, model, comparison or takeover runs.
+Each invocation creates a new `run-*` directory with an atomic
+[manifest](evidence.schema.json). An interrupted writer leaves an incomplete
+manifest. Keep the directory together when moving or uploading it. The
+manifest links to the native result, per-check details, and any original,
+reduced or model counterexample inputs. Comparison rows count attempted
+cases. The requested limit is separate. Set GITHUB_SHA in CI to record the
+checkout revision. Keep provider evidence private.
+
+For a release gate, install Python jsonschema and run the following on a
+trusted build with a fresh root. Require both commands to succeed.
+
+```sh
+aorg certify --profile durable --builtin dotnet --report-dir release-evidence
+python scripts/check_evidence.py --profile durable release-evidence/run-*/manifest.json
+```
+
+The policy checks IDs independently of the report for portable, durable,
+interoperable and distributed profiles. Partial runs, missing files, failed
+checks, unknown versions and interrupted runs cannot pass. The gate assumes
+trusted provenance. Keep credentials out of input files and command arguments.
+
+### Differential campaigns and reviewed regressions
+
+From a Linux checkout with the CLI built and LangGraph installed, run
+
+```sh
+python scripts/runtime_campaign.py --seeds 42,2,2027 --cases 160 --seconds 1200 --adapter-ms 30000 --report-dir comparison-new
+```
+
+The fixed job retains cases 0–127 for each original seed. Generator
+`aorg.workflows.v2` starts mixed cases at 128. Slots 0–3 of each subsequent
+16-case block exercise duplicate deliveries after recovery, overlapping
+turns, role decisions and a reminder across a law upgrade. Each peer gets the
+same virtual clock and schedule IDs. Replay with `--seed N --case K` on
+`aorg certify --compare` and explicitly select the original targets.
+The campaign deadline covers setup and subprocesses. A timeout or cancellation
+leaves an incomplete campaign. Each seed retains counts, timing and replay.
+
+To promote a recovery failure, rerun its printed command on the same revision.
+Require `reproduced: true` and review the differing field and values in
+`report.json`. Inspect `reduced.json` for sensitive data and necessary causal
+steps. Copy just that file into `tests/recovery-corpus/<issue>.json` in a
+reviewed PR. Run `python scripts/compare_runtime.py --seed 42 --count 128`
+against the affected and corrected revisions. Every fixed run executes these
+inputs first and deduplicates equal JSON documents. For workflow differences,
+review both workflow directories and pin the seed, case and expected observations
+in RuntimeComparisonTests. Do not promote intermittent failures until reproduced.
+
+### Scripted runtime benchmarks
+
+Benchmarks are opt-in, use scripted dependencies, and never certify a runtime.
+Run one or two trusted targets. For example, from a built checkout:
+
+```sh
+aorg certify --benchmark --builtin dotnet --adapter "python -m autoorg.tck_adapter" \
+  --seed 42 --size 8 --repeat 4 --warmup 2 --concurrency 2 --seconds 240 \
+  --timeout-ms 30000 --json --report-dir measurements
+```
+
+This runs the same 8 generated workflows four times per target. The two
+targets run sequentially on the same host. Each of two independent stdio
+workers warms up twice, then receives every second index in the repeated
+sequence. Keep the seed, build, worker count, storage and setup fixed.
+Use the manual Runtime benchmark workflow for a bounded CI sample.
+
+* Workload size is 1–160 workflows, repetitions 1–50 and warm-up 0–10 per worker.
+  Concurrency is 1–8 and cannot exceed size times repetitions. The wall limit
+  is 1–600 seconds per target, including startup and recovery. Each adapter
+  request also has a timeout of 1–60000 ms.
+* Generation, compilation and warm-up are excluded. A measured operation
+  covers request preparation, isolated bindings, stdio round trip and
+  structural evidence validation. Throughput divides completed operations
+  by measured wall seconds. Latencies use nearest rank in ms on completed
+  samples only. One sample suffices, so small runs have coarse tails.
+* Submitted equals completed plus failed plus timed out. A failed lane
+  stops submitting. Only complete runs are comparable. Recovery is a separate
+  wall measurement from killing the first worker to completing a fresh hello
+  and the first workflow on its replacement. This measures worker restart,
+  independently of durable state recovery.
+* CPU ms sums measured worker CPU deltas. Peak bytes is the highest worker
+  process peak working set through measurement, including startup. Both
+  exclude descendants. Missing metrics are null in JSON and n/a in text.
+* Supply `--baseline <previous-run>/result.json` to compare throughput in
+  target order. Positive deltas indicate higher throughput. A changed setup,
+  runtime version, unsupported storage or incomplete measurement invalidates
+  the comparison. Machine load is uncontrolled. No timing threshold affects
+  conformance. Rebind custom target placeholders before replaying.
+
+### Live integration
+
+Run **Live runtime integration** manually on main with the `live-integration` environment. Set the variable `AUTOORG_LIVE_ENDPOINT` to a trusted Foundry HTTPS origin and the secret `AUTOORG_LIVE_KEY` to a dedicated key. Use a deployment named `gpt-4o-mini` serving that model at the standard chat completions endpoint. Check your region's prices and apply an account quota before enabling live calls. The same run works locally with those two values already in the environment.
+
+```bash
+python -m pip install -e src/python/autoorg-core -e src/langgraph jsonschema
+dotnet build tests/AutoOrg.Tests -c Release
+AUTOORG_TCK_ROOT="$PWD" AUTOORG_LIVE=1 dotnet src/core/AutoOrg.Cli/bin/Release/net10.0/aorg.dll \
+  certify --profile integration --builtin dotnet --report-dir reports/live --json
+```
+
+The dotnet target starts **both** SDKs. Point the root at a trusted checkout. Missing opt-in, dependencies or credentials leave the profile unavailable. Inspect `run-*/provider/integration.json` for each host's status, numeric usage and category. Operational failures include network and service availability. Contract failures identify the check. No prompt, generated text, key or raw exception belongs in the artifact.
+
+- **L1** extends LlmMockIntegrationTests and test_llm_mock_integration. Both engines load one compilation of `infra/e2e/integration.aorg`. A private loopback gateway requires only the declared emit tool, validates its reply argument and forces a tool call followed by a final response. Each host must route the typed result to Completed and classify a separate injected HTTP 400 as AGENT_ERROR without output.
+- **L2** compares flight and ledger usage to each host's own provider totals at $0.15 per million input tokens and $0.60 per million output tokens. A synthetic 4,097-token charge must block continuation under the bundle's 4,096-token budget. No comparison of wording or token counts between hosts is required.
+- **L3** uses the real local_dir managers from PortableSandboxTests and test_portable_sandboxes. Each host restarts its manager, verifies the same sandbox ID and marker, then checks a different thread cannot read it. The model receives no shell access. Temporary state is removed on success and failure.
+
+Each host gets at most two upstream requests, 8 KiB of JSON per request, 128 completion tokens per response and 75 seconds. The gateway uses a 15-second socket timeout and rejects measured spend above $0.005 per host. These are test accounting rates. Actual billing depends on the deployment. The CLI stops the job after four minutes.
+
+Offline CI runs `AUTOORG_LIVE_CONFIG=Release python scripts/test_verify_integration.py` against a loopback fixture. It exercises the same hosts, error path, accounting and real workspaces without live credentials. This test cannot issue a live certificate.

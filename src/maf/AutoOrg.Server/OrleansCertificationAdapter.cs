@@ -39,6 +39,12 @@ internal partial class OrleansCertificationAdapter : IRuntimeTckAdapter
 
     public async Task<TckResponse> InvokeAsync(string op, JsonObject parameters, CancellationToken ct = default)
     {
+        if (op == "hello")
+            return new(true, JsonSerializer.SerializeToNode(new
+            {
+                runtime = "Orleans local silo", protocolVersion = RuntimeCertificationHarness.ProtocolVersion,
+                capabilities = OrleansCertificationHarness.Operations.Keys.Append("run_model").ToArray()
+            })!.AsObject());
         if (parameters["protocol"]?.ToString() != RuntimeCertificationHarness.ProtocolVersion)
             return new(false, ErrorCode: "PROTOCOL", ErrorMessage: $"aorg-server requires {RuntimeCertificationHarness.ProtocolVersion}");
         try

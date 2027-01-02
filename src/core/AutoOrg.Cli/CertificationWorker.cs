@@ -9,17 +9,19 @@ internal static class CertificationWorker
 {
     internal const string Command = "--internal-certification-worker";
 
-    internal static StdioRuntimeTckAdapter Start(TimeSpan? timeout = null)
+    internal static StdioRuntimeTckAdapter Start(TimeSpan? timeout = null) => new(Self(Command), timeout: timeout);
+
+    internal static string[] Self(string command)
     {
         // A test host is not the CLI. Apphosts (including single-file builds) can relaunch themselves.
         var cli = typeof(CertificationWorker).Assembly;
         var host = Environment.ProcessPath ?? throw new InvalidOperationException("Cannot locate CLI host.");
         string[] args = Assembly.GetEntryAssembly() != cli
-            ? ["dotnet", Path.Combine(AppContext.BaseDirectory, "aorg.dll"), Command]
+            ? ["dotnet", Path.Combine(AppContext.BaseDirectory, "aorg.dll"), command]
             : Path.GetFileNameWithoutExtension(host).Equals("dotnet", StringComparison.OrdinalIgnoreCase)
-                ? [host, Environment.GetCommandLineArgs()[0], Command]
-                : [host, Command];
-        return new StdioRuntimeTckAdapter(args, timeout: timeout);
+                ? [host, Environment.GetCommandLineArgs()[0], command]
+                : [host, command];
+        return args;
     }
 
     internal static async Task<int> RunAsync()

@@ -1,0 +1,45 @@
+name: Rotating runtime comparison
+on:
+  schedule:
+    - cron: '27 4 * * 1'
+  workflow_dispatch:
+    inputs:
+      seeds:
+        description: Comma-separated integer seeds
+        default: "42,2,2027"
+      cases:
+        description: Cases per seed (1-512)
+        default: "160"
+      seconds:
+        description: Total deadline (1-1500 seconds)
+        default: "1200"
+permissions:
+  contents: read
+jobs:
+  compare:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: "10.0.x"
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: python -m pip install -e src/python/autoorg-core -e "src/langgraph[dev,sqlite]"
+      - run: dotnet build src/core/AutoOrg.Cli
+      - name: Run bounded campaign
+        env:
+          SEEDS: ${{ inputs.seeds }}
+          CASES: ${{ inputs.cases || '160' }}
+          SECONDS_LIMIT: ${{ inputs.seconds || '1200' }}
+        run: |
+          if [ -z "$SEEDS" ]; then SEEDS="$((GITHUB_RUN_ID % 2147483647)),$(((GITHUB_RUN_ID + 1) % 2147483647)),2027"; fi
+          python scripts/runtime_campaign.py --seeds "$SEEDS" --cases "$CASES" --seconds "$SECONDS_LIMIT" --adapter-ms 30000 --report-dir "$RUNNER_TEMP/comparison"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: rotating-runtime-comparison
+          path: ${{ runner.temp }}/comparison
+          if-no-files-found: error

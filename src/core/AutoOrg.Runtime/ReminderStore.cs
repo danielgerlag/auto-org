@@ -109,7 +109,7 @@ public static class ReminderStoreFactory
     }
 }
 
-public sealed class InMemoryReminderStore(TimeProvider? timeProvider = null) : IReminderStore
+public sealed class InMemoryReminderStore(TimeProvider? timeProvider = null, Func<string>? scheduleId = null) : IReminderStore
 {
     private sealed class Entry
     {
@@ -145,7 +145,7 @@ public sealed class InMemoryReminderStore(TimeProvider? timeProvider = null) : I
     {
         var ck = CompositeKey(actorName, key, reminderName);
         var dueAt = _time.GetUtcNow() + (after < TimeSpan.Zero ? TimeSpan.Zero : after);
-        var schedId = Guid.NewGuid().ToString("N")[..8];
+        var schedId = scheduleId?.Invoke() ?? Guid.NewGuid().ToString("N")[..8];
         List<Action<DateTimeOffset?>> listeners;
         lock (_lock)
         {

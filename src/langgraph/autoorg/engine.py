@@ -86,6 +86,14 @@ class RoleTaskNotFoundError(LookupError):
 _RECOVERY_CONCURRENCY = 8
 
 
+def _failed_call(batch: dict[str, Any]) -> dict[str, Any] | None:
+    index = failed_effect(batch)
+    if (batch.get("dead") and batch.get("first_failed_at_utc") and not batch.get("never_sent")
+            and index < len(batch["effects"]) and batch["effects"][index]["kind"] == "invoke_tool"):
+        return batch["effects"][index]
+    return None
+
+
 def _describe_effect(batch: dict[str, Any]) -> str:
     """What failed, or what the batch delivers next, for people."""
     effects, index = batch["effects"], failed_effect(batch)
@@ -375,6 +383,7 @@ class AutoOrgLangGraphEngine:
             role_task_handler=role_task_handler,
             checkpointer=checkpointer,
         )
+        self._closing = False
         self._closed = False
         self._close_lock = threading.Lock()
         self.messaging = MessagingHost(self) if self.bindings.messaging.connections else None
@@ -393,6 +402,8 @@ class AutoOrgLangGraphEngine:
 
     def start_reminder_scheduler(self) -> None:
         with self._reminder_sched_lock:
+            if self._closing:
+                return
             if self.reminder_dispatcher is None:
                 self.reminder_dispatcher = ReminderScheduler(
                     self.reminders, self._dispatch_reminder_tick, clock=self._clock
@@ -409,9 +420,16 @@ class AutoOrgLangGraphEngine:
 
     def close(self) -> None:
         with self._close_lock:
-            if self._closed:
+            if self._closing:
                 return
-            self._closed = True
+            self._closing = True
+        # Keep turn dependencies available while the scheduler drains in-flight work.
+        with self._reminder_sched_lock:
+            disp = self.reminder_dispatcher
+            self.reminder_dispatcher = None
+        if disp is not None:
+            disp.close()
+        self._closed = True
         if self.messaging is not None:
             try:
                 self.messaging.close()
@@ -420,11 +438,6 @@ class AutoOrgLangGraphEngine:
         self.internal_delivery.close()
         self._leases.close()
         self.timers.close()
-        with self._reminder_sched_lock:
-            disp = self.reminder_dispatcher
-            self.reminder_dispatcher = None
-        if disp is not None:
-            disp.close()
         if self._owns_reminder_store:
             try:
                 self.reminders.close()
@@ -745,6 +758,7 @@ class AutoOrgLangGraphEngine:
             "correlationId": batch["correlation_id"],
             "createdAtUtc": batch["created_at_utc"],
             "effect": _describe_effect(batch),
+            "canConfirmCall": _failed_call(batch) is not None,
             "attempts": batch.get("attempts", 0),
             "lastError": batch.get("last_error"),
             "firstFailedAtUtc": batch.get("first_failed_at_utc"),
@@ -783,7 +797,7 @@ class AutoOrgLangGraphEngine:
         """Stops retrying a batch and parks it as dead, so it can be requeued or discarded."""
         def change(actor: str, key: str, batch: dict[str, Any], owner: str) -> BatchChange:
             stopped = self.actor_store.record_batch_failure(actor, key, batch_id, BatchFailure(
-                f"Stopped by an operator. Last error: {batch.get('last_error')}", self._utc_now(), None), owner=owner)
+                f"Stopped by an operator. Last error: {batch.get('last_error')}", self._utc_now(), None, not_sent=True), owner=owner)
             if stopped is None:
                 return BatchChange.DELIVERING
             self._batches.record_stopped(actor, key, stopped)
@@ -817,15 +831,39 @@ class AutoOrgLangGraphEngine:
         return next(((entry.actor_name, entry.key, batch) for entry in self.actor_store.load_all()
                      for batch in entry.pending_batches if batch["batch_id"] == batch_id), None)
 
-    def discard_dead_outbox_batch(self, batch_id: str) -> BatchResult:
-        found = self._find_batch(batch_id)
-        if found is None:
-            return BatchResult(BatchChange.NOT_FOUND)
-        actor, key, batch = found
-        if not self.actor_store.discard_dead_batch(actor, key, batch_id):
-            return BatchResult(BatchChange.WRONG_STATUS, actor, key)
-        self._record_flight(batch["correlation_id"], f"{actor}[{key}]", "OUTBOX_BATCH_DISCARDED", f"batch={batch_id}")
-        return BatchResult(BatchChange.DONE, actor, key)
+    def confirm_dead_outbox_call(
+        self, batch_id: str, version: str | None = None, decided_by: str = "operator",
+    ) -> BatchResult:
+        """The service verified success. Skip this call and resume the remaining work at recovery."""
+        def change(actor: str, key: str, batch: dict[str, Any], owner: str) -> BatchChange:
+            call = _failed_call(batch)
+            if call is None:
+                return BatchChange.NO_FAILED_CALL
+            if not self.actor_store.requeue_batch(actor, key, batch_id, owner, dead=True, restart_window=False,
+                                                  delivered_through=failed_effect(batch) + 1):
+                return BatchChange.DELIVERING
+            self._record_flight(batch["correlation_id"], f"{actor}[{key}]", "OUTBOX_CALL_CONFIRMED",
+                                f"batch={batch_id} by={decided_by} call={_describe_effect(batch)} "
+                                f"idem={call['idempotency_key']} effect={call['effect_id']}")
+            return BatchChange.DONE
+
+        return self._change_failed(batch_id, True, version, change)
+
+    def discard_dead_outbox_batch(
+        self, batch_id: str, version: str | None = None, decided_by: str = "operator",
+    ) -> BatchResult:
+        """Discard the failed effect and all remaining work under the operator lease."""
+        def change(actor: str, key: str, batch: dict[str, Any], owner: str) -> BatchChange:
+            if not self.actor_store.acknowledge(actor, key, batch_id, owner=owner):
+                return BatchChange.DELIVERING
+            index = failed_effect(batch)
+            dropped = [e["effect_id"] for e in batch["effects"][index:]]
+            dropped.extend(e["envelope_id"] for e in batch["replay_envelopes"][max(0, index - len(batch["effects"])):])
+            self._record_flight(batch["correlation_id"], f"{actor}[{key}]", "OUTBOX_BATCH_DISCARDED",
+                                f"batch={batch_id} by={decided_by} effect={_describe_effect(batch)} dropped={','.join(dropped)}")
+            return BatchChange.DONE
+
+        return self._change_failed(batch_id, True, version, change)
 
     def _recover_entries(self, entries: list[Any], reason: str = "reaper", catch_per_batch: bool = False) -> int:
         recovered = 0
@@ -977,7 +1015,7 @@ class AutoOrgLangGraphEngine:
         if receiver_commit_only:
             thread_id = f"{correlation_id}:{env_id}:{uuid.uuid4().hex[:6]}"
         else:
-            thread_id = self._deliveries.gates.select_thread(correlation_id, f"env:{env_id}")
+            thread_id = None
         return self._deliveries.submit(
             OrgEnvelope(env_id, correlation_id, external_sender, target, msg_type, payload, env_id),
             DeliveryContext(hop_count=hop_count, ingress_root=ingress_root, commit_only=receiver_commit_only),
