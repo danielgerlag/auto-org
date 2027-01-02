@@ -1,12 +1,13 @@
-using AutoOrg.Runtime.Maf;
 using AutoOrg.Server;
 using PulseMetrics;
 
-OrgModelDriverRegistry.Register(new DemoDriverFactory("rehearsal"));
-OrgModelDriverRegistry.Register(new DemoDriverFactory("copilot_screen"));
-
 var options = AutoOrgServerOptions.ParseArgs(args) with
 {
+    ConfigurePlugins = plugins =>
+    {
+        plugins.RegisterModel(new DemoDriverFactory("rehearsal"));
+        plugins.RegisterModel(new DemoDriverFactory("copilot_screen"));
+    },
     Mode = "appliance", ClusterMode = "none", BindHost = "127.0.0.1", AdminPort = null,
     BundlePath = null, RoleTaskModeOverride = "deferred", IngressInboxOverride = "off"
 };

@@ -116,7 +116,7 @@ internal sealed class OrgLifecycleHttp(
             };
             if (candidate.RequiresFreshState && previous is not { ConservationInboxLocator: null })
                 candidate = candidate with { ConservationInboxLocator = await mounts.InboxLocatorAsync(bindings?.Actors, ct) };
-            await mounts.ValidateMountAsync(candidate, previous, ct);
+            await mounts.ValidateMountAsync(candidate, previous, bundle.Spec, bindings, ct);
             var saved = await registry.SaveAsync(candidate, "deploy", ct);
 
             await mounts.EnsureOrgUpToDateAsync(orgId, ct);
@@ -194,7 +194,7 @@ internal sealed class OrgLifecycleHttp(
                 ConservationStoreId = mounts.DeploymentStoreId(bundle, bindings?.Actors, bindingsToml, previous),
                 UpgradePolicyName = upgradePolicy.ToString()
             };
-            await mounts.ValidateMountAsync(candidate, previous, ct);
+            await mounts.ValidateMountAsync(candidate, previous, bundle.Spec, bindings, ct);
             var saved = await registry.SaveAsync(candidate, $"upgrade:{upgradePolicy}", ct);
 
             await mounts.EnsureOrgUpToDateAsync(org.OrgId, ct);
@@ -238,13 +238,6 @@ internal sealed class OrgLifecycleHttp(
             foreach (var store in bindings.MemoryBindings.Values)
                 if (!options.Plugins!.Memory.ContainsKey(store.Backend))
                     throw new OrgBindingsValidationException($"Memory provider '{store.Backend}' is not installed.");
-            if (authConfig.Messaging is { } messaging)
-            {
-                MessagingHost.Validate(spec, messaging);
-                foreach (var connection in messaging.Connections.Values)
-                    if (!options.Plugins!.Messaging.ContainsKey(connection.Provider))
-                        throw new OrgBindingsValidationException($"Messaging provider '{connection.Provider}' is not installed.");
-            }
         }
         foreach (var auth in options.Plugins!.Models.Where(m => bindings.Providers.ContainsKey(m.Name)
                      || bindings.ModelTiers.Values.Any(t => t.Provider.Equals(m.Name, StringComparison.OrdinalIgnoreCase))

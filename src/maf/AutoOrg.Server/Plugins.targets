@@ -60,7 +60,8 @@
       </_PublishPlugin>
     </ItemGroup>
     <RemoveDir Directories="$(_BundleRoot)" />
-    <MSBuild Projects="@(_PublishPlugin)" Targets="Publish" BuildInParallel="true"
+    <!-- Each PublishDir creates a distinct project graph sharing the same dependency outputs. -->
+    <MSBuild Projects="@(_PublishPlugin)" Targets="Publish" BuildInParallel="false"
              RemoveProperties="RuntimeIdentifier;PublishAot;PublishTrimmed;PublishReadyToRun;IncludeNativeLibrariesForSelfExtract;IncludeAllContentForSelfExtract;EnableCompressionInSingleFile;UseAppHost;NoBuild;PublishRelease;_CommandLineDefinedRuntimeIdentifier" />
     <!-- The shared contract assemblies are resolved by the host load context. -->
     <ItemGroup>

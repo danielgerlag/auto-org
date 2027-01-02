@@ -84,6 +84,7 @@ public static class ApplianceHostBuilder
         if (string.Equals(options.Mode, "api", StringComparison.OrdinalIgnoreCase))
         {
             var providers = options.Desktop?.Plugins ?? ServerPlugins.Load(options.PluginDirectory);
+            options.ConfigurePlugins?.Invoke(providers);
             foreach (var auth in providers.Models.OfType<ISandboxCredentialProvider>()) auth.RegisterSandboxAuthentication();
             options = options with { Plugins = providers };
             return await ControlPlaneHostBuilder.BuildAsync(options, ct).ConfigureAwait(false);
@@ -104,6 +105,7 @@ public static class ApplianceHostBuilder
                 Providers: OrgRuntimeConfig.Section("foundry", ("endpoint", Environment.GetEnvironmentVariable("FOUNDRY_ENDPOINT") ?? "")));
 
         var plugins = ServerPlugins.Load(options.PluginDirectory, config, orleansStorage: options.ClusterMode.Equals("orleans", StringComparison.OrdinalIgnoreCase) ? options.EffectiveOrleansProvider : null);
+        options.ConfigurePlugins?.Invoke(plugins);
         foreach (var auth in plugins.Models.OfType<ISandboxCredentialProvider>()) auth.RegisterSandboxAuthentication();
         config = config with { Plugins = plugins, IngressBinding = options.ApplyIngressOverrides(config.IngressBinding) };
 

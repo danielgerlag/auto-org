@@ -37,6 +37,7 @@ SAFEGUARD_INPUTS = {file for _, file, *_ in SAFEGUARDS} | {
 DOTNET = {"dotnet", "dotnet_examples", "snippets", "binaries"}
 SHARED_RUNTIME = DOTNET | {"python", "orleans", "persistence", "persistence_tla", "desktop", "windows_arm"}
 RULES = (
+    (("src/maf/AutoOrg.Plugin.Postgres/*",), {"dotnet", "binaries", "persistence", "desktop", "orleans", "persistence_tla"}),
     (("src/messaging/*", "scripts/package_server_plugin.py", "scripts/package_server_plugins.sh",
       "scripts/check_installed_plugins.py", "scripts/check_server_isolation.py", "scripts/server_plugin_catalog.py", "scripts/publish_server_plugins.sh",
       "src/maf/AutoOrg.Plugin.*/*", ".github/workflows/test-installers.yml",

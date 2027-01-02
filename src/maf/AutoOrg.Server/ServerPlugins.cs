@@ -13,6 +13,8 @@ internal static class ServerPlugins
     private static readonly Assembly[] Shared = [
         typeof(IAutoOrgPlugin).Assembly, typeof(IMessagingProviderFactory).Assembly,
         typeof(RuntimeProviders).Assembly, typeof(IOrgModelDriverFactory).Assembly,
+        // HostRetriedClientPolicy crosses the driver boundary as a System.ClientModel pipeline policy.
+        typeof(System.ClientModel.Primitives.PipelinePolicy).Assembly, typeof(BinaryData).Assembly,
         typeof(Microsoft.Agents.AI.AIAgent).Assembly, typeof(Microsoft.Extensions.AI.IChatClient).Assembly
     ];
 

@@ -30,6 +30,8 @@ public sealed record AutoOrgServerOptions
     public string? BundlePath { get; init; } = Environment.GetEnvironmentVariable("AORG_BUNDLE");
     public string? BindingsPath { get; init; } = Environment.GetEnvironmentVariable("AORG_BINDINGS");
     public Dictionary<string, InputFailurePolicy> InputFailures { get; } = new(StringComparer.Ordinal);
+    /// <summary>Register trusted in-process extensions for this embedded server only.</summary>
+    public Action<AutoOrg.Plugin.Abstractions.ServerProviders>? ConfigurePlugins { get; init; }
     internal AutoOrg.Plugin.Abstractions.ServerProviders? Plugins { get; init; }
     public string? PluginDirectory { get; init; } = Environment.GetEnvironmentVariable("AORG_PLUGIN_DIR");
     public ProofPolicy? ProofPolicyOverride { get; init; }

@@ -49,6 +49,11 @@ public sealed class MessagingHostTests : IDisposable
     {
         public string Provider => "fixture";
         public Provider Instance { get; } = new();
+        public void Validate(MessagingConnection connection, IEnumerable<MessagingInput> inputs, IEnumerable<MessagingOutput> outputs)
+        {
+            if (connection.Options.ContainsKey("invalid"))
+                throw new OrgBindingsValidationException("Invalid fixture settings.");
+        }
         public IMessagingProvider Create(MessagingConnection connection)
         {
             Instance.Journal = connection.Options.GetValueOrDefault("journal");
@@ -296,6 +301,25 @@ public sealed class MessagingHostTests : IDisposable
         Assert.Equal(0, (await restarted.RefreshOutboxStatsAsync()).PendingBatches);
     }
 
+    [Fact]
+    public async Task SameEnvelopeHasStableIdsPerDeployment()
+    {
+        var output = new ExternalOutputEvent(DateTimeOffset.UtcNow, "same-envelope", "corr", "Desk", "Done",
+            new Dictionary<string, object?> { ["id"] = "K", ["n"] = 5 });
+        async Task<string[]> Send(string scope)
+        {
+            var factory = new Factory();
+            await using var host = await MessagingHost.OpenAsync(_bundle.Spec, Config.Messaging!,
+                new Dictionary<string, IMessagingProviderFactory> { ["fixture"] = factory }, scope);
+            await host.DeliverAsync(output, CancellationToken.None);
+            return factory.Instance.Sends.Select(s => s.Id).Order().ToArray();
+        }
+        var ids = await Send("first");
+        Assert.Equal(2, ids.Length);
+        Assert.Equal(ids, await Send("first"));
+        Assert.Empty(ids.Intersect(await Send("second")));
+    }
+
     private string InstallTransport()
     {
         var root = Path.Combine(_temp.FullName, "plugins");
@@ -328,6 +352,15 @@ public sealed class MessagingHostTests : IDisposable
             using var client = new HttpClient { BaseAddress = new Uri(server.App.Urls.Single() + "/v1/orgs/bridge/") };
             using var deployed = await client.PostAsJsonAsync("deploy", new { bundleJson = _bundle.ToManifestJson(), bindingsToml = bindings });
             Assert.True(deployed.IsSuccessStatusCode, await deployed.Content.ReadAsStringAsync());
+            foreach (var action in new[] { "deploy", "upgrade" })
+            {
+                foreach (var invalid in new[] { bindings.Replace("json_dir", "in_memory"),
+                             bindings.Replace("[messaging.bus]", "[messaging.bus]\ninvalid = true") })
+                {
+                    using var refused = await client.PostAsJsonAsync(action, new { bundleJson = _bundle.ToManifestJson(), bindingsToml = invalid });
+                    Assert.Equal(422, (int)refused.StatusCode);
+                }
+            }
             Assert.Equal(["started"], File.ReadAllLines(journal));
             (await client.PostAsJsonAsync("pause", new { })).EnsureSuccessStatusCode();
             Assert.Equal(["started", "stopped"], File.ReadAllLines(journal));

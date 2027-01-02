@@ -82,6 +82,17 @@ public sealed class PluginPackageTests : IDisposable
         Assert.Throws<InvalidOperationException>(() => ServerPlugins.Model<IModelSignInProvider>("bedrock"));
     }
 
+    [Fact]
+    public async Task PackagedChatDriverAcceptsHostRetryPolicy()
+    {
+        var tier = new ModelTierBinding("test", Provider: "openrouter");
+        var config = new OrgRuntimeConfig(new Dictionary<string, ModelTierBinding> { ["tier"] = tier },
+            new Dictionary<string, DecisionTierBinding>(), Providers: OrgRuntimeConfig.Section("openrouter", ("api_key", "test-only")));
+        var plugins = ServerPlugins.Load(null, config);
+        await using var driver = Assert.Single(plugins.Models).Create(config);
+        Assert.NotNull(driver.TryCreateChatClient(tier));
+    }
+
     [PersistenceProviderFact]
     public async Task PostgresPackageOwnsHostedData()
     {

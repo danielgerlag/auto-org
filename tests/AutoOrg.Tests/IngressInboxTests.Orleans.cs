@@ -870,7 +870,6 @@ public sealed partial class IngressInboxTests
     public async Task Orleans_Appliance_ExecutesJudge_ThroughDecisionTier_AndCommitsState()
     {
         const string providerName = "orleans_test_judge";
-        OrgModelDriverRegistry.Register(new TestOrleansJudgeDriverFactory(providerName));
 
         var dir = Path.Combine(Path.GetTempPath(), $"aorg-orleans-judge-{Guid.NewGuid():N}");
         Directory.CreateDirectory(dir);
@@ -887,6 +886,7 @@ public sealed partial class IngressInboxTests
             var port = GetFreePort();
             await using var server = await ApplianceHostBuilder.BuildAsync(new AutoOrgServerOptions
             {
+                ConfigurePlugins = plugins => plugins.RegisterModel(new TestOrleansJudgeDriverFactory(providerName)),
                 SpecPath = specPath, BindingsPath = tomlPath, ProofPolicyOverride = ProofPolicy.UnsafeUnverified,
                 ClusterMode = "orleans", OrleansUseLocalhost = true, Port = port, BindHost = "127.0.0.1", PodIp = "127.0.0.1",
                 OrleansSiloPort = GetFreePort(), OrleansGatewayPort = GetFreePort()
@@ -969,7 +969,6 @@ public sealed partial class IngressInboxTests
     public async Task Orleans_Appliance_MigratedGrain_EvaluatesUpdatedJudgeFromActiveBundle()
     {
         const string providerName = "orleans_test_judge";
-        OrgModelDriverRegistry.Register(new TestOrleansJudgeDriverFactory(providerName));
 
         const string v2Source = """
             org OrleansJudgeOrg
@@ -1015,6 +1014,7 @@ public sealed partial class IngressInboxTests
             var port = GetFreePort();
             await using var server = await ApplianceHostBuilder.BuildAsync(new AutoOrgServerOptions
             {
+                ConfigurePlugins = plugins => plugins.RegisterModel(new TestOrleansJudgeDriverFactory(providerName)),
                 SpecPath = specPath, BindingsPath = tomlPath, ProofPolicyOverride = ProofPolicy.UnsafeUnverified,
                 ClusterMode = "orleans", OrleansUseLocalhost = true, Port = port, BindHost = "127.0.0.1", PodIp = "127.0.0.1",
                 OrleansSiloPort = GetFreePort(), OrleansGatewayPort = GetFreePort()

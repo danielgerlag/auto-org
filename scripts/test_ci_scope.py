@@ -21,6 +21,8 @@ class ScopeTests(unittest.TestCase):
     def test_runtime_and_harness_dependencies(self):
         shared_runtime = set(JOBS) - {"helm", "tlaps", "microsaas_macos", "desktop_safeguards", "messaging"}
         cases = {
+            "src/maf/AutoOrg.Plugin.Postgres/PostgresOrgRegistryStore.cs":
+                {"dotnet", "binaries", "persistence", "desktop", "orleans", "persistence_tla"},
             "src/messaging/AutoOrg.Messaging.Kafka/Kafka.cs": {"dotnet", "messaging", "binaries"},
             "scripts/check_installed_plugins.py": {"dotnet", "binaries"},
             ".github/workflows/test-installers.yml": {"dotnet", "binaries"},

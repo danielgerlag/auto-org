@@ -302,13 +302,9 @@ internal sealed class OrgMounts(
         {
             if (cfg.Messaging is { } bindings)
             {
-                if (cfg.ActorBinding is null || cfg.ActorBinding.Backend.Equals("in_memory", StringComparison.OrdinalIgnoreCase))
-                    throw new OrgBindingsValidationException("Messaging requires persistent actor storage.");
-                if (bindings.Inputs.Count > 0 && (!_inboxEnabled ||
-                    !InboxStoreFactory.IsEnabled(ingressBinding, cfg.ActorBinding, null, cfg.Plugins) ||
-                    !SharedInboxStore(cfg.ActorBinding, _desktop is null ? cfg.BaseDirectory : baseBindingsDir).Capabilities.Split(';').Contains("durable")))
-                    throw new OrgBindingsValidationException("Messaging inputs require a durable ingress inbox.");
-                messaging = await MessagingHost.OpenAsync(bundle.Spec, bindings, options.Plugins!.Messaging).ConfigureAwait(false);
+                ValidateMessagingStorage(cfg, bindings);
+                messaging = await MessagingHost.OpenAsync(bundle.Spec, bindings, options.Plugins!.Messaging,
+                    _desktop?.StateScope(rec) ?? rec.InboxScope).ConfigureAwait(false);
                 messaging.ApplicationStopping = app.Lifetime.ApplicationStopping;
                 messaging.FailurePolicies = bindings.Inputs.Keys.ToDictionary(key => key, _ => InputFailurePolicy.Restart);
                 messaging.Warning += warning => app.Logger.LogWarning("Organization {OrgId}: {Warning}", rec.OrgId, warning);
@@ -392,8 +388,30 @@ internal sealed class OrgMounts(
         return m;
     }
 
-    public async Task ValidateMountAsync(OrgDeploymentRecord candidate, OrgDeploymentRecord? previous, CancellationToken token)
+    private void ValidateMessagingStorage(OrgRuntimeConfig cfg, MessagingBindings bindings)
     {
+        if (cfg.ActorBinding is null || cfg.ActorBinding.Backend.Equals("in_memory", StringComparison.OrdinalIgnoreCase))
+            throw new OrgBindingsValidationException("Messaging requires persistent actor storage.");
+        if (bindings.Inputs.Count > 0 && (!_inboxEnabled ||
+            !InboxStoreFactory.IsEnabled(ingressBinding, cfg.ActorBinding, null, options.Plugins) ||
+            !SharedInboxStore(cfg.ActorBinding, _desktop is null ? cfg.BaseDirectory : baseBindingsDir).Capabilities.Split(';').Contains("durable")))
+            throw new OrgBindingsValidationException("Messaging inputs require a durable ingress inbox.");
+    }
+
+    public async Task ValidateMountAsync(OrgDeploymentRecord candidate, OrgDeploymentRecord? previous,
+        OrgSpec spec, OrgBindingsConfig? bindings, CancellationToken token)
+    {
+        // Reject bad broker settings before publishing a new generation, without opening a connection.
+        if (bindings is not null && bindings.Messaging.Connections.Count > 0 && !candidate.IsDraft)
+        {
+            var effective = _desktop?.EffectiveBindings(candidate, spec) ?? bindings;
+            var cfg = OrgRuntimeConfig.FromParsed(effective, spec, baseBindingsDir);
+            if (cfg.Messaging is { } messaging)
+            {
+                ValidateMessagingStorage(cfg, messaging);
+                MessagingHost.Validate(spec, messaging, options.Plugins!.Messaging);
+            }
+        }
         if (!candidate.RequiresFreshState) return;
         if (previous is not null)
         {
