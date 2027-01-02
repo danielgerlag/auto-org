@@ -325,13 +325,39 @@ public class V1CliAndBindingsTests
     }
 
     [Fact]
-    public void BindingsLoader_PreservesHiddenCarriageReturnsInCommentsForConsentDiffs()
+    public void BindingsLoader_RejectsStandaloneCarriageReturnsButAcceptsCrLf()
     {
-        var parsed = OrgBindingsLoader.Parse("[actors]\r\nbackend = \"json_dir\" # note\r# more\npath = \"state\"\n");
+        var parsed = OrgBindingsLoader.Parse("[actors]\r\nbackend = \"json_dir\" # note\r\n# more\r\npath = \"state\"\r\n");
         Assert.Equal("json_dir", parsed.Actors!.Backend);
         Assert.Equal("state", parsed.Actors.Path);
-        var ex = Assert.Throws<OrgBindingsValidationException>(() => OrgBindingsLoader.Parse("[actors]\npath = \"one\rtwo\""));
-        Assert.Contains("Invalid TOML", ex.Message);
+        foreach (var toml in new[] { "[actors]\npath = \"one\rtwo\"", "[actors]\nbackend = \"json_dir\" # note\r# more\npath = \"state\"" })
+        {
+            var ex = Assert.Throws<OrgBindingsValidationException>(() => OrgBindingsLoader.Parse(toml));
+            Assert.Contains("Invalid TOML", ex.Message);
+        }
+    }
+
+    [Fact]
+    public void BindingsLoader_DecodesSingleLineBasicAndLiteralStrings()
+    {
+        var parsed = OrgBindingsLoader.Parse("""
+            [my_provider]
+            basic = "line\nnext\t\"quoted\"\\end"
+            literal = 'line\nnext\t"quoted"\end'
+            [tools.Job]
+            backend = "cli"
+            command = "echo\nnext"
+            [events.changed]
+            command = 'literal\ncommand'
+            tool = "read\nnext"
+            message = "Changed"
+            sender = "Source"
+            """);
+        Assert.Equal("line\nnext\t\"quoted\"\\end", parsed.ProviderValue("my_provider", "basic"));
+        Assert.Equal("line\\nnext\\t\"quoted\"\\end", parsed.ProviderValue("my_provider", "literal"));
+        Assert.Equal("echo\nnext", parsed.ToolBindings["Job"].Command);
+        Assert.Equal("literal\\ncommand", parsed.Events["changed"].Source.Command);
+        Assert.Equal("read\nnext", parsed.Events["changed"].Tool);
     }
 
     [Theory]

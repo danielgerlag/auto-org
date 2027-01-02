@@ -868,10 +868,7 @@ public static class OrgBindingsLoader
             var key = MessagingTables.Owns(section) ? Unquote(keyText) : AssignmentKey(assignment.Key!);
             var val = Slice(toml, assignment.Value!);
             if (assignment.Value is not StringValueSyntax) val = StripValueComments(val);
-            var expanded = assignment.Value is StringValueSyntax str && val.StartsWith("\"\"\"", StringComparison.Ordinal)
-                ? str.Value ?? "" : Unquote(val);
-            if (assignment.Value is StringValueSyntax literal && val.StartsWith("'''", StringComparison.Ordinal))
-                expanded = literal.Value ?? "";
+            var expanded = assignment.Value is StringValueSyntax str ? str.Value ?? "" : Unquote(val);
             if (section.Length == 0)
                 throw new OrgBindingsValidationException($"Unknown key '{key}' at the top level. Expected a bindings section such as [actors] or [server].");
 
@@ -981,8 +978,7 @@ public static class OrgBindingsLoader
 
     private static DocumentSyntax ParseToml(string toml)
     {
-        var syntax = CommentCarriageReturns(toml);
-        var document = SyntaxParser.Parse(syntax, "bindings.toml", validate: true);
+        var document = SyntaxParser.Parse(toml, "bindings.toml", validate: true);
         var problem = document.Diagnostics.FirstOrDefault(d => d.Kind == DiagnosticMessageKind.Error);
         if (problem is not null)
         {
@@ -997,57 +993,13 @@ public static class OrgBindingsLoader
         try
         {
             // Syntax parsing alone does not reject duplicate or conflicting dotted keys/tables.
-            _ = TomlSerializer.Deserialize<TomlTable>(syntax);
+            _ = TomlSerializer.Deserialize<TomlTable>(toml);
         }
         catch (TomlException ex)
         {
             throw new OrgBindingsValidationException($"Invalid TOML: {ex.Message}");
         }
         return document;
-    }
-
-    private static string CommentCarriageReturns(string toml)
-    {
-        if (!toml.Contains('\r')) return toml;
-        char[]? normalized = null;
-        var quote = '\0';
-        var multiline = false;
-        var comment = false;
-        for (var i = 0; i < toml.Length; i++)
-        {
-            var c = toml[i];
-            if (c == '\n') { comment = false; continue; }
-            if (comment)
-            {
-                if (c == '\r' && (i + 1 == toml.Length || toml[i + 1] != '\n'))
-                {
-                    normalized ??= toml.ToCharArray();
-                    normalized[i] = ' ';
-                }
-                continue;
-            }
-            if (quote == '\0')
-            {
-                if (c == '#') comment = true;
-                else if (c is '"' or '\'')
-                {
-                    quote = c;
-                    multiline = i + 2 < toml.Length && toml[i + 1] == c && toml[i + 2] == c;
-                    if (multiline) i += 2;
-                }
-            }
-            else if (quote == '"' && c == '\\' && i + 1 < toml.Length) i++;
-            else if (c == quote)
-            {
-                if (!multiline) quote = '\0';
-                else if (i + 2 < toml.Length && toml[i + 1] == quote && toml[i + 2] == quote)
-                {
-                    while (i < toml.Length && toml[i] == quote) i++;
-                    i--; quote = '\0'; multiline = false;
-                }
-            }
-        }
-        return normalized is null ? toml : new string(normalized);
     }
 
     private static string Slice(string toml, SyntaxNode node) => toml.Substring(node.Span.Offset, node.Span.Length);
@@ -1205,10 +1157,6 @@ public static class OrgBindingsLoader
             if (!EventKeys.Contains(key, StringComparer.Ordinal) && !EventKeyGroups.Any(g => key.StartsWith(g, StringComparison.Ordinal) && key.Length > g.Length))
                 throw new OrgBindingsValidationException(
                     $"Unknown key '{key}' in {where}. Expected one of: {string.Join(", ", EventKeys.Concat(EventKeyGroups.Select(g => g + "<name>")))}.");
-
-        // Other sections keep the backslashes of double-quoted text as they are, and changing that would change existing files.
-        expanded = raw.ToDictionary(p => p.Key, p => p.Value.StartsWith('"') && !p.Value.StartsWith("\"\"\"", StringComparison.Ordinal)
-            ? ParseStringArray(p.Value, expand)[0] : expanded[p.Key], StringComparer.Ordinal);
 
         Exception No(string what) => new OrgBindingsValidationException($"{where}: {what}");
         string? Text(string key) => expanded.TryGetValue(key, out var v) && !string.IsNullOrWhiteSpace(v) ? v.Trim() : null;
