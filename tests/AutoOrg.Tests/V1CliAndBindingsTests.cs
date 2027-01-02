@@ -279,6 +279,36 @@ public class V1CliAndBindingsTests
         Assert.Contains($"Assignments in [{section}] are not supported", ex.Message);
     }
 
+    [Fact]
+    public void BindingsLoader_PreservesMultilineStringsAsSingleToolArguments()
+    {
+        var parsed = OrgBindingsLoader.Parse(""""
+            [tools.Job]
+            backend = "cli"
+            command = "echo"
+            args = [
+              """first
+            second""",
+              '''literal
+            #text''',
+              "last",
+            ]
+            """");
+        Assert.Equal(["first\nsecond", "literal\n#text", "last"],
+            parsed.ToolBindings["Job"].Args!.Select(a => a.Replace("\r\n", "\n")));
+
+        var events = OrgBindingsLoader.Parse(""""
+            [events.changed]
+            command = "echo"
+            args = ["""first
+            second"""]
+            tool = "read"
+            message = "Changed"
+            sender = "Source"
+            """");
+        Assert.Equal(["first\nsecond"], events.Events["changed"].Source.Args!.Select(a => a.Replace("\r\n", "\n")));
+    }
+
     [Theory]
     [InlineData("appliance", "garbage [[[ not toml at all", "Invalid TOML at line 1")]
     [InlineData("appliance", "[actors]\nbackend = \"json_dir\"\nthis is not toml [[[[", "Invalid TOML at line 3")]

@@ -2294,6 +2294,14 @@ public static class OrgBindingsLoader
 
     private static List<string> ParseStringArray(string raw, Func<string, string> expand)
     {
+        var source = "value = " + raw.Trim();
+        var parsed = SyntaxParser.Parse(source, "bindings.toml", validate: true);
+        if (parsed.KeyValues.FirstOrDefault()?.Value is ArraySyntax array)
+            return [.. array.Items.Select(item => expand(item.Value is StringValueSyntax str
+                ? str.Value ?? "" : Slice(source, item.Value!)))];
+        if (parsed.KeyValues.FirstOrDefault()?.Value is StringValueSyntax single)
+            return [expand(single.Value ?? "")];
+
         var list = new List<string>();
         var s = raw.Trim();
         if (s.StartsWith('[') && s.EndsWith(']')) s = s[1..^1];
