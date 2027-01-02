@@ -686,7 +686,7 @@ Full snapshots:
 
 Run `aorg certify --capabilities --builtin dotnet`, `--builtin orleans` or
 `--adapter "python -m autoorg.tck_adapter"` with optional `--json` and
-`--timeout-ms N` (default 10000). Discovery sends only `hello`. The runtime name,
+`--timeout-ms N` (default 30000). Discovery sends only `hello`. The runtime name,
 exact protocol version and array of capability names are required. An invalid
 response, absent executable or timeout exits 1. A valid inventory exits 0 even
 when some checks are unavailable. It carries no certification verdict.

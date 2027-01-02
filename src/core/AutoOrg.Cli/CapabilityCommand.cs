@@ -22,7 +22,7 @@ internal static class CapabilityCommand
     internal static async Task<int> RunAsync(string? builtin, string? command, string? milliseconds, bool json,
         TextWriter output, CancellationToken ct, Func<TimeSpan, IRuntimeTckAdapter>? server = null)
     {
-        if (builtin is not (null or "dotnet" or "orleans") || !int.TryParse(milliseconds ?? "10000", out int ms) || ms <= 0)
+        if (builtin is not (null or "dotnet" or "orleans") || !int.TryParse(milliseconds ?? "30000", out int ms) || ms <= 0)
             throw new ArgumentException(Usage);
         var orleans = builtin == "orleans";
         string runtime = builtin ?? "external";

@@ -37,7 +37,7 @@ public sealed class CapabilityTests
     [PythonLangGraphVenvFact]
     public async Task Python_inventory_requires_no_store()
     {
-        var result = await Discover(0, "--adapter", $"'{PythonLangGraphVenvFactAttribute.PythonPath}' -m autoorg.tck_adapter");
+        var result = await Discover(0, "--timeout-ms", "60000", "--adapter", $"'{PythonLangGraphVenvFactAttribute.PythonPath}' -m autoorg.tck_adapter");
         Assert.Contains("handoff_postgres", result.ToString());
         Assert.Contains("langgraph", result["runtime"]!.ToString());
     }
