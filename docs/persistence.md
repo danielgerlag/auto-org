@@ -266,10 +266,14 @@ JSON cannot distinguish `2.0` from `2` or a set from a list, so both runtimes de
 | `json_dir` | Yes, on retained storage | Single writer process | Startup pending batches |
 | `sqlite` (Python only) | Yes, on retained storage | Single writer deployment | Startup pending batches |
 | `postgres` | Yes | Distributed advisory actor locks | Startup and per-batch stale recovery |
-| `azure_table` | Yes | .NET: single writer deployment. Python: renewable ETag lease lock per actor key | Startup pending batches |
-| `cosmos` | Yes | .NET: single writer deployment. Python: renewable `_etag` lease lock per actor key | Startup pending batches |
+| `azure_table` | Yes | See Azure Table turn coordination below | Startup and per-batch recovery |
+| `cosmos` | Yes | See Cosmos DB turn coordination below | Startup and per-batch recovery |
 
-Table/Cosmos conditional record mutations protect batch append/acknowledgement races; on their own they do **not** make concurrent actor execution across pods safe. The Python Table/Cosmos stores add a lease lock document per actor key (30 s lease, renewed while the turn runs) so replicas serialize turns; .NET deployments still need a single writer. Python warns when a plugin actor store has no distributed lock. Check the concrete store's capabilities rather than inferring coordination from shared storage.
+**Azure Table turn coordination.** Python uses a renewable lease row per key. .NET requires a single writer.
+
+**Cosmos DB turn coordination.** Python uses a renewable lease document per key. .NET requires a single writer.
+
+For shared writers, every participant must use the same per-key lease protocol. Keep a single writer during upgrades until every writer supports it. The lease lasts 30 seconds and renews during a turn. The state and pending outbox update must commit in the same partition transaction as the conditional lease renewal. In custom .NET hosts, open the turn with `OpenTurnAsync` before loading state and commit through the returned `IActorTurn`. Direct administrative writes bypass the turn. After lease loss, start a new turn and reload state. Keep clocks synchronized and reserve write access to lease records for the runtime.
 
 Pending batches remain inside the actor document. Azure Table property/entity limits, Cosmos item limits, and local/database capacity therefore bound backlog. Oversize writes fail rather than truncating pending work or splitting an atomic commit across objects. Mounted-volume and database durability still depend on the chosen filesystem/service configuration.
 
