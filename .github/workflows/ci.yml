@@ -236,6 +236,7 @@ jobs:
         run: |
           python -m venv src/langgraph/.venv
           src/langgraph/.venv/bin/python -m pip install -e src/python/autoorg-core -e src/langgraph
+          AUTOORG_LIVE_CONFIG=Release src/langgraph/.venv/bin/python scripts/test_verify_integration.py
           dotnet test tests/AutoOrg.Tests -c Release --no-build --filter "Category=CertificationFault" -- RunConfiguration.TreatNoTestsAsError=true
 
       - name: Certify MAF and Orleans grain behavior

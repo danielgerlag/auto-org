@@ -710,7 +710,7 @@ Use `aorg certify --profile NAME` with the arguments below. Every listed check i
 | durable | Same target with crash_recovery and internal_delivery | Suites 4 and 13, 24 checks |
 | interoperable | `--builtin dotnet --adapter "python -m autoorg.tck_adapter" --store postgres`, both peers advertise handoff_postgres, same environment as --interop | I1–I3 commit, lost response and partial delivery, I4–I6 reverse direction |
 | distributed | `--builtin orleans --faults`, Python, .NET 10, disposable AUTOORG_ORLEANS_REDIS and an absolute AUTOORG_TCK_ROOT pointing to a trusted checkout of this revision | D1 owner death with ordered tool recovery, D2 deferred approval, D3 reminder on the survivor |
-| integration | Requires shared live provider, sandbox and integration runner tracked in #465 | L1 tools, L2 usage and L3 workspace. Unavailable until that runner exists. |
+| integration | Opt-in Foundry and local_dir on MAF and LangGraph | L1 tools and faults, L2 usage and budgets, L3 workspace restart and isolation. See [live integration](#live-integration). |
 
 The distributed command executes the checkout's two-silo verifier, kills its test owner and waits for autonomous recovery. Keep its report directory private. Distributed and interoperable accept `--report-dir` for fresh evidence. Plain `--builtin orleans` runs the separate loopback profile and cannot earn distributed certification.
 
@@ -833,3 +833,24 @@ Use the manual Runtime benchmark workflow for a bounded CI sample.
   runtime version, unsupported storage or incomplete measurement invalidates
   the comparison. Machine load is uncontrolled. No timing threshold affects
   conformance. Rebind custom target placeholders before replaying.
+
+### Live integration
+
+Run **Live runtime integration** manually on main with the `live-integration` environment. Set the variable `AUTOORG_LIVE_ENDPOINT` to a trusted Foundry HTTPS origin and the secret `AUTOORG_LIVE_KEY` to a dedicated key. Use a deployment named `gpt-4o-mini` serving that model at the standard chat completions endpoint. Check your region's prices and apply an account quota before enabling live calls. The same run works locally with those two values already in the environment.
+
+```bash
+python -m pip install -e src/python/autoorg-core -e src/langgraph jsonschema
+dotnet build tests/AutoOrg.Tests -c Release
+AUTOORG_TCK_ROOT="$PWD" AUTOORG_LIVE=1 dotnet src/core/AutoOrg.Cli/bin/Release/net10.0/aorg.dll \
+  certify --profile integration --builtin dotnet --report-dir reports/live --json
+```
+
+The dotnet target starts **both** SDKs. Point the root at a trusted checkout. Missing opt-in, dependencies or credentials leave the profile unavailable. Inspect `run-*/provider/integration.json` for each host's status, numeric usage and category. Operational failures include network and service availability. Contract failures identify the check. No prompt, generated text, key or raw exception belongs in the artifact.
+
+- **L1** extends LlmMockIntegrationTests and test_llm_mock_integration. Both engines load one compilation of `infra/e2e/integration.aorg`. A private loopback gateway requires only the declared emit tool, validates its reply argument and forces a tool call followed by a final response. Each host must route the typed result to Completed and classify a separate injected HTTP 400 as AGENT_ERROR without output.
+- **L2** compares flight and ledger usage to each host's own provider totals at $0.15 per million input tokens and $0.60 per million output tokens. A synthetic 4,097-token charge must block continuation under the bundle's 4,096-token budget. No comparison of wording or token counts between hosts is required.
+- **L3** uses the real local_dir managers from PortableSandboxTests and test_portable_sandboxes. Each host restarts its manager, verifies the same sandbox ID and marker, then checks a different thread cannot read it. The model receives no shell access. Temporary state is removed on success and failure.
+
+Each host gets at most two upstream requests, 8 KiB of JSON per request, 128 completion tokens per response and 75 seconds. The gateway uses a 15-second socket timeout and rejects measured spend above $0.005 per host. These are test accounting rates. Actual billing depends on the deployment. The CLI stops the job after four minutes.
+
+Offline CI runs `AUTOORG_LIVE_CONFIG=Release python scripts/test_verify_integration.py` against a loopback fixture. It exercises the same hosts, error path, accounting and real workspaces without live credentials. This test cannot issue a live certificate.

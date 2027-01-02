@@ -34,7 +34,7 @@ internal static class ProfileCommand
         if (!Registry.TryGetValue(profile, out var definition)) throw new ArgumentException(Usage);
         bool faults = args.Contains("--faults");
         if (faults && profile != "distributed" || suite != null && profile is not ("portable" or "durable")
-            || directory != null && profile is not ("distributed" or "interoperable")
+            || directory != null && profile is not ("distributed" or "interoperable" or "integration")
             || args.Contains("--store") && profile != "interoperable") throw new ArgumentException(Usage);
         var clock = Stopwatch.StartNew();
         CertificationReport Result(string[] observations, string? problem = null, bool unavailable = false)
@@ -49,7 +49,40 @@ internal static class ProfileCommand
         }
         CertificationReport Missing(string reason) => Result([], reason, true);
         if (profile == "integration")
-            return Missing("Live provider, sandbox and shared integration runner (#465) required. No live calls were made.");
+        {
+            var root = Environment.GetEnvironmentVariable("AUTOORG_TCK_ROOT");
+            if (builtin != "dotnet" || adapter != null || string.IsNullOrWhiteSpace(root) ||
+                !Path.IsPathFullyQualified(root) || !File.Exists(Path.Combine(root, "scripts", "verify_integration.py")) ||
+                Environment.GetEnvironmentVariable("AUTOORG_LIVE") != "1")
+                return Missing("Use --builtin dotnet with AUTOORG_TCK_ROOT, AUTOORG_LIVE=1 and dedicated Foundry settings for both hosts.");
+            directory ??= Path.Combine(Path.GetTempPath(), "aorg-live-" + Guid.NewGuid().ToString("N"));
+            var start = new ProcessStartInfo("python") { UseShellExecute = false, RedirectStandardOutput = true,
+                RedirectStandardError = true, WorkingDirectory = root,
+                ArgumentList = { Path.Combine(root, "scripts", "verify_integration.py"), Path.GetFullPath(directory) } };
+            try
+            {
+                using var child = Process.Start(start)!;
+                using var deadline = CancellationTokenSource.CreateLinkedTokenSource(ct);
+                deadline.CancelAfter(TimeSpan.FromMinutes(4));
+                using var registration = deadline.Token.Register(() => { if (!child.HasExited) child.Kill(true); });
+                var stdout = child.StandardOutput.ReadToEndAsync();
+                var stderr = child.StandardError.ReadToEndAsync();
+                await child.WaitForExitAsync();
+                await stderr;
+                ct.ThrowIfCancellationRequested();
+                var status = (await stdout).Trim();
+                if (child.ExitCode == 2)
+                    return Missing("Check AUTOORG_LIVE_ENDPOINT, AUTOORG_LIVE_KEY, Python packages and compiled .NET test and CLI projects.");
+                string[] checks = ["Foundry tool schema, arguments and AGENT_ERROR", "Priced usage and budget denial", "local_dir restart, isolation and cleanup"];
+                var verdict = child.ExitCode == 0 && status == "PASS MAF LangGraph"
+                    ? Result(checks)
+                    : status == "OPERATIONAL" ? Missing("Live backend unavailable. See integration.json.")
+                    : Result(checks[..(status switch { "CONTRACT L2" => 1, "CONTRACT L3" => 2, _ => 0 })],
+                        "Integration contract failed. See integration.json.");
+                return verdict with { Evidence = Path.GetFullPath(directory) };
+            }
+            catch (System.ComponentModel.Win32Exception) { return Missing("Install Python on PATH."); }
+        }
         if (profile == "interoperable")
         {
             var targets = new List<string> { "--interop" };
