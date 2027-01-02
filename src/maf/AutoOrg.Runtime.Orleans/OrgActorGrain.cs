@@ -1210,9 +1210,8 @@ public abstract class OrgActorGrainBase(
             (storage.State.ReminderCorrelations ??= new(StringComparer.Ordinal))[failed.TargetOrTool] = "";
         storage.State.PendingOutbox.RemoveAt(index);
         storage.State.DeadOutbox.Add(failed);
-        // Only the first pending tool turn can be dispatched. The hold and dead items persist together,
-        // so even a silo with a different default respects an existing hold after activation.
-        if (_settings.HoldDeadTools && failed.TurnCallsTool)
+        // Persist the hold with the failed turn so later tool calls cannot pass it after restart.
+        if (failed.TurnCallsTool)
             storage.State.HeldToolItemId = failed.ItemId;
         // The rest of the turn may depend on the failed effect. Other turns go on.
         var rest = storage.State.PendingOutbox.Skip(index).Where(item => IsSameTurn(item, failed)).ToList();
@@ -1335,7 +1334,7 @@ public abstract class OrgActorGrainBase(
         try
         {
             if (FindRetrying(itemId, out var index) is { } refused) return refused;
-            if (_settings.HoldDeadTools && storage.State.PendingOutbox[index].TurnCallsTool && !CanHoldToolTurn(index))
+            if (storage.State.PendingOutbox[index].TurnCallsTool && !CanHoldToolTurn(index))
                 return new(OutboxItemChange.WrongStatus);
             var stopped = CloneOutboxItem(storage.State.PendingOutbox[index]);
             stopped.LastError = $"Stopped by an operator. Last error: {stopped.LastError}";

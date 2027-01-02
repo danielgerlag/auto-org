@@ -69,19 +69,17 @@ public sealed partial class OrleansOutboxParityTests
         public FlowSilo Silo { get; private set; } = null!;
         public IOrgActorGrain Desk => Silo.Grain("Desk", "K");
 
-        private DeliveryBindingEntry? _delivery;
-
-        public static async Task<RetryRig> StartAsync(DeliveryBindingEntry? delivery = null)
+        public static async Task<RetryRig> StartAsync()
         {
-            var rig = new RetryRig { _delivery = delivery };
-            rig.Silo = await FlowSilo.StartAsync(delivery, rig.Storage, rig.Clock);
+            var rig = new RetryRig();
+            rig.Silo = await FlowSilo.StartAsync(null, rig.Storage, rig.Clock);
             return rig;
         }
 
         public async Task RestartAsync()
         {
             await Silo.DisposeAsync();
-            Silo = await FlowSilo.StartAsync(_delivery, Storage, Clock);
+            Silo = await FlowSilo.StartAsync(null, Storage, Clock);
         }
 
         public Task TellAsync(string type, string? id = null) => Silo.TellAsync("Desk", "K", type, id);
@@ -353,29 +351,23 @@ public sealed partial class OrleansOutboxParityTests
     }
 
     [Theory]
-    [InlineData(false, false)]
-    [InlineData(true, false)]
-    [InlineData(true, true)]
-    public async Task DeadToolTurnResumesInPlaceOrIsExplicitlyReleased(bool hold, bool release)
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task DeadToolTurnResumesInPlaceOrIsExplicitlyReleased(bool release)
     {
-        await using var rig = await RetryRig.StartAsync(new DeliveryBindingEntry { OrleansHoldDeadTools = hold });
+        await using var rig = await RetryRig.StartAsync();
         rig.Silo.Ledger.During = _ => throw Http(HttpStatusCode.BadRequest);
         await rig.TellAsync("Work", "one");
         await rig.FlushAsync();
         var parked = await rig.Desk.InspectStateAsync();
         var first = parked.DeadOutbox.First();
-        Assert.Equal(hold ? first.ItemId : (Guid?)null, parked.HeldToolItemId);
+        Assert.Equal(first.ItemId, parked.HeldToolItemId);
 
         rig.Silo.Ledger.During = _ => Task.CompletedTask;
         await rig.TellAsync("Settle", "two");
         await rig.TellAsync("Done");
         await rig.FlushAsync();
         Assert.Contains(rig.Silo.Engine.GetExternalOutputs(), o => o.MsgType == "Done");
-        if (!hold)
-        {
-            Assert.Equal(["K first", "K settle"], rig.Silo.Ledger.Calls);
-            return;
-        }
         Assert.Equal(["K first"], rig.Silo.Ledger.Calls);
         await rig.RestartAsync();
         await rig.FlushAsync();
@@ -404,7 +396,7 @@ public sealed partial class OrleansOutboxParityTests
     [InlineData(false)]
     public async Task ADeadToolHoldOnlyBlocksConflictingReminderNames(bool alarmInDeadTurn)
     {
-        await using var rig = await RetryRig.StartAsync(new DeliveryBindingEntry { OrleansHoldDeadTools = true });
+        await using var rig = await RetryRig.StartAsync();
         rig.Silo.Ledger.During = _ => throw Http(HttpStatusCode.BadRequest);
         await rig.TellAsync(alarmInDeadTurn ? "HoldAlarm" : "Work");
         await rig.FlushAsync();
@@ -430,7 +422,7 @@ public sealed partial class OrleansOutboxParityTests
     [Fact]
     public async Task StoppingARequeuedToolCannotOvertakeAnEarlierCancellation()
     {
-        await using var rig = await RetryRig.StartAsync(new DeliveryBindingEntry { OrleansHoldDeadTools = true });
+        await using var rig = await RetryRig.StartAsync();
         rig.Silo.Ledger.During = _ => throw Http(HttpStatusCode.BadRequest);
         await rig.TellAsync("HoldAlarm");
         await rig.FlushAsync();

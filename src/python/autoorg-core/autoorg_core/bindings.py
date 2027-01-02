@@ -567,7 +567,6 @@ class DeliveryBindingEntry(_Frozen):
     failure_backoff_max_seconds: float = 300.0
     failure_window_hours: float = 23.0
     failure_max_attempts: int = 8
-    orleans_hold_dead_tools: bool = False  # Accepted for shared bindings. This host always holds dead tool batches.
 
     def target_max_concurrency(self, target: str) -> int:
         entry = self.targets.get(target)
@@ -966,7 +965,7 @@ def _parse_ingress(s: SectionReader) -> IngressBindingEntry:
 
 def _parse_delivery(s: SectionReader) -> DeliveryBindingEntry:
     s.allow_only("receiver_wait_ms", "max_waiters_per_key", "max_hops", "internal_concurrency", "retry_concurrency",
-                 "retry_backoff_ms", "failure_backoff_sec", "failure_window_hours", "failure_max_attempts", "orleans_hold_dead_tools", "targets")
+                 "retry_backoff_ms", "failure_backoff_sec", "failure_window_hours", "failure_max_attempts", "targets")
     backoff = s.interval("retry_backoff_ms", (25.0, 2000.0), "milliseconds")
     failure_backoff = s.interval("failure_backoff_sec", (1.0, 300.0), "seconds", maximum=86_400)
 
@@ -987,7 +986,6 @@ def _parse_delivery(s: SectionReader) -> DeliveryBindingEntry:
         failure_backoff_max_seconds=failure_backoff[1],
         failure_window_hours=s.number("failure_window_hours", 23.0, maximum=8760.0),
         failure_max_attempts=s.integer("failure_max_attempts", 8, minimum=1),
-        orleans_hold_dead_tools=s.boolean("orleans_hold_dead_tools", False),
     )
 
 
