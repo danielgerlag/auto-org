@@ -52,6 +52,7 @@ public static class AorgCliRunner
         ["shadow-report"] = "aorg shadow-report <shadow-diff.jsonl> [--json]\n  Summarize primary vs shadow turn divergences, decision deltas, and outbox intent diffs.",
         ["certify"] = "aorg certify (--builtin dotnet | --builtin orleans | --adapter \"<command>\") [--suite <number|id>] [--verbose] [--json]\n"
             + "  --report-dir <root> saves an isolated evidence bundle.\n"
+            + BenchmarkCommand.Usage + "\n"
             + ProfileCommand.Usage + "\n"
             + CapabilityCommand.Usage + "\n"
             + InteropCommand.Usage + "\n"
@@ -2239,6 +2240,7 @@ public static class AorgCliRunner
                 args = replay;
             }
         }
+        if (args.Contains("--benchmark")) return await BenchmarkCommand.RunAsync(args, stdout, ct, run);
         if (args.Contains("--capabilities"))
         {
             if (GetOptions(args, "--builtin").Count + GetOptions(args, "--adapter").Count != 1 ||

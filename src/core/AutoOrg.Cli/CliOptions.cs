@@ -41,6 +41,7 @@ internal static class CliOptions
             "learn" => ("--apply", "--trace --labels --learn --bindings --out --approved-by", null),
             "shadow-report" => ("--json", "", null),
             "simulate" => ("--json", "--world --runs --seed --bindings", null),
+            "certify" when args.Contains("--benchmark") => ("--benchmark --json", "--builtin --adapter --seed --size --repeat --warmup --concurrency --seconds --timeout-ms --baseline --report-dir", null),
             "certify" when args.Contains("--profile") => ("--json --faults --verbose", "--profile --builtin --adapter --suite --report-dir --store", null),
             "certify" when args.Contains("--capabilities") => ("--capabilities --json", "--builtin --adapter --timeout-ms", null),
             "certify" when args.Contains("--interop") => ("--interop", "--builtin --adapter --store --report-dir", null),

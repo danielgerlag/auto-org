@@ -83,6 +83,11 @@ internal sealed class EvidenceRun
                     Check(c!["id"]!.ToString(), c["passed"]!.GetValue<bool>() ? "passed" :
                         c["name"]!.ToString().StartsWith("Requires ") || c["detail"]!.ToString().Contains("UNSUPPORTED_OP") ? "unsupported" :
                         c["notRun"]!.GetValue<bool>() ? "notRun" : "failed");
+        else if (detail["measurements"] is JsonArray measurements)
+        {
+            for (int i = 0; i < measurements.Count; i++)
+                Check($"target.{i+1}", measurements[i]!["status"]!.ToString() == "measured" ? "passed" : "failed");
+        }
         else if (detail["operations"] is JsonArray ops)
             for (int i = 0; i < 6; i++) Check($"I{i+1}", i < ops.Count ? "passed" : "notRun");
         else
@@ -112,10 +117,10 @@ internal sealed class EvidenceRun
             schema = "aorg.evidence.v1", toolVersion = version, protocol = RuntimeCertificationHarness.ProtocolVersion,
             revision = Environment.GetEnvironmentVariable("GITHUB_SHA") ?? version?.Split('+').ElementAtOrDefault(1),
             profile = detail?["profile"]?.ToString() ?? Option("--profile") ?? (arguments.Contains("--interop") ? "interoperable" :
-                arguments.Contains("--compare") ? "comparison" : arguments.Contains("--model") ? "model" : "portable"),
+                arguments.Contains("--benchmark") ? "benchmark" : arguments.Contains("--compare") ? "comparison" : arguments.Contains("--model") ? "model" : "portable"),
             targets = detail?["runtimes"] ?? detail?["runtimeName"] ?? detail?["runtime"] ?? JsonSerializer.SerializeToNode(targets),
             limit = detail?["limit"], requested = detail?["requested"], suite = Option("--suite"), model = detail?["model"], seed = detail?["seed"], coverage = detail?["coverage"],
-            replay = detail?["replayArgs"] ?? (detail?["failures"] as JsonArray)?.FirstOrDefault()?["reproduce"] ?? JsonValue.Create("Select trusted targets and replay result.json or rerun the recorded profile"),
+            replay = detail?["replayArgs"] ?? detail?["replay"] as JsonValue ?? (detail?["failures"] as JsonArray)?.FirstOrDefault()?["reproduce"] ?? JsonValue.Create("Select trusted targets and replay result.json or rerun the recorded profile"),
             elapsedMs = clock.ElapsedMilliseconds, complete, certified, status, checks, files,
             counts = new[] { "passed","failed","notRun","unsupported" }.ToDictionary(k => k, k => checks.Count(c => c!["status"]!.ToString() == k))
         };

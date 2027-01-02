@@ -793,3 +793,43 @@ against the affected and corrected revisions. Every fixed run executes these
 inputs first and deduplicates equal JSON documents. For workflow differences,
 review both workflow directories and pin the seed, case and expected observations
 in RuntimeComparisonTests. Do not promote intermittent failures until reproduced.
+
+### Scripted runtime benchmarks
+
+Benchmarks are opt-in, use scripted dependencies, and never certify a runtime.
+Run one or two trusted targets. For example, from a built checkout:
+
+```sh
+aorg certify --benchmark --builtin dotnet --adapter "python -m autoorg.tck_adapter" \
+  --seed 42 --size 8 --repeat 4 --warmup 2 --concurrency 2 --seconds 240 \
+  --timeout-ms 30000 --json --report-dir measurements
+```
+
+This runs the same 8 generated workflows four times per target. The two
+targets run sequentially on the same host. Each of two independent stdio
+workers warms up twice, then receives every second index in the repeated
+sequence. Keep the seed, build, worker count, storage and setup fixed.
+Use the manual Runtime benchmark workflow for a bounded CI sample.
+
+* Workload size is 1–160 workflows, repetitions 1–50 and warm-up 0–10 per worker.
+  Concurrency is 1–8 and cannot exceed size times repetitions. The wall limit
+  is 1–600 seconds per target, including startup and recovery. Each adapter
+  request also has a timeout of 1–60000 ms.
+* Generation, compilation and warm-up are excluded. A measured operation
+  covers request preparation, isolated bindings, stdio round trip and
+  structural evidence validation. Throughput divides completed operations
+  by measured wall seconds. Latencies use nearest rank in ms on completed
+  samples only. One sample suffices, so small runs have coarse tails.
+* Submitted equals completed plus failed plus timed out. A failed lane
+  stops submitting. Only complete runs are comparable. Recovery is a separate
+  wall measurement from killing the first worker to completing a fresh hello
+  and the first workflow on its replacement. This measures worker restart,
+  independently of durable state recovery.
+* CPU ms sums measured worker CPU deltas. Peak bytes is the highest worker
+  process peak working set through measurement, including startup. Both
+  exclude descendants. Missing metrics are null in JSON and n/a in text.
+* Supply `--baseline <previous-run>/result.json` to compare throughput in
+  target order. Positive deltas indicate higher throughput. A changed setup,
+  runtime version, unsupported storage or incomplete measurement invalidates
+  the comparison. Machine load is uncontrolled. No timing threshold affects
+  conformance. Rebind custom target placeholders before replaying.
