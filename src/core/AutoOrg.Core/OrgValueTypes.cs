@@ -267,6 +267,179 @@ public static class OrgValueTypes
         return coerced;
     }
 
+    /// <summary>
+    /// Checks a result an actor turn binds to a variable against its whole declared type, because every verifier
+    /// assumes that variable holds a value of that type. Numbers and booleans returned for a text type become their
+    /// invariant text. Types the kernel does not know pass through.
+    /// </summary>
+    /// <exception cref="OrgValueTypeException">The value cannot represent <paramref name="returnType"/>.</exception>
+    public static object? ValidateReturnValue(string subject, string returnType, object? value,
+        IReadOnlyDictionary<string, IReadOnlyList<string>> enums)
+    {
+        try
+        {
+            var coerced = CoerceReturnValue(subject, returnType, value);
+            if (OrgFile.ContainsFileType(returnType)) return coerced;
+            // HTTP adapters and generated contracts carry some collections as JSON text.
+            var raw = value is JsonElement json ? FromJson(json) : value;
+            return CheckReturn(subject, "result", returnType, DecodeCollectionText(returnType, raw), enums);
+        }
+        catch (InvalidOperationException ex)
+        {
+            throw new OrgValueTypeException(subject, "result", returnType, value, ex.Message);
+        }
+    }
+
+    private static object? CheckReturn(string subject, string field, string typeName, object? value,
+        IReadOnlyDictionary<string, IReadOnlyList<string>> enums)
+    {
+        var type = OrgFile.UnwrapOptionalType(typeName);
+        if (value is JsonElement json) value = FromJson(json);
+        bool collection = TryGetElementType(type, "List", out var element) || TryGetElementType(type, "Set", out element);
+        bool text = type is "Str" or "Id" or "Hash" or "Role";
+        enums.TryGetValue(type, out var members);
+        if (!collection && !text && members is null && type is not ("Int" or "Int64" or "Float" or "Double" or "Decimal" or "Bool"))
+            return Coerce(value, typeName);
+
+        OrgValueTypeException Invalid(string detail) => new(subject, field, typeName, value, detail);
+        string Shown() => value switch
+        {
+            string s => $"'{s}'",
+            IFormattable f => $"'{f.ToString(null, CultureInfo.InvariantCulture)}'",
+            _ => $"a {value!.GetType().Name}"
+        };
+
+        if (value is null)
+            return OrgFile.IsOptionalType(typeName) ? null : throw Invalid("A value is required but the result was null.");
+        if (value is Enum member) value = member.ToString();
+        else if (value is sbyte or byte or short or ushort) value = Convert.ToInt32(value, CultureInfo.InvariantCulture);
+        else if (value is uint u) value = (long)u;
+        else if (value is ulong ul && ul <= long.MaxValue) value = (long)ul;
+        else if (value is char c) value = c.ToString();
+
+        if (collection)
+        {
+            if (AsSequence(value) is not { } items) throw Invalid($"Expected a collection but got {Shown()}.");
+            var checkedItems = items.Select((item, i) => CheckReturn(subject, $"{field}[{i}]", element, item, enums)).ToList();
+            return Coerce(checkedItems, type);
+        }
+        if (text)
+        {
+            return value switch
+            {
+                string => value,
+                bool or int or long or ulong => Convert.ToString(value, CultureInfo.InvariantCulture),
+                double or float or decimal => Convert.ToString(CoerceFloat(value), CultureInfo.InvariantCulture),
+                IEnumerable => StructuredText(value, sortKeys: false),
+                _ => throw Invalid($"Expected text but got {Shown()}.")
+            };
+        }
+        if (members is not null)
+            return value is string name && members.Contains(name, StringComparer.Ordinal)
+                ? name : throw Invalid($"Expected one of {string.Join(", ", members)} but got {Shown()}.");
+        switch (type)
+        {
+            case "Bool":
+                return value is bool ? value : throw Invalid($"Expected a boolean but got {Shown()}.");
+            case "Int" or "Int64":
+                var whole = CoerceInt(value);
+                return whole is int || type == "Int64" && whole is long
+                    ? whole : throw Invalid($"Expected a {(type == "Int" ? 32 : 64)}-bit integer but got {Shown()}.");
+            default:
+                return CoerceFloat(value) is double d && double.IsFinite(d)
+                    ? d : throw Invalid($"Expected a finite number but got {Shown()}.");
+        }
+    }
+
+    /// <summary>
+    /// Reads the text output of a transport that only carries text (a command's stdout, an MCP text block) as a value
+    /// of <paramref name="typeName"/>. Text that does not spell such a value is returned unchanged, so validation
+    /// reports it.
+    /// </summary>
+    public static object? DecodeTextResult(string? typeName, object? value)
+        => value is string raw ? DecodeScalarText(OrgFile.UnwrapOptionalType(typeName), raw) ?? DecodeCollectionText(typeName, raw) : value;
+
+    /// <summary>The element type of a <c>List&lt;T&gt;</c> or <c>Set&lt;T&gt;</c> type, else null.</summary>
+    public static string? CollectionElementType(string? typeName)
+    {
+        var type = OrgFile.UnwrapOptionalType(typeName);
+        return TryGetElementType(type, "List", out var element) || TryGetElementType(type, "Set", out element) ? element : null;
+    }
+
+    /// <summary>Reads JSON array text for a collection type; any other value is returned unchanged.</summary>
+    public static object? DecodeCollectionText(string? typeName, object? value)
+    {
+        if (value is not string raw || OrgFile.ContainsFileType(typeName) || CollectionElementType(typeName) is null) return value;
+        var text = raw.Trim();
+        if (!text.StartsWith('[')) return value;
+        try { return FromJson(text, null); }
+        catch (Exception ex) when (ex is JsonException or FormatException) { return value; }
+    }
+
+    /// <summary>The number or boolean <paramref name="text"/> spells for <paramref name="type"/>, or null.</summary>
+    public static object? DecodeScalarText(string type, string text)
+    {
+        text = text.Trim();
+        switch (type)
+        {
+            case "Bool":
+                if (text.Equals("true", StringComparison.OrdinalIgnoreCase)) return true;
+                if (text.Equals("false", StringComparison.OrdinalIgnoreCase)) return false;
+                return null;
+            case "Int" or "Int64":
+                return long.TryParse(text, NumberStyles.AllowLeadingSign, CultureInfo.InvariantCulture, out var whole)
+                    ? CoerceInt(whole) : null;
+            case "Float" or "Double" or "Decimal":
+                return double.TryParse(text, NumberStyles.Float, CultureInfo.InvariantCulture, out var d) && double.IsFinite(d)
+                    ? CoerceFloat(d) : null;
+            default:
+                return null;
+        }
+    }
+
+    /// <summary>
+    /// Checks a message an agent emits. Every declared field must be present and hold a value of its type, which is
+    /// what the verifiers assume of agent output.
+    /// </summary>
+    /// <exception cref="OrgValueTypeException">A required field is missing or a field holds an invalid value.</exception>
+    public static void ValidateEmittedPayload(OrgSpec spec, MsgDecl message, IReadOnlyDictionary<string, object?> payload)
+    {
+        foreach (var field in message.Fields)
+        {
+            var value = payload.GetValueOrDefault(field.Name);
+            if (value is null && !OrgFile.IsOptionalType(field.TypeName))
+                throw new OrgValueTypeException(message.Name, field.Name, field.TypeName, null, "Missing required field.");
+            var type = OrgFile.UnwrapOptionalType(field.TypeName);
+            if (value is not null && spec.Enums.FirstOrDefault(e => e.Name == type) is { } decl
+                && !(value is string name && decl.Values.Contains(name, StringComparer.Ordinal)))
+                throw new OrgValueTypeException(message.Name, field.Name, field.TypeName, value,
+                    $"Expected one of {string.Join(", ", decl.Values)}.");
+        }
+        ValidateIngressPayload(spec, message.Name, payload);
+    }
+
+    /// <summary>A deterministic value of <paramref name="typeName"/> for stand-ins such as simulators and mocks.</summary>
+    public static object? SampleValue(string? typeName, IEnumerable<EnumDecl> enums, string text = "Passed")
+    {
+        var type = OrgFile.UnwrapOptionalType(typeName);
+        if (TryGetElementType(type, "List", out _) || TryGetElementType(type, "Set", out _)) return new List<object?>();
+        return type switch
+        {
+            "Int" or "Int64" => 0,
+            "Float" or "Double" or "Decimal" => 0.0,
+            "Bool" => false,
+            _ => enums.FirstOrDefault(e => e.Name == type) is { Values.Count: > 0 } decl ? decl.Values[0] : text
+        };
+    }
+
+    /// <summary>The declared enums of <paramref name="spec"/> by name.</summary>
+    public static IReadOnlyDictionary<string, IReadOnlyList<string>> EnumValues(OrgSpec spec)
+    {
+        var map = new Dictionary<string, IReadOnlyList<string>>(StringComparer.Ordinal);
+        foreach (var e in spec.Enums) map[e.Name] = e.Values;
+        return map;
+    }
+
     /// <summary>Coerces persisted outbox tool arguments to the op's declared parameter types.</summary>
     public static IReadOnlyDictionary<string, object?> CoerceToolArgs(OrgSpec spec, string toolName, string opName, IReadOnlyDictionary<string, object?> args)
         => spec.Tools.FirstOrDefault(t => t.Name == toolName)?.OpDecls.FirstOrDefault(o => o.Name == opName) is { } op

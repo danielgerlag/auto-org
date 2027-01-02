@@ -15,6 +15,9 @@ public interface IOrgToolAdapter
         OrgCallContext ctx,
         IReadOnlyDictionary<string, object?> args,
         CancellationToken ct = default);
+
+    /// <summary>Whether results are always text, such as command output, so an actor's result is read as its declared type.</summary>
+    bool ReturnsText => false;
 }
 
 public sealed record RoleTaskRequest(

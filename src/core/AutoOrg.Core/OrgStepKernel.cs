@@ -168,6 +168,7 @@ public sealed class OrgStepKernel
     private readonly bool _decisionsAsEffects;
     private readonly bool _enforceLocalInvariants;
     private readonly EffectContracts? _effects;
+    private readonly IReadOnlyDictionary<string, IReadOnlyList<string>> _enums;
 
     /// <param name="decisionsAsEffects">Yield <see cref="EvalDecisionEffect"/> instead of evaluating `let x = Decision(...)` inline.</param>
     /// <param name="enforceLocalInvariants">
@@ -187,6 +188,7 @@ public sealed class OrgStepKernel
         _judges = spec.Judges.ToDictionary(j => j.Name, StringComparer.Ordinal);
         _messages = spec.Messages.ToDictionary(m => m.Name, StringComparer.Ordinal);
         _roleTasks = spec.RoleTaskDecls.ToDictionary(rt => rt.Name, StringComparer.Ordinal);
+        _enums = OrgValueTypes.EnumValues(spec);
         _tunableOverrides = tunableOverrides;
         _decisionsAsEffects = decisionsAsEffects;
         _enforceLocalInvariants = enforceLocalInvariants;
@@ -296,6 +298,19 @@ public sealed class OrgStepKernel
 
         /// <summary>Whether the pending effect's result is bound to a variable (a `call` without `let` discards it).</summary>
         public bool PendingResultIsBound => _pendingTargetVar is not null;
+
+        /// <summary>
+        /// A stand-in result of the pending call's declared type. Text and `Int` results keep
+        /// <paramref name="fallback"/>, the value stand-ins used before other types were checked.
+        /// </summary>
+        public object? SamplePendingResult(object fallback)
+        {
+            var type = _pendingExternCheck?.ReturnType ?? _pendingToolCheck?.Op.ReturnType;
+            var baseType = OrgFile.UnwrapOptionalType(type);
+            if (baseType is "Int" or "Str" or "Id" or "Hash" or "Role" || OrgFile.ContainsFileType(baseType)) return fallback;
+            var sample = OrgValueTypes.SampleValue(baseType, _kernel._spec.Enums);
+            return sample is "Passed" ? fallback : sample;
+        }
 
         /// <summary>
         /// Everything a suspended turn carries into its continuation (rebase writes, locals, staged outbox, remaining
@@ -679,7 +694,7 @@ public sealed class OrgStepKernel
         {
             try
             {
-                result = OrgValueTypes.CoerceReturnValue($"extern fn '{decl.Name}'", decl.ReturnType, result);
+                result = OrgValueTypes.ValidateReturnValue($"extern fn '{decl.Name}'", decl.ReturnType, result, _kernel._enums);
                 if (decl.Ensures is null) return null;
                 var env = new Dictionary<string, object?>(_pendingExternArgs!, StringComparer.Ordinal) { ["result"] = result };
                 return ExprEvaluator.ToBool(ExprEvaluator.Evaluate(decl.Ensures, env, _kernel._tunableOverrides))
@@ -714,7 +729,11 @@ public sealed class OrgStepKernel
             {
                 try
                 {
-                    effectResult = OrgValueTypes.CoerceReturnValue($"tool '{toolCheck.ToolName}.{toolCheck.Op.Name}'", toolCheck.Op.ReturnType, effectResult);
+                    var subject = $"tool '{toolCheck.ToolName}.{toolCheck.Op.Name}'";
+                    // A discarded result is never read, so it keeps only the checks it always had.
+                    effectResult = _pendingTargetVar is null
+                        ? OrgValueTypes.CoerceReturnValue(subject, toolCheck.Op.ReturnType, effectResult)
+                        : OrgValueTypes.ValidateReturnValue(subject, toolCheck.Op.ReturnType, effectResult, _kernel._enums);
                 }
                 catch (OrgValueTypeException ex)
                 {

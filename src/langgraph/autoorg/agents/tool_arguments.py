@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import json
 import math
+from collections.abc import Mapping
 from typing import Any
 
 from autoorg_core.file_store import (
@@ -10,6 +11,7 @@ from autoorg_core.file_store import (
 )
 from autoorg_core.kernel import OrgContractViolationError
 from autoorg_core.memory_backends import MemoryAccessDeniedError
+from autoorg_core.value_types import collection_element_type, decode_collection_text, decode_scalar_text
 
 
 class ToolCallError(Exception):
@@ -100,3 +102,55 @@ def _coerce(value: Any, aorg_type: str) -> Any:
     if unwrapped.startswith("List<") and isinstance(value, list):
         return value
     return str(value)
+
+
+_EMIT_JSON_TYPES = {"Int": "integer", "Int64": "integer", "Bool": "boolean",
+                    "Float": "number", "Double": "number", "Decimal": "number"}
+
+
+def emitted_schema(fields: list[dict[str, Any]], enums: Mapping[str, list[str]]) -> dict[str, Any]:
+    """The arguments object of an emit tool. Unlike tool parameters, it describes every type the runtime validates."""
+    def schema(name: str, aorg_type: str) -> dict[str, Any]:
+        if contains_file_type(aorg_type):
+            return _field_schema(aorg_type, name)
+        return {**_emitted_item_schema(aorg_type, enums), "description": f"{name} ({aorg_type})"}
+
+    return object_schema(
+        {f["name"]: schema(f["name"], f["typeName"]) for f in fields},
+        [f["name"] for f in fields if not is_optional_type(f["typeName"])],
+    )
+
+
+def _emitted_item_schema(aorg_type: str, enums: Mapping[str, list[str]]) -> dict[str, Any]:
+    t = unwrap_optional_type(aorg_type)
+    element = collection_element_type(t)
+    if element:
+        return {"type": "array", "items": _emitted_item_schema(element, enums)}
+    if enums.get(t):
+        return {"type": "string", "enum": list(enums[t])}
+    return {"type": _EMIT_JSON_TYPES.get(t, "string")}
+
+
+def coerce_emitted(args: dict[str, Any], fields: list[dict[str, Any]], enums: Mapping[str, list[str]]) -> dict[str, Any]:
+    """Reads the arguments of an emit tool and drops undeclared ones. Numbers and booleans spelled as text are
+    accepted. Any other value stays as given for `validate_emitted_payload` to judge."""
+    return {f["name"]: _emitted(args.get(f["name"]), f["typeName"], enums) for f in fields}
+
+
+def _emitted(value: Any, aorg_type: str, enums: Mapping[str, list[str]]) -> Any:
+    if value is None or contains_file_type(aorg_type):
+        return value
+    t = unwrap_optional_type(aorg_type)
+    element = collection_element_type(t)
+    if element:
+        value = decode_collection_text(t, value)
+        if not isinstance(value, (list, tuple)):
+            return value
+        return [str(item) if unwrap_optional_type(element) in ("Str", "Id", "Hash") and isinstance(item, (int, float))
+                else _emitted(item, element, enums) for item in value]
+    if t in _EMIT_JSON_TYPES:
+        if isinstance(value, str):
+            decoded = decode_scalar_text(t, value)
+            return value if decoded is None else decoded
+        return value
+    return value if t in enums else str(value)

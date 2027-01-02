@@ -133,7 +133,7 @@ public static class WorldSimulator
                     else
                     {
                         corrLatencyMs += 25.0;
-                        step = sess.Resume(need.ContinuationId, 0);
+                        step = sess.Resume(need.ContinuationId, sess.SamplePendingResult(0));
                     }
                 }
 

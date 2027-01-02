@@ -347,7 +347,7 @@ def run_conformance_vectors(bundle: dict[str, Any], vectors: list[Any]) -> list[
             sess = kernel.begin_turn(actor, vec["entityKey"], initial, env)
             step = sess.advance()
             while step["outcome"] == "need_effect":
-                value = vec.get("mockJudgeResult") if step["effect"]["kind"] == "judge" else "Passed"
+                value = vec.get("mockJudgeResult") if step["effect"]["kind"] == "judge" else sess.sample_pending_result("Passed")
                 step = sess.resume(step["continuation_id"], value)
             outcome = step["outcome"]
             if outcome in ("committed", "stashed"):

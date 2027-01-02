@@ -102,7 +102,7 @@ public static class KernelConformance
             var session = kernel.BeginTurn(actor, vector.GetProperty("entityKey").GetString()!, initial, env);
             var step = session.Advance();
             while (step is NeedPreCommitEffect need)
-                step = session.Resume(need.ContinuationId, need.Effect is EvalJudgeEffect ? judge : "Passed");
+                step = session.Resume(need.ContinuationId, need.Effect is EvalJudgeEffect ? judge : session.SamplePendingResult("Passed"));
             (outcome, fields) = step switch
             {
                 Committed c => ("committed", c.NewState.SnapshotForSerialization()),

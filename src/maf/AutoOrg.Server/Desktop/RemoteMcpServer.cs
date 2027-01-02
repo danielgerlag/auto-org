@@ -160,6 +160,7 @@ internal sealed class RemoteMcpServer(string url, IReadOnlyDictionary<string, st
 internal sealed class RemoteMcpTool(string toolName, ToolBindingEntry binding, Func<RemoteMcpServer> server) : IOrgToolAdapter
 {
     public string ToolName => toolName;
+    public bool ReturnsText => true;
 
     public async Task<object?> InvokeAsync(string opName, OrgCallContext ctx, IReadOnlyDictionary<string, object?> args, CancellationToken ct = default)
     {

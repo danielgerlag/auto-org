@@ -12,6 +12,8 @@ namespace AutoOrg.Runtime;
 /// </summary>
 public sealed class RecordingMockToolAdapter(ToolDecl toolDecl, bool recordCalls = true) : IOrgToolAdapter
 {
+    /// <summary>Declared enums, so a result of an enum type is one of its values.</summary>
+    public IReadOnlyList<EnumDecl> Enums { get; init; } = [];
     public string ToolName => toolDecl.Name;
 
     /// <summary>Whether each invocation is retained in <see cref="Calls"/>.</summary>
@@ -30,13 +32,13 @@ public sealed class RecordingMockToolAdapter(ToolDecl toolDecl, bool recordCalls
         var argsText = string.Join(", ", args.Select(kv => $"{kv.Key}={kv.Value}"));
         var idemSuffix = ctx.IdempotencyKey is not null ? $", idem={ctx.IdempotencyKey}" : "";
 
-        object result = op?.ReturnType switch
+        object? result = OrgFile.UnwrapOptionalType(op?.ReturnType) switch
         {
-            "Int" => 0,
+            "Int" or "Int64" => 0,
             "Bool" => true,
-            "Float" => 0.0,
+            "Float" or "Double" or "Decimal" => 0.0,
             "Hash" => "mock_" + Convert.ToHexStringLower(SHA256.HashData(Encoding.UTF8.GetBytes($"{toolDecl.Name}.{opName}({argsText})")))[..8],
-            _ => $"MOCK_OK({toolDecl.Name}.{opName}({argsText}){idemSuffix})"
+            _ => OrgValueTypes.SampleValue(op?.ReturnType, Enums, $"MOCK_OK({toolDecl.Name}.{opName}({argsText}){idemSuffix})")
         };
         return Task.FromResult<object?>(result);
     }
@@ -90,12 +92,14 @@ public sealed class ContractSatisfyingMockExternDispatcher : IOrgExternDispatche
         if (bounds is not null && bounds.TryGetValue(externName, out var bvals))
             candidates.AddRange(bvals);
 
-        candidates.AddRange(decl.ReturnType switch
+        var type = OrgFile.UnwrapOptionalType(decl.ReturnType);
+        candidates.AddRange(type switch
         {
-            "Int" => [0, 1, 10, 50],
+            "Int" or "Int64" => [0, 1, 10, 50],
             "Bool" => [true, false],
-            "Float" => [0.5, 0.0, 1.0],
-            _ => ["mock_extern_ok"]
+            "Float" or "Double" or "Decimal" => [0.5, 0.0, 1.0],
+            _ when spec.Enums.FirstOrDefault(e => e.Name == type) is { Values.Count: > 0 } e => e.Values.Cast<object?>(),
+            _ => [OrgValueTypes.SampleValue(type, spec.Enums, "mock_extern_ok")]
         });
 
         foreach (var cand in candidates)

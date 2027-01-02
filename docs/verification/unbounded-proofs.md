@@ -64,8 +64,8 @@ Step 2 is checked by an SMT solver over a symbolic pre-state and a symbolic mess
 | Message payloads (agents, external senders, other actors) | Every field can hold **any** value of its type, assuming agents emit the worst possible payload. A handler that accepts the message only from actors also assumes their solver-checked [sender contracts](#inferred-sender-contracts). |
 | `task` responses from roles | `role` is one of the allowed roles and the key field is the actor key (matching how the runtime materializes signed role-task responses). |
 | `judge` | Every value is unconstrained because drivers do not validate model output: `status` and each `choice.value` can be any string, and each `noul`, `confidence`, and `score` can be any double. |
-| `extern` | Any result satisfying `ensures` (a failed `ensures` rolls the turn back). |
-| `call Tool.op` | Any result. |
+| `extern` | Any result of its declared type satisfying `ensures` (a failed `ensures` rolls the turn back). |
+| `call Tool.op` | Any result of its declared type. |
 | `tunable(default, min..max)` inside decisions | The default or any value in `[min, max]`, so proofs hold for every tuning `aorg learn` can apply. |
 | `decision ... utility` | Any double (or `-1` when a hard constraint fails). Exact IEEE multiplication and division would make queries intractable. |
 | `decision ... first` without an unconditional fallback | A run where no row matches yields `null`, which is not modelled. Those runs count as potential violations. |
@@ -82,8 +82,9 @@ Step 2 is checked by an SMT solver over a symbolic pre-state and a symbolic mess
 
 Trust assumptions, stated explicitly:
 
-- Message fields carry values of their declared types (`Int` fields hold 32-bit integers). The runtimes decode messages and persisted state by declared type (sets arrive as sets, whole-number `Float`s as doubles), coerce messages emitted to `External` as well as actor-to-actor deliveries, and coerce agent emits to the declared schema. Message contracts cover both the raw integer in an actor's outbox and its floating-point representation on delivery.
-- Judge drivers return every declared question (values are unconstrained). Both runtimes coerce and range-check `extern` and pre-commit `call Tool.op` return values against their declared return type; an out-of-range or non-integer result for a declared `Int` fails the turn as a `RETURN_TYPE_VIOLATION` contract violation.
+- Message fields carry values of their declared types (`Int` fields hold 32-bit integers). The runtimes decode messages and persisted state by declared type (sets arrive as sets, whole-number `Float`s as doubles), and coerce messages emitted to `External` as well as actor-to-actor deliveries. Both runtimes reject an agent emit that omits a required field or gives a field a value outside its declared type, including an undeclared enum member. Message contracts cover both the raw integer in an actor's outbox and its floating-point representation on delivery.
+- Judge drivers return every declared question (values are unconstrained).
+- Both runtimes check every `extern` result and every pre-commit `call Tool.op` result bound with `let` against its [declared return type](/language/declarations#checked-results). A result of the wrong type, such as the text `"false"` for a `Bool`, a non-finite `Float` or an undeclared enum member, fails the turn as a `RETURN_TYPE_VIOLATION` contract violation. Proofs therefore assume these results are well typed: `Float` results are finite and enum results are declared members.
 
 Some inputs are handled conservatively instead of trusted:
 

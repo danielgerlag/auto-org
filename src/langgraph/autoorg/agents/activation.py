@@ -27,6 +27,7 @@ class AgentBinding:
     memory_groups: Declarations
     denied_tools: frozenset[str]
     tunables: dict[str, float] | None
+    enums: Mapping[str, list[str]] = field(default_factory=dict)
 
     @classmethod
     def bind(cls, agent: dict[str, Any], bundle: dict[str, Any], tunables: dict[str, float] | None = None) -> AgentBinding:
@@ -47,6 +48,7 @@ class AgentBinding:
                 if rule.get("$type") == "deny_agent_tool"
             ),
             tunables=tunables or None,
+            enums={e["name"]: list(e.get("values") or []) for e in ir.get("enums") or []},
         )
 
     @classmethod

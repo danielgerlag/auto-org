@@ -171,7 +171,7 @@ public static class ApplianceHostBuilder
             var boundTools = tools.Select(t => t.ToolName).ToHashSet(StringComparer.Ordinal);
             foreach (var decl in bundle.Spec.Tools)
                 if (!boundTools.Contains(decl.Name))
-                    tools.Add(new RecordingMockToolAdapter(decl, recordCalls: false));
+                    tools.Add(new RecordingMockToolAdapter(decl, recordCalls: false) { Enums = bundle.Spec.Enums });
 
             if (bundle.Spec.ExternFunctions.Count > 0)
             {

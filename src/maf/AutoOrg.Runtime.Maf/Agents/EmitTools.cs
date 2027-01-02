@@ -22,7 +22,7 @@ internal sealed class EmitTools(OrgRuntimeConfig config, BudgetGate budget, Corr
             {
                 var props = mdecl.Fields.ToDictionary(
                     f => f.Name,
-                    f => ToolArguments.FieldSchema(f.TypeName, f.Name));
+                    f => ToolArguments.EmitFieldSchema(activation.Spec, f.TypeName, f.Name));
 
                 var schema = JsonSerializer.SerializeToElement(new
                 {
@@ -41,7 +41,7 @@ internal sealed class EmitTools(OrgRuntimeConfig config, BudgetGate budget, Corr
                         var outMap = new Dictionary<string, object?>(StringComparer.Ordinal);
                         foreach (var f in mdecl.Fields)
                         {
-                            var rawVal = ToolArguments.Extract(args, f.Name, f.TypeName);
+                            var rawVal = ToolArguments.ExtractEmitted(activation.Spec, args, f.Name, f.TypeName);
                             if (OrgFile.ContainsFileType(f.TypeName))
                             {
                                 var (resolved, fileErr) = files.ResolveArgument(corrId, f.Name, f.TypeName, rawVal);
@@ -65,6 +65,7 @@ internal sealed class EmitTools(OrgRuntimeConfig config, BudgetGate budget, Corr
                         }
                         try
                         {
+                            OrgValueTypes.ValidateEmittedPayload(activation.Spec, mdecl, outMap);
                             outMap = OrgValueTypes.CoercePayload(outMap, mdecl);
                         }
                         catch (OrgValueTypeException ex)

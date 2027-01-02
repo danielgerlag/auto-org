@@ -8,12 +8,12 @@ import uuid
 
 from autoorg_core.actor_store import identity_digest
 from autoorg_core.file_store import contains_file_type
-from autoorg_core.value_types import OrgValueTypeError, coerce_payload
+from autoorg_core.value_types import OrgValueTypeError, coerce_payload, validate_emitted_payload
 
 from ..correlation_files import CorrelationFiles
 from .activation import AgentActivation
 from .tool import AgentTool, AgentToolContext
-from .tool_arguments import coerce_arguments, declared_schema
+from .tool_arguments import coerce_emitted, emitted_schema
 
 
 class EmitTools:
@@ -27,7 +27,8 @@ class EmitTools:
             AgentTool(
                 name=f"emit_{route['msgType']}_to_{target}",
                 description=f"Emit typed message '{route['msgType']}' to '{target}'.",
-                parameters=declared_schema(turn.activation.binding.messages[route["msgType"]]["fields"]),
+                parameters=emitted_schema(turn.activation.binding.messages[route["msgType"]]["fields"],
+                                          turn.activation.binding.enums),
                 handler=partial(self._emit, turn, route["msgType"], target),
             )
             for route in turn.activation.agent["emits"]
@@ -50,8 +51,10 @@ class EmitTools:
             rejection = self.pin_correlation_keys(fields, activation.payload, args)
             if rejection is not None:
                 return self._reject(activation, msg_type, target, rejection)
-        coerced = coerce_arguments(args, fields)
+        enums = activation.binding.enums
         try:
+            coerced = coerce_emitted(args, fields, enums)
+            validate_emitted_payload(messages[msg_type], coerced, enums)
             coerced = coerce_payload(messages, msg_type, coerced)
         except OrgValueTypeError as exc:
             return self._reject(activation, msg_type, target, f"Rejected: {exc}")

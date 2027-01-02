@@ -66,9 +66,13 @@ internal sealed class PreCommitEffects(
         var (result, costUsd) = await budget.InvokeToolAsync(
             tool, call.OpName, new OrgCallContext(corrId, actorName, CallerKey: callerKey), call.NamedArgs, ct).ConfigureAwait(false);
         clock.Stop();
-        if (version.Spec.Tools.FirstOrDefault(t => t.Name == call.ToolName)?.OpDecls.FirstOrDefault(o => o.Name == call.OpName) is { } op
-            && OrgFile.ContainsFileType(op.ReturnType))
-            files.RegisterReturned(corrId, op.ReturnType, result);
+        if (version.Spec.Tools.FirstOrDefault(t => t.Name == call.ToolName)?.OpDecls.FirstOrDefault(o => o.Name == call.OpName) is { } op)
+        {
+            if (OrgFile.ContainsFileType(op.ReturnType))
+                files.RegisterReturned(corrId, op.ReturnType, result);
+            else if (tool.ReturnsText)
+                result = OrgValueTypes.DecodeTextResult(op.ReturnType, result);
+        }
 
         var failed = result?.ToString()?.StartsWith("Failed", StringComparison.OrdinalIgnoreCase) == true;
         events.EmitPacket(corrId, call.ToolName, actorName, failed ? "Failed" : "OK", "tool");
