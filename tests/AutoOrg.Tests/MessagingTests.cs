@@ -141,4 +141,17 @@ public class MessagingTests
             Assert.Throws<OrgBindingsValidationException>(() => OrgBindingsLoader.Parse(toml).Messaging.Validate(Spec));
         }
     }
+
+    [Theory]
+    [InlineData("messaging.bus")]
+    [InlineData("inputs.read")]
+    [InlineData("inputs.read.map")]
+    [InlineData("outputs.write")]
+    [InlineData("outputs.write.body")]
+    [InlineData("outputs.write.headers")]
+    public void MessagingArrayTablesRetainTheirSpecificValidationError(string section)
+    {
+        var ex = Assert.Throws<OrgBindingsValidationException>(() => OrgBindingsLoader.Parse($"[[{section}]]"));
+        Assert.Equal($"Invalid or duplicate messaging table [{section}].", ex.Message);
+    }
 }

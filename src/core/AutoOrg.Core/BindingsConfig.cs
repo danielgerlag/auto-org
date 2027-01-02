@@ -1094,7 +1094,7 @@ public static class OrgBindingsLoader
     private static void ValidateSection(string section, bool array, Dictionary<string, string> raw, Dictionary<string, string> expanded)
     {
         if (section.Length == 0) return;
-        if (array && !(section.StartsWith("sandboxes.profiles.", StringComparison.Ordinal)
+        if (array && !MessagingTables.Owns(section) && !(section.StartsWith("sandboxes.profiles.", StringComparison.Ordinal)
             && (section.EndsWith(".seed_files", StringComparison.Ordinal) || section.EndsWith(".credentials", StringComparison.Ordinal))))
             throw new OrgBindingsValidationException($"[{section}] cannot be an array of tables.");
         if (section == "models") AllowKeys(section, raw, ["tiers"], ["tiers."]);
