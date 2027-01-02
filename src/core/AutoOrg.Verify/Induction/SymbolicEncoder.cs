@@ -481,6 +481,10 @@ internal sealed class SymbolicEncoder
     /// <summary>A tool or extern result, limited to what the kernel accepts for its declared type.</summary>
     private SVal FreshResult(string typeName, string hint)
     {
+        // The kernel lets any value through for a type it does not know, so such a result cannot be modelled as text.
+        if (typeName != "Judgment" && SortOfType(typeName) == SSort.Str && typeName is not ("Str" or "Id" or "Hash" or "Role")
+            && !_spec.Enums.Any(e => e.Name == typeName))
+            return SVal.Unsupported($"'{hint}' has type {typeName} (the runtime does not check results of this type)");
         var value = FreshOfType(typeName, hint);
         if (value.Sort == SSort.Real) _s.Assert(Smt.IsFinite(value.Term));
         else if (value.Sort == SSort.Str && _spec.Enums.FirstOrDefault(e => e.Name == typeName) is { Values.Count: > 0 } decl)

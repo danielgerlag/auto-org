@@ -9,7 +9,7 @@ from typing import Any
 from autoorg_core.file_store import (
     contains_file_type, is_file_list_type, is_file_type, is_optional_type, unwrap_optional_type,
 )
-from autoorg_core.kernel import OrgContractViolationError
+from autoorg_core.kernel import OrgContractViolationError, net_str
 from autoorg_core.memory_backends import MemoryAccessDeniedError
 from autoorg_core.value_types import collection_element_type, decode_collection_text, decode_scalar_text
 
@@ -133,7 +133,8 @@ def _emitted_item_schema(aorg_type: str, enums: Mapping[str, list[str]]) -> dict
 
 def coerce_emitted(args: dict[str, Any], fields: list[dict[str, Any]], enums: Mapping[str, list[str]]) -> dict[str, Any]:
     """Reads the arguments of an emit tool and drops undeclared ones. Numbers and booleans spelled as text are
-    accepted. Any other value stays as given for `validate_emitted_payload` to judge."""
+    accepted, and so are numbers and booleans given for text. Any other value stays as given for
+    `validate_emitted_payload` to judge."""
     return {f["name"]: _emitted(args.get(f["name"]), f["typeName"], enums) for f in fields}
 
 
@@ -146,11 +147,17 @@ def _emitted(value: Any, aorg_type: str, enums: Mapping[str, list[str]]) -> Any:
         value = decode_collection_text(t, value)
         if not isinstance(value, (list, tuple)):
             return value
-        return [str(item) if unwrap_optional_type(element) in ("Str", "Id", "Hash") and isinstance(item, (int, float))
-                else _emitted(item, element, enums) for item in value]
+        return [_emitted(item, element, enums) for item in value]
     if t in _EMIT_JSON_TYPES:
         if isinstance(value, str):
             decoded = decode_scalar_text(t, value)
             return value if decoded is None else decoded
         return value
+    if t in ("Str", "Id", "Hash"):
+        if isinstance(value, int) and not -(2**63) <= value < 2**63:
+            try:
+                value = float(value)
+            except OverflowError:
+                return value
+        return net_str(value) if isinstance(value, (int, float)) else value
     return value if t in enums else str(value)

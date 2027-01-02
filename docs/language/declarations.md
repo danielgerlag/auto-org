@@ -167,7 +167,7 @@ When an actor binds a result with `let x = call T.op(...)` or `let x = extern f(
 | `List<T>`, `Set<T>` | A collection whose elements each fit `T`. A JSON array written as text is also accepted. |
 | `T?`, `Option<T>` | Null, or a value that fits `T`. Null is rejected for every other type above. |
 
-Results of other types pass through unchanged.
+Results of other types pass through unchanged, and `aorg prove` reports obligations that read them as `UNSUPPORTED`.
 
 `cli` and `mcp` bindings return text, so the runtime first reads that text as the declared type: `false` becomes a boolean, `42` a number, and `[1, 2]` a list. Text that doesn't spell such a value is rejected. A custom adapter whose results are always text opts in with `IOrgToolAdapter.ReturnsText` (.NET) or a `returns_text = True` attribute (Python).
 

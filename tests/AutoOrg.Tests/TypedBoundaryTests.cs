@@ -295,4 +295,29 @@ public sealed class TypedBoundaryTests
         Assert.True(proof.Status == InductionStatus.Proved, proof.Detail);
         Assert.True(proof.FuzzValidated, proof.Detail);
     }
+
+    [SmtSolverFact]
+    public void Proofs_DeclineResultsTheKernelDoesNotCheck()
+    {
+        const string source = """
+            org Proofs version "1.0"
+              msg M(id: Id)
+              readonly tool Risk { tier(id: Id) -> Widget }
+              actor A[id: Id] {
+                state { t = "" }
+                on m: M from C {
+                  let r = call Risk.tier(id)
+                  t = r
+                }
+              }
+              verify V {
+                input C: M -> A
+                invariant I: forall a in A: is_empty(a.t)
+              }
+            """;
+        var report = InductiveInvariantProver.Prove(AorgParser.Parse(source), new() { Solver = SmtSolverFactAttribute.Info, BmcDepth = 3 });
+        var proof = Assert.Single(report.Obligations);
+        Assert.True(proof.Status == InductionStatus.Unsupported, proof.Detail);
+        Assert.Contains("Widget", proof.Detail);
+    }
 }
