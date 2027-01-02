@@ -4,13 +4,13 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "autoorg-messaging-amqp"
-version = "0.1.0a13"
+version = "0.1.0a14"
 description = "AMQP 1.0 inputs and confirmed outputs for AutoOrg"
 readme = "README.md"
 license = "MIT"
 authors = [{ name = "Daniel Gerlag" }]
 requires-python = ">=3.11"
-dependencies = ["autoorg-core>=0.1.0a13", "python-qpid-proton>=0.41.1,<1"]
+dependencies = ["autoorg-core>=0.1.0a14", "python-qpid-proton>=0.41.1,<1"]
 
 [project.entry-points."autoorg.messaging"]
 amqp = "autoorg_messaging_amqp:AmqpProviderFactory"
