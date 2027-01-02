@@ -460,7 +460,11 @@ public sealed class OrgFabricEngine : IOrgIngressEngine, IOutboxStatsSource, IAs
             if (_disposeTask is null)
             {
                 _disposed = true;
-                if (_activeDeliveries == 0) _deliveriesDrained.TrySetResult();
+                if (_activeDeliveries == 0)
+                {
+                    _shutdownComplete = true;
+                    _deliveriesDrained.TrySetResult();
+                }
                 _disposeTask = DisposeCoreAsync();
             }
             return new ValueTask(_disposeTask);
@@ -473,9 +477,9 @@ public sealed class OrgFabricEngine : IOrgIngressEngine, IOutboxStatsSource, IAs
         catch (TimeoutException)
         {
             // An adapter that ignores cancellation may outlive shutdown; its delivery must not continue once it returns.
+            lock (_disposeLock) _shutdownComplete = true;
             _shutdown.Cancel();
         }
-        lock (_disposeLock) _shutdownComplete = true;
         _outboxLeases.Close();
         await InternalDelivery.DisposeAsync().ConfigureAwait(false);
         await Timers.DisposeAsync().ConfigureAwait(false);
@@ -522,7 +526,10 @@ public sealed class OrgFabricEngine : IOrgIngressEngine, IOutboxStatsSource, IAs
         lock (_disposeLock)
         {
             if (--_activeDeliveries == 0 && _disposed)
+            {
+                _shutdownComplete = true;
                 _deliveriesDrained.TrySetResult();
+            }
         }
     }
 
@@ -1044,6 +1051,7 @@ public sealed class OrgFabricEngine : IOrgIngressEngine, IOutboxStatsSource, IAs
     /// <param name="minAge">Zero for everything that is due, when a host starts.</param>
     public async Task<int> RecoverStaleDistributedOutboxesAsync(TimeSpan minAge, CancellationToken ct = default)
     {
+        var callerToken = ct;
         using var delivery = EnterDelivery(ct);
         ct = delivery.Token;
         var stale = await ActorStore.LoadStalePendingOutboxesAsync(Current.Actors, minAge, ct).ConfigureAwait(false);
@@ -1056,7 +1064,7 @@ public sealed class OrgFabricEngine : IOrgIngressEngine, IOutboxStatsSource, IAs
             ct.ThrowIfCancellationRequested();
             if (!_recoverySlots.Wait(0, CancellationToken.None)) break;
             DeliveryLease worker;
-            try { worker = EnterDelivery(ct, allowClosing: true); }
+            try { worker = EnterDelivery(callerToken, allowClosing: true); }
             catch { _recoverySlots.Release(); throw; }
             workers.Add(Task.Run(() => RunTrackedAsync(worker, WorkAsync), CancellationToken.None));
         }
@@ -1276,6 +1284,7 @@ public sealed class OrgFabricEngine : IOrgIngressEngine, IOutboxStatsSource, IAs
         if (DeliverExternalOutput is { } deliveries)
             foreach (Func<ExternalOutputEvent, CancellationToken, Task> deliver in deliveries.GetInvocationList())
                 await deliver(output, ct).ConfigureAwait(false);
+        ct.ThrowIfCancellationRequested();
         RecordExternalOutput(output);
     }
 

@@ -1,4 +1,5 @@
 using System.Collections.Concurrent;
+using System.Reflection;
 using AutoOrg.Core;
 using AutoOrg.Runtime;
 using AutoOrg.Runtime.Maf;
@@ -224,5 +225,104 @@ public sealed class OrgFabricEngineDisposalTests
         var error = Assert.Throws<ObjectDisposedException>(() => { _ = dispatch(CancellationToken.None); });
         Assert.Equal(nameof(OrgFabricEngine), error.ObjectName);
         Assert.Null(engine.GetActorState("Worker", "K"));
+    }
+
+    [Fact]
+    public async Task Dispose_KeepsAStoredDeliveryPoolAliveUntilItsLateOutputReturns()
+    {
+        var externs = new BlockingExtern();
+        var effect = externs.Gates[1] = new Gate(1);
+        effect.Release.TrySetResult();
+        await using var engine = Engine(externs);
+        var handoff = await engine.SubmitExternalWithHandoffAsync(
+            new OrgEnvelope("e1", "K", "Client", "Worker", "Work", Payload("K", 1)));
+        var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var cancelled = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        engine.DeliverExternalOutput += async (_, ct) =>
+        {
+            using var registration = ct.Register(() => cancelled.TrySetResult());
+            entered.TrySetResult();
+            await release.Task.ConfigureAwait(false);
+            if (ct.IsCancellationRequested) cancelled.TrySetResult();
+        };
+        var delivery = engine.DeliverPendingAsync(handoff);
+        await entered.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        var disposal = engine.DisposeAsync().AsTask();
+        try
+        {
+            await cancelled.Task.WaitAsync(TimeSpan.FromSeconds(10));
+            await disposal.WaitAsync(TimeSpan.FromSeconds(5));
+            Assert.False(delivery.IsCompleted);
+            release.TrySetResult();
+            await Assert.ThrowsAnyAsync<OperationCanceledException>(() => delivery.WaitAsync(TimeSpan.FromSeconds(5)));
+            Assert.Empty(engine.GetExternalOutputs("K"));
+            var batch = Assert.Single(await engine.ActorStore.LoadAllAsync(engine.ActiveBundle.Spec.Actors.ToDictionary(a => a.Name)));
+            Assert.Single(batch.PendingBatches);
+        }
+        finally
+        {
+            release.TrySetResult();
+        }
+    }
+
+    [Fact]
+    public async Task Dispose_RejectsScheduledWorkAsSoonAsTheLastAdmissionIsReleased()
+    {
+        var engine = Engine(new BlockingExtern());
+        const BindingFlags flags = BindingFlags.Instance | BindingFlags.NonPublic;
+        var gate = typeof(OrgFabricEngine).GetField("_disposeLock", flags)!.GetValue(engine)!;
+        var enter = typeof(OrgFabricEngine).GetMethod("EnterDelivery", flags)!;
+        var dispatch = typeof(OrgFabricEngine).GetMethod("DispatchTimerFireAsync", flags)!;
+        var admission = Assert.IsAssignableFrom<IDisposable>(enter.Invoke(engine, [CancellationToken.None, true]));
+        var disposal = engine.DisposeAsync().AsTask();
+        Assert.False(disposal.IsCompleted);
+
+        // Hold the same lock across drain and a timer callback; disposal's asynchronous continuation cannot get in between.
+        lock (gate)
+        {
+            admission.Dispose();
+            var error = Assert.Throws<TargetInvocationException>(() => dispatch.Invoke(engine,
+                [new ScheduledTimerFire("Worker", "K", "tick", "K", "s", 1), CancellationToken.None]));
+            Assert.Equal(nameof(OrgFabricEngine), Assert.IsType<ObjectDisposedException>(error.InnerException).ObjectName);
+        }
+        await disposal.WaitAsync(TimeSpan.FromSeconds(5));
+    }
+
+    [Fact]
+    public async Task RecoveryWorker_RemainsLinkedToCallerAfterTheSweepReturns()
+    {
+        var externs = new BlockingExtern();
+        var effect = externs.Gates[1] = new Gate(1);
+        effect.Release.TrySetResult();
+        await using var engine = Engine(externs);
+        engine.RecoveryWait = TimeSpan.FromSeconds(2);
+        await engine.SubmitExternalWithHandoffAsync(new OrgEnvelope("e1", "K", "Client", "Worker", "Work", Payload("K", 1)));
+        var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var cancelled = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        engine.DeliverExternalOutput += async (_, ct) =>
+        {
+            using var registration = ct.Register(() => cancelled.TrySetResult());
+            entered.TrySetResult();
+            await release.Task.ConfigureAwait(false);
+            if (ct.IsCancellationRequested) cancelled.TrySetResult();
+        };
+        using var caller = new CancellationTokenSource();
+        var sweep = engine.RecoverStaleDistributedOutboxesAsync(TimeSpan.Zero, caller.Token);
+        await entered.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.Equal(0, await sweep.WaitAsync(TimeSpan.FromSeconds(5)));
+        caller.Cancel();
+        try
+        {
+            await cancelled.Task.WaitAsync(TimeSpan.FromSeconds(5));
+            release.TrySetResult();
+            await engine.DisposeAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(5));
+            Assert.Empty(engine.GetExternalOutputs("K"));
+        }
+        finally
+        {
+            release.TrySetResult();
+        }
     }
 }

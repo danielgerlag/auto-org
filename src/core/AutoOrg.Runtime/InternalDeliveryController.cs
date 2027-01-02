@@ -184,8 +184,8 @@ public sealed class InternalDeliveryController : IAsyncDisposable
     private readonly TimeProvider _timeProvider;
     private readonly ConcurrentDictionary<string, PriorityPermitGate> _targetGates = new(StringComparer.Ordinal);
     private readonly ConcurrentDictionary<string, PriorityPermitGate> _keyLocks = new(StringComparer.Ordinal);
-    private readonly SemaphoreSlim _internalPool;
-    private readonly SemaphoreSlim _retryPool;
+    private readonly DeliveryPool _internalPool;
+    private readonly DeliveryPool _retryPool;
     private readonly ConcurrentDictionary<string, int> _retryAttempts = new(StringComparer.Ordinal);
     private readonly ConcurrentDictionary<string, byte> _scheduledRetries = new(StringComparer.Ordinal);
     private readonly ConcurrentDictionary<int, Task> _activeRetryTasks = new();
@@ -210,8 +210,8 @@ public sealed class InternalDeliveryController : IAsyncDisposable
         _orgTag = new("org.name", orgName);
         Binding = binding ?? DeliveryBindingEntry.Default;
         _timeProvider = timeProvider ?? TimeProvider.System;
-        _internalPool = new SemaphoreSlim(Math.Max(1, Binding.InternalConcurrency), Math.Max(1, Binding.InternalConcurrency));
-        _retryPool = new SemaphoreSlim(Math.Max(1, Binding.RetryConcurrency), Math.Max(1, Binding.RetryConcurrency));
+        _internalPool = new DeliveryPool(Math.Max(1, Binding.InternalConcurrency));
+        _retryPool = new DeliveryPool(Math.Max(1, Binding.RetryConcurrency));
     }
 
     public PriorityPermitGate GetKeyLock(string lockKey)
@@ -337,21 +337,73 @@ public sealed class InternalDeliveryController : IAsyncDisposable
     public async Task<IDisposable> AcquireDeliverySlotAsync(bool isRetry, CancellationToken ct)
     {
         var pool = isRetry ? _retryPool : _internalPool;
-        await pool.WaitAsync(ct).ConfigureAwait(false);
+        var slot = await pool.AcquireAsync(ct).ConfigureAwait(false);
         if (isRetry)
         {
             Interlocked.Increment(ref _retryCount);
             OrgTelemetry.DeliveryRetries.Add(1, _orgTag);
         }
-        return new DeliverySlot(pool);
+        return slot;
     }
 
-    private sealed class DeliverySlot(SemaphoreSlim pool) : IDisposable
+    /// <summary>Closing rejects new waiters but leaves the semaphore alive for every waiter or holder already admitted.</summary>
+    private sealed class DeliveryPool(int permits)
     {
-        private int _disposed;
-        public void Dispose()
+        private readonly object _lock = new();
+        private readonly SemaphoreSlim _slots = new(permits, permits);
+        private int _users;
+        private bool _closed;
+
+        public async Task<IDisposable> AcquireAsync(CancellationToken ct)
         {
-            if (Interlocked.Exchange(ref _disposed, 1) == 0) pool.Release();
+            lock (_lock)
+            {
+                if (_closed) throw new ObjectDisposedException(nameof(InternalDeliveryController));
+                _users++;
+            }
+            try
+            {
+                await _slots.WaitAsync(ct).ConfigureAwait(false);
+                return new DeliverySlot(this);
+            }
+            catch
+            {
+                Leave();
+                throw;
+            }
+        }
+
+        public void Close()
+        {
+            lock (_lock)
+            {
+                if (_closed) return;
+                _closed = true;
+                if (_users == 0) _slots.Dispose();
+            }
+        }
+
+        private void Leave()
+        {
+            lock (_lock)
+            {
+                if (--_users == 0 && _closed) _slots.Dispose();
+            }
+        }
+
+        private sealed class DeliverySlot(DeliveryPool pool) : IDisposable
+        {
+            private int _disposed;
+
+            public void Dispose()
+            {
+                if (Interlocked.Exchange(ref _disposed, 1) != 0) return;
+                lock (pool._lock)
+                {
+                    pool._slots.Release();
+                    pool.Leave();
+                }
+            }
         }
     }
 
@@ -387,6 +439,8 @@ public sealed class InternalDeliveryController : IAsyncDisposable
 
     public async ValueTask DisposeAsync()
     {
+        _internalPool.Close();
+        _retryPool.Close();
         _disposeCts.Cancel();
         var tasks = _activeRetryTasks.Values.ToArray();
         if (tasks.Length > 0)
@@ -397,7 +451,5 @@ public sealed class InternalDeliveryController : IAsyncDisposable
             catch { }
         }
         _disposeCts.Dispose();
-        _internalPool.Dispose();
-        _retryPool.Dispose();
     }
 }
