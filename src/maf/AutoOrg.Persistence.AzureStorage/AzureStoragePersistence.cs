@@ -474,8 +474,8 @@ public sealed class AzureTableActorStateStore : IActorStateStore
 {
     private readonly TableClient _table;
     private readonly ConditionalBatchLeases _leases;
-    public bool IsDistributed => false;
-    public string Capabilities => "durable Azure Table; conditional atomic record mutation; ETag-conditional outbox leases; single-writer turns; at-least-once delivery";
+    public bool IsDistributed => true;
+    public string Capabilities => "durable Azure Table; conditional atomic record mutation; ETag-conditional outbox leases; renewable ETag-fenced actor turns; at-least-once delivery";
 
     public AzureTableActorStateStore(string connectionString, string tableName = "AutoOrgActors")
         : this(new TableClient(connectionString, tableName)) { }
@@ -494,7 +494,81 @@ public sealed class AzureTableActorStateStore : IActorStateStore
     }
 
     public Task<IAsyncDisposable> AcquireDistributedLockAsync(string actorName, string key, CancellationToken ct = default)
-        => Task.FromResult<IAsyncDisposable>(NoopAsyncDisposable.Instance);
+        => new TableTurn(_table, actorName, key).OpenAsync(ct);
+
+    private sealed class TableTurn(TableClient table, string actor, string key) : LeasedActorTurn
+    {
+        private readonly string _pk = AzureTableMemoryBackend.EncodeKey(actor);
+        private readonly string _row = AzureTableMemoryBackend.EncodeKey(key);
+        private string LockRow => _row + "~actor-lock";
+
+        public Task<IAsyncDisposable> OpenAsync(CancellationToken ct) => AcquireAsync(ct);
+
+        // Python's AzureTableActorStateStore stores the millisecond timestamp as a string.
+        private TableEntity Lease(long expires) => new(_pk, LockRow)
+        {
+            ["LockOwner"] = Owner,
+            ["ExpiresAtMs"] = expires.ToString(System.Globalization.CultureInfo.InvariantCulture)
+        };
+
+        protected override async Task<string?> TryAcquireAsync(long now, long expires, CancellationToken ct)
+        {
+            var old = await table.GetEntityIfExistsAsync<TableEntity>(_pk, LockRow, cancellationToken: ct);
+            if (old.HasValue && long.Parse(old.Value!.GetString("ExpiresAtMs")!,
+                    System.Globalization.CultureInfo.InvariantCulture) > now) return null;
+            try
+            {
+                var response = old.HasValue
+                    ? await table.UpdateEntityAsync(Lease(expires), old.Value!.ETag, TableUpdateMode.Replace, ct)
+                    : await table.AddEntityAsync(Lease(expires), ct);
+                return response.Headers.ETag?.ToString() ?? throw new InvalidOperationException("Missing Table lease ETag.");
+            }
+            catch (RequestFailedException ex) when (ex.Status is 404 or 409 or 412) { return null; }
+        }
+
+        protected override async Task<string?> RenewAsync(string etag, long expires, CancellationToken ct)
+        {
+            var response = await table.UpdateEntityAsync(Lease(expires), new ETag(etag), TableUpdateMode.Replace, ct);
+            return response.Headers.ETag?.ToString();
+        }
+
+        protected override async Task ReleaseAsync(string etag, CancellationToken ct)
+        {
+            try { await table.DeleteEntityAsync(_pk, LockRow, new ETag(etag), ct); }
+            catch (RequestFailedException ex) when (ex.Status is 404 or 412) { }
+        }
+
+        protected override async Task<string?> WriteAsync(string etag, long expires, ActorInstanceState state,
+            ActorDeliveryBatch? batch, CancellationToken ct)
+        {
+            for (int attempt = 0; attempt < 32; attempt++)
+            {
+                var current = await table.GetEntityIfExistsAsync<TableEntity>(_pk, _row, cancellationToken: ct);
+                var raw = current.HasValue ? current.Value!.GetString("PayloadJson") : null;
+                var entity = new TableEntity(_pk, _row)
+                {
+                    ["PayloadJson"] = ActorStateCodec.Merge(raw, actor, key, state, batch)
+                };
+                try
+                {
+                    var result = await table.SubmitTransactionAsync([
+                        new TableTransactionAction(TableTransactionActionType.UpdateReplace, Lease(expires), new ETag(etag)),
+                        current.HasValue
+                            ? new TableTransactionAction(TableTransactionActionType.UpdateReplace, entity, current.Value!.ETag)
+                            : new TableTransactionAction(TableTransactionActionType.Add, entity)
+                    ], ct);
+                    return result.Value[0].Headers.ETag?.ToString();
+                }
+                catch (RequestFailedException ex) when (ex.Status is 404 or 409 or 412)
+                {
+                    // A concurrent outbox acknowledgement can change the actor row only.
+                    var lease = await table.GetEntityIfExistsAsync<TableEntity>(_pk, LockRow, cancellationToken: ct);
+                    if (!lease.HasValue || lease.Value!.ETag.ToString() != etag) return null;
+                }
+            }
+            throw new InvalidOperationException("Too many concurrent Table actor mutations.");
+        }
+    }
 
     public async Task<IReadOnlyList<ActorPersistedEntry>> LoadAllAsync(
         IReadOnlyDictionary<string, ActorDecl> actors,

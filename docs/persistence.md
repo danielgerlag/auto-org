@@ -269,7 +269,7 @@ JSON cannot distinguish `2.0` from `2` or a set from a list, so both runtimes de
 | `azure_table` | Yes | See Azure Table turn coordination below | Startup and per-batch recovery |
 | `cosmos` | Yes | See Cosmos DB turn coordination below | Startup and per-batch recovery |
 
-**Azure Table turn coordination.** Python uses a renewable lease row per key. .NET requires a single writer.
+**Azure Table turn coordination.** .NET and Python share a renewable ETag lease row per actor key. The lease row and actor row must share a partition. Both SDKs condition the transaction on the current lease ETag.
 
 **Cosmos DB turn coordination.** Python uses a renewable lease document per key. .NET requires a single writer.
 
