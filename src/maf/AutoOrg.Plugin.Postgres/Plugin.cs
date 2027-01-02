@@ -7,9 +7,12 @@ using Npgsql;
 
 namespace AutoOrg.Plugin.Postgres;
 
-public sealed class Plugin : IAutoOrgPlugin, IControlPlaneStorage
+public sealed class Plugin : IAutoOrgPlugin, IControlPlaneStorage, IStorageCapabilities
 {
     public string Name => "postgres";
+    public StorageCapabilities Capabilities { get; } = new(SharedRegistry: true, DeferredTasks: true,
+        SignatureLedger: true, OrderedInbox: true, DistributedTurns: true, AdoNet: true,
+        Hosted: new("postgres_kv", "postgres_log"));
 
     public void Register(ServerProviders providers)
     {

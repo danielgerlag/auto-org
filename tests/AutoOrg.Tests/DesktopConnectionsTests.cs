@@ -452,7 +452,7 @@ public sealed class DesktopConnectionsTests : IDisposable
         Assert.Contains("can't be limited", model.ProblemFor(WithAgent, Config("[models.tiers.careful]\nprovider = \"copilot_sdk\"\ndeployment = \"x\"\n")));
     }
 
-    private sealed class ExampleDriver(string endpoint) : IModelKeyConnectionProvider
+    private class ExampleDriver(string endpoint) : IModelKeyConnectionProvider
     {
         public string Name => "example";
         public string DefaultEndpoint => endpoint;
@@ -501,6 +501,124 @@ public sealed class DesktopConnectionsTests : IDisposable
             (saved.Driver, saved.Label, saved.Endpoint, saved.AgentModel, saved.JudgeModel));
         Assert.Equal("example-test-key", allowed.ApplyTo(OrgBindingsLoader.Parse(""), WithAgent).Providers["example"]["api_key"]);
         Assert.False(denied.ApplyTo(OrgBindingsLoader.Parse(""), WithAgent).Providers.ContainsKey("example"));
+    }
+
+    private sealed class ConfiguredDriver(string endpoint, ModelKeyHeader header = ModelKeyHeader.XApiKey)
+        : ExampleDriver(endpoint), IModelConfiguredConnectionProvider
+    {
+        public string? ProbeOrigin { get; init; }
+        public ModelKeyHeader KeyHeader => header;
+        public IReadOnlyList<ModelConnectionSetting> Settings { get; init; } =
+            [new("region", "Region", ["east", "west"]), new("deployment", "Deployment", ["main", "backup"])];
+        public HttpRequestMessage Probe(string address, IReadOnlyDictionary<string, string> settings)
+        {
+            Assert.Equal(2, settings.Count);
+            return new(HttpMethod.Get, $"{ProbeOrigin ?? address}/{settings["region"]}/{settings["deployment"]}");
+        }
+    }
+
+    private ModelConnections Configured(ConfiguredDriver driver)
+    {
+        var plugins = new AutoOrg.Plugin.Abstractions.ServerProviders();
+        plugins.RegisterModel(driver);
+        var store = new FileHostStore(_dir);
+        var vault = new SecretVault(new FileSecretStore(Path.Combine(_dir, "keys.json")), store, new SecretRedactor());
+        return new(store, vault, "http://localhost:1", OutboundHttp.ForDesktop, false, plugins,
+            HostedPluginPolicy.Create(plugins, "model:example"));
+    }
+
+    [Theory]
+    [InlineData(ModelKeyHeader.Bearer, "Authorization: Bearer example-test-key")]
+    [InlineData(ModelKeyHeader.ApiKey, "api-key: example-test-key")]
+    [InlineData(ModelKeyHeader.XApiKey, "x-api-key: example-test-key")]
+    [InlineData(ModelKeyHeader.SubscriptionKey, "Ocp-Apim-Subscription-Key: example-test-key")]
+    public async Task Configured_connection_probes_and_restores_only_selected_public_settings(ModelKeyHeader header, string expected)
+    {
+        using var server = new TcpListener(IPAddress.Loopback, 0);
+        server.Start();
+        var endpoint = $"http://{server.LocalEndpoint}";
+        var driver = new ConfiguredDriver(endpoint, header);
+        var connections = Configured(driver);
+        var settings = new Dictionary<string, string> { ["region"] = "west", ["deployment"] = "main" };
+        var request = new ModelConnectionRequest("example", "example-test-key", null, null, null, null, null, settings);
+        using var limit = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+        var connect = connections.ConnectAsync(request, save =>
+        {
+            Assert.Null(connections.Current);
+            save();
+            return Task.CompletedTask;
+        }, limit.Token);
+        using var client = await server.AcceptTcpClientAsync(limit.Token);
+        using var stream = client.GetStream();
+        using var reader = new StreamReader(stream);
+        Assert.Equal("GET /west/main HTTP/1.1", await reader.ReadLineAsync(limit.Token));
+        var headers = new List<string>();
+        while (await reader.ReadLineAsync(limit.Token) is { Length: > 0 } line) headers.Add(line);
+        Assert.Equal(expected, Assert.Single(headers, line => line.Contains("example-test-key")), ignoreCase: true);
+        await stream.WriteAsync("HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n"u8.ToArray(), limit.Token);
+        await connect;
+
+        var restored = Configured(driver);
+        Assert.DoesNotContain("example-test-key", File.ReadAllText(Path.Combine(_dir, "model.json")));
+        Assert.DoesNotContain("example-test-key", System.Text.Json.JsonSerializer.Serialize(restored.KeyForms));
+        var config = restored.ApplyTo(OrgBindingsLoader.Parse(""), WithAgent);
+        Assert.Equal("example-test-key", config.Providers["example"]["api_key"]);
+        Assert.Equal("west", config.Providers["example"]["region"]);
+        Assert.Equal("main", config.Providers["example"]["deployment"]);
+        var own = OrgBindingsLoader.Parse("") with
+        {
+            Providers = new Dictionary<string, IReadOnlyDictionary<string, string>>
+            {
+                ["example"] = new Dictionary<string, string> { ["endpoint"] = "https://own.example" }
+            }
+        };
+        Assert.Single(restored.ApplyTo(own, WithAgent).Providers["example"]);
+        var changed = Configured(new ConfiguredDriver(endpoint, header) { Settings = [] });
+        Assert.False(changed.ApplyTo(OrgBindingsLoader.Parse(""), WithAgent).Providers.ContainsKey("example"));
+    }
+
+    [Fact]
+    public async Task Configured_connection_rejects_undeclared_missing_or_invalid_selections_before_probing()
+    {
+        const string endpoint = "https://example.com";
+        Assert.Throws<InvalidOperationException>(() => Configured(new ConfiguredDriver(endpoint)
+            { Settings = [new("endpoint", "URL", [endpoint])] }));
+        var connection = Configured(new ConfiguredDriver(endpoint));
+        foreach (var settings in new Dictionary<string, string>[]
+        {
+            new() { ["region"] = "west" },
+            new() { ["region"] = "unknown", ["deployment"] = "main" },
+            new() { ["region"] = "west", ["deployment"] = "main", ["api_key"] = "unregistered" }
+        })
+        {
+            var request = new ModelConnectionRequest("example", "example-test-key", null, null, null, null, null, settings);
+            await Assert.ThrowsAsync<ArgumentException>(() => connection.ConnectAsync(request, _ => throw new Exception(), default));
+        }
+        Assert.Null(connection.Current);
+    }
+
+    [Fact]
+    public async Task Configured_probe_must_stay_at_the_registered_origin()
+    {
+        var connection = Configured(new ConfiguredDriver("https://example.com") { ProbeOrigin = "https://other.example" });
+        var request = new ModelConnectionRequest("example", "example-test-key", null, null, null, null, null,
+            new Dictionary<string, string> { ["region"] = "east", ["deployment"] = "main" });
+        await Assert.ThrowsAsync<InvalidOperationException>(() => connection.ConnectAsync(request, _ => throw new Exception(), default));
+        Assert.Null(connection.Current);
+    }
+
+    [Fact]
+    public void Changing_a_connection_setting_changes_the_approval_stamp()
+    {
+        var profile = new DesktopProfile(_dir, 47999, null, new FileSecretStore(Path.Combine(_dir, "keys.json")));
+        var org = new OrgDeploymentRecord("org", 1, "active", "Example", "1", "", "", "", "", null, default);
+        string Stamp(string region)
+        {
+            profile.Owner.Store.Update<ModelConnection>("model", _ => new("example", "https://example.com", "small", null,
+                default, Settings: new Dictionary<string, string> { ["region"] = region }));
+            return profile.Owner.Connections.ApprovalStamp(org, WithAgent);
+        }
+        Assert.NotEqual(Stamp("west"), Stamp("east"));
     }
 
     private ModelConnections Connected(ModelConnection connection)

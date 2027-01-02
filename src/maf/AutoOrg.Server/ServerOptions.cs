@@ -135,14 +135,15 @@ public sealed record AutoOrgServerOptions
         get
         {
             var provider = OrleansProvider?.Trim().ToLowerInvariant();
-            if (provider is not (null or "" or "azure" or "postgres" or "redis" or "memory"))
-                throw new ArgumentException($"Unknown Orleans provider '{OrleansProvider}'. Expected azure, postgres, redis, or memory.");
+            var ado = provider?.StartsWith("ado:", StringComparison.Ordinal) == true && provider.Length > 4;
+            if (!ado && provider is not (null or "" or "azure" or "postgres" or "redis" or "memory"))
+                throw new ArgumentException($"Unknown Orleans provider '{OrleansProvider}'. Expected azure, postgres, ado:<name>, redis, or memory.");
             if (OrleansUseLocalhost && provider is not (null or "" or "memory"))
                 throw new ArgumentException("--orleans-localhost cannot be combined with a durable Orleans provider.");
             if (OrleansUseLocalhost) return "memory";
             if (string.IsNullOrEmpty(provider))
                 return string.IsNullOrWhiteSpace(OrleansStorageConn) && string.IsNullOrWhiteSpace(OrleansTableUri) ? "memory" : "azure";
-            if (provider is "postgres" or "redis" && string.IsNullOrWhiteSpace(OrleansStorageConn))
+            if ((ado || provider is "postgres" or "redis") && string.IsNullOrWhiteSpace(OrleansStorageConn))
                 throw new ArgumentException($"ORLEANS_STORAGE_CONN is required for the '{provider}' Orleans provider.");
             if (provider == "azure" && string.IsNullOrWhiteSpace(OrleansStorageConn) && string.IsNullOrWhiteSpace(OrleansTableUri))
                 throw new ArgumentException("The Azure Orleans provider requires ORLEANS_STORAGE_CONN or ORLEANS_TABLE_URI.");
@@ -150,8 +151,17 @@ public sealed record AutoOrgServerOptions
         }
     }
 
+    internal string? OrleansStorageProvider => EffectiveOrleansProvider switch
+    {
+        "azure" or "memory" or "redis" => null,
+        var value when value.StartsWith("ado:", StringComparison.Ordinal) => value[4..],
+        var value => value
+    };
+
     // Phase 4B Control-Plane (--mode api) registry options
     public string? RegistryDir { get; init; } = Environment.GetEnvironmentVariable("AORG_REGISTRY_DIR");
+    public string? RegistryProvider { get; init; } = Environment.GetEnvironmentVariable("AORG_REGISTRY_PROVIDER");
+    public string? RegistryConnection { get; init; } = Environment.GetEnvironmentVariable("AORG_REGISTRY_CONNECTION");
     public string? RegistryPostgresConn { get; init; } = Environment.GetEnvironmentVariable("AORG_REGISTRY_POSTGRES");
     public IOrgRegistryStore? RegistryStoreOverride { get; init; }
     /// <summary>The host-level inbox store every mounted org shares, instead of one created from `[actors]` (embedding and tests).</summary>
@@ -333,6 +343,12 @@ public sealed record AutoOrgServerOptions
                 case "--registry-dir":
                     opts = opts with { RegistryDir = NextVal() };
                     break;
+                case "--registry-provider":
+                    opts = opts with { RegistryProvider = NextVal() };
+                    break;
+                case "--registry-connection":
+                    opts = opts with { RegistryConnection = NextVal() };
+                    break;
                 case "--registry-postgres":
                     opts = opts with { RegistryPostgresConn = NextVal() };
                     break;
@@ -426,6 +442,8 @@ public sealed record AutoOrgServerOptions
           --input-failure <input>=<policy>      fail-fast (default), degraded or restart
           --plugin-dir <dir>                    Load trusted provider plugins (env AORG_PLUGIN_DIR)
           --registry-dir <dir>                  File-backed multi-org registry directory (api mode)
+          --registry-provider <name>            Shared registry storage plugin (api mode)
+          --registry-connection <conn>          Connection for --registry-provider
           --registry-postgres <conn>            PostgreSQL multi-org registry with LISTEN/NOTIFY fan-out (api mode)
           --proof-policy dev|production|strict  Bundle proof policy (default: dev for --spec, production for --bundle)
           --trusted-key <pub.pem|dir>           Trust proof certificates signed by this ECDSA P-256 key (repeatable; env AORG_PROOF_TRUSTED_KEYS)
@@ -453,7 +471,7 @@ public sealed record AutoOrgServerOptions
           --sse-heartbeat-sec <seconds>         SSE comment heartbeat on /api/stream (default 15, 0 disables)
           --healthcheck                         GET local /healthz and exit 0 if it returns 2xx, else 1
           --orleans-localhost                   Use localhost Orleans clustering + in-memory AutoOrgStore (dev/test)
-          --orleans-provider azure|postgres|redis|memory  Backend for Orleans membership, state, and reminders
+          --orleans-provider azure|postgres|ado:<name>|redis|memory  Backend for Orleans membership, state, and reminders
           --orleans-silo-port <port>            Orleans silo (silo-to-silo) listener port (default: 11111)
           --orleans-gateway-port <port>         Orleans gateway (client) listener port (default: 30000)
 

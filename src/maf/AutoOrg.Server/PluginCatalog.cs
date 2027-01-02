@@ -18,7 +18,8 @@ internal static class PluginCatalog
         return owners;
     }
 
-    internal static IReadOnlyList<PluginManifest> Resolve(IReadOnlyList<PluginManifest> packages, ISet<string>? requested)
+    internal static IReadOnlyList<PluginManifest> Resolve(IReadOnlyList<PluginManifest> packages, ISet<string>? requested,
+        Action<string, string>? dependency = null)
     {
         var owners = Index(packages);
         // Registration is per package, but only selected exports activate dependencies.
@@ -37,6 +38,7 @@ internal static class PluginCatalog
             {
                 if (!owners.TryGetValue(required, out var target) || !target.Exports.Contains(required))
                     throw new InvalidDataException($"Plugin '{package.Id}' export '{export}' requires missing export '{required}'.");
+                dependency?.Invoke(export, required);
                 edges.Add(target.Id);
                 pending.Enqueue(required);
             }

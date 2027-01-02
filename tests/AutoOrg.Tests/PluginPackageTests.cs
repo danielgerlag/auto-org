@@ -23,7 +23,7 @@ public sealed class PluginPackageTests : IDisposable
 
     private string Package(string id = "sample", int contract = 1, string entry = "AutoOrg.Tests.dll",
         bool deps = true, string? extra = null, string? export = null, int schema = 2, Type? entryType = null,
-        Dictionary<string, string[]>? requires = null)
+        Dictionary<string, string[]>? requires = null, string[]? additionalExports = null)
     {
         using (var zip = ZipFile.Open(Archive, ZipArchiveMode.Create))
         {
@@ -31,7 +31,7 @@ public sealed class PluginPackageTests : IDisposable
                 JsonSerializer.Serialize(stream, new
                 {
                     schemaVersion = schema,
-                    exports = export is null ? new[] { "messaging:fixture", "messaging:mapping-test" } : new[] { export },
+                    exports = export is null ? new[] { "messaging:fixture", "messaging:mapping-test" } : new[] { export }.Concat(additionalExports ?? []).ToArray(),
                     entryType = export is null ? null : (entryType ?? typeof(CustomMemory)).FullName,
                     requires, contractVersion = contract, id, version = "1.0.0", entryAssembly = entry
                 });
@@ -218,6 +218,31 @@ public sealed class PluginPackageTests : IDisposable
         Assert.IsType<InMemoryStoreBackend>(MemoryBackendFactory.Create("Board", MemoryKind.Kv, binding, Root, null, desktop.Plugins));
         await using var server = await ApplianceHostBuilder.BuildAsync(desktop.ToOptions());
         server.App.Lifetime.StopApplication();
+    }
+
+    [Fact]
+    public void OperatorSelectsAlternativeHostedStorageWithoutSharingSettingsWithOtherPlugins()
+    {
+        PluginPackages.Install(Root, Archive, Package(export: "storage:alternative", entryType: typeof(StorageCapabilityTests.Alternative),
+            additionalExports: ["actor:alternative", "inbox:alternative", "reminder:alternative", "thread:alternative", "memory:alt_kv", "memory:alt_log"]));
+        var env = new Dictionary<string, string>
+        {
+            ["AORG_PLUGIN_DIR"] = Root, ["AORG_HOSTED_PLUGIN_EXPORTS"] = "memory:alt_kv,memory:postgres_kv",
+            ["AORG_HOSTED_STORAGE"] = "alternative", ["AORG_POSTGRES"] = "unrelated",
+            ["AORG_PUBLIC_URL"] = "http://localhost:8080", ["AORG_SECRET_KEYS"] = Convert.ToBase64String(RandomNumberGenerator.GetBytes(32)),
+            ["AORG_OIDC_ISSUER"] = "https://identity.example", ["AORG_OIDC_CLIENT_ID"] = "test", ["AORG_OIDC_CLIENT_SECRET"] = "test"
+        };
+        HostedOptions Read() => HostedOptions.Read(key => env.GetValueOrDefault(key));
+        Assert.Contains("Missing alternative database settings", Assert.Throws<InvalidOperationException>(Read).Message);
+        env["AORG_HOSTED_STORAGE_CONNECTION"] = "host-settings";
+        var hosted = Read();
+        Assert.Equal("alternative", hosted.StorageName);
+        Assert.Equal("alt_log", hosted.Policy.MemoryDefaults.LogMemory);
+        var own = hosted.Policy.Scope(new("alt_kv"), "scope", "board", hosted.StorageOptions);
+        var other = hosted.Policy.Scope(new("postgres_kv"), "scope", "board", hosted.StorageOptions);
+        Assert.Equal("host-settings", own.Options!["connection_string"]);
+        Assert.False(other.Options!.ContainsKey("connection_string"));
+        Assert.Equal("Alternative host opened.", Assert.Throws<InvalidOperationException>(() => new HostedServer(hosted)).Message);
     }
 
     [Fact]

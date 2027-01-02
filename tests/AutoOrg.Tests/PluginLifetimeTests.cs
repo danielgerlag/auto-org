@@ -44,7 +44,7 @@ public sealed class PluginLifetimeTests
             return new HostedOptions
             {
                 Plugins = plugins, Policy = HostedPluginPolicy.Create(plugins, "none"),
-                Origin = "http://localhost", Postgres = new Dictionary<string, string>(),
+                Origin = "http://localhost", StorageOptions = new Dictionary<string, string>(),
                 Sealer = new SecretSealer([Convert.ToBase64String(new byte[32])]),
                 Issuer = "issuer", Audience = "audience", ClientId = "id", ClientSecret = "test"
             };

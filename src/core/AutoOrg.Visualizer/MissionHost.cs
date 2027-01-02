@@ -63,6 +63,11 @@ public static class MissionHost
     public static void Map(WebApplication app, string mode, string cluster, string? nodeId,
         string[] capabilities, Func<HttpContext, bool>? authorizeRead, string? loginPath, string runtime = "dotnet",
         Func<HttpContext, bool>? authorizeMutation = null)
+        => MapWithPlugins(app, mode, cluster, nodeId, capabilities, authorizeRead, loginPath, null, runtime, authorizeMutation);
+
+    public static void MapWithPlugins(WebApplication app, string mode, string cluster, string? nodeId,
+        string[] capabilities, Func<HttpContext, bool>? authorizeRead, string? loginPath,
+        Func<HttpContext, object?>? pluginReport, string runtime = "dotnet", Func<HttpContext, bool>? authorizeMutation = null)
     {
         var canRead = VisualizerAccess.OrDeny(authorizeRead);
         app.MapGet("/mission/discovery", (HttpContext ctx) =>
@@ -75,6 +80,7 @@ public static class MissionHost
             return Results.Json(new
             {
                 protocolVersion = 1,
+                plugins = pluginReport?.Invoke(ctx),
                 runtime,
                 mode,
                 cluster,

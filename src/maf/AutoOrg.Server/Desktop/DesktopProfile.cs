@@ -77,7 +77,8 @@ public sealed partial class DesktopProfile
         Port = hosted.Options.Port;
         Origin = hosted.Options.Origin;
         AgentToken = Convert.ToHexStringLower(RandomNumberGenerator.GetBytes(32));
-        HostBindings = Bindings(new ThreadStoreBindingEntry("postgres", Options: hosted.Options.Postgres), new ActorStoreBindingEntry("postgres", Options: hosted.Options.Postgres), null);
+        HostBindings = Bindings(new ThreadStoreBindingEntry(hosted.Options.StorageName, Options: hosted.Options.StorageOptions),
+            new ActorStoreBindingEntry(hosted.Options.StorageName, Options: hosted.Options.StorageOptions), null);
         hosted.Use(this);
     }
 
@@ -110,7 +111,9 @@ public sealed partial class DesktopProfile
         PodIpOrigin = "loopback",
         RegistryDir = Hosted is null ? RegistryDirectory : null,
         RegistryPostgresConn = null,
-        RegistryStoreOverride = Hosted is null ? null : Hosted.Database.Registry(),
+        RegistryProvider = null,
+        RegistryConnection = null,
+        RegistryStoreOverride = Hosted is null ? null : StorageSelection.RequireShared(Hosted.Database.Registry()),
         Desktop = this
     };
 
@@ -223,7 +226,8 @@ public sealed partial class DesktopProfile
         foreach (var (name, kind) in spec.Memories.Select(m => (m.Name, m.Kind))
                      .Concat(spec.Agents.SelectMany(a => a.PrivateMemoryDecls.Select(p => ($"{a.Name}.{p.Name}", p.Kind)))))
             memories[name] = Hosted is not null
-                ? new MemoryBindingEntry(kind == MemoryKind.Log ? "postgres_log" : "postgres_kv", Options: new Dictionary<string, string>(Hosted.Options.Postgres) { ["scope"] = StateScope(rec) })
+                ? new MemoryBindingEntry(kind == MemoryKind.Log ? Hosted.Options.Policy.MemoryDefaults.LogMemory : Hosted.Options.Policy.MemoryDefaults.KvMemory,
+                    Options: new Dictionary<string, string>(Hosted.Options.StorageOptions) { ["scope"] = StateScope(rec) })
                 : new MemoryBindingEntry(kind switch
                 {
                     MemoryKind.Log => "jsonl_hash_log",
@@ -248,7 +252,7 @@ public sealed partial class DesktopProfile
         if (rec.IsDraft) return effective;
 
         foreach (var (name, binding) in deployed.MemoryBindings)
-            memories[name] = Hosted is null ? binding : Hosted.Options.Policy.Scope(binding, StateScope(rec), name, Hosted.Options.Postgres);
+            memories[name] = Hosted is null ? binding : Hosted.Options.Policy.Scope(binding, StateScope(rec), name, Hosted.Options.StorageOptions);
         return effective with
         {
             Providers = deployed.Providers,

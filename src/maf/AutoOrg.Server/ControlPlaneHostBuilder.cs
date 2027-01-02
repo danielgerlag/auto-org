@@ -11,7 +11,7 @@ namespace AutoOrg.Server;
 /// <summary>
 /// Phase 4B Multi-Org Control-Plane / API Mode host (`aorg-server --mode api`).
 /// Implements the TLC-verified protocol in `specs/tla/MultiOrgControlPlane.tla`:
-///   - Authoritative org registry (`InMemory`, `JsonDir`, or `Postgres` with `LISTEN/NOTIFY`)
+///   - Authoritative org registry (in memory, JSON directory or a shared storage plugin)
 ///   - Periodic 5s background registry reconciliation + per-turn version fencing (<see cref="OrgMounts"/>)
 ///   - Strict `{orgId}::` namespacing across actor state, advisory locks, and Rendezvous routing
 ///   - Control-plane REST API (`/v1/orgs/*`), data-plane REST API (`/v1/orgs/{orgId}/ingress/*`),
@@ -123,13 +123,15 @@ public static class ControlPlaneHostBuilder
         if (options.EnableUi)
         {
             serverSecurity.MapUiLogin(app);
-            MissionHost.Map(app, "control", clusterMode, hosted is null ? options.PodIp : null,
+            MissionHost.MapWithPlugins(app, "control", clusterMode, hosted is null ? options.PodIp : null,
                 hosted is not null ? ["orgs", "topology", "roleTasks", "state", "stateKeys", "flights", "correlations", "telemetry", "memories", "stream"] :
                 ["orgs", "topology", "ring", "health", "lifecycle", "verify", "roleTasks", "state", "stateKeys", "flights", "correlations", "telemetry", "memories", "stream", "sandboxes",
                     .. mounts.InboxEnabled ? new[] { "inbox" } : Array.Empty<string>(),
                     .. KubernetesScale.MapIfConfigured(app, serverSecurity)], serverSecurity.AuthorizeRead,
                     serverSecurity.HasAdminApiKey ? "/ui/login" : null,
-                    authorizeMutation: serverSecurity.AuthorizeControlPlaneMutation);
+                pluginReport: ctx => hosted is null && options.Desktop is null && options.Plugins is { } pluginRegistry && serverSecurity.AuthorizeAdminWrite(ctx)
+                    ? PluginDiagnostics.Snapshot(pluginRegistry) : null,
+                authorizeMutation: serverSecurity.AuthorizeControlPlaneMutation);
             ControlPlaneUi.MapEndpoints(app, serverSecurity, mounts);
         }
         if (hosted is not null) HostedMcp.Map(app);
@@ -148,18 +150,34 @@ public static class ControlPlaneHostBuilder
         return built;
     }
 
-    private static IOrgRegistryStore CreateRegistry(AutoOrgServerOptions options, OrgBindingsConfig? baseBindings)
+    internal static IOrgRegistryStore CreateRegistry(AutoOrgServerOptions options, OrgBindingsConfig? baseBindings)
     {
-        return options.RegistryStoreOverride
-            ?? (!string.IsNullOrWhiteSpace(options.RegistryPostgresConn)
-                ? ServerPlugins.Storage("postgres", options.Plugins).Registry(options.RegistryPostgresConn)
-                : !string.IsNullOrWhiteSpace(options.RegistryDir)
-                    ? new JsonDirOrgRegistryStore(options.RegistryDir)
-                    : baseBindings?.Actors is { } actorsBinding
-                      && string.Equals(actorsBinding.Backend, "postgres", StringComparison.OrdinalIgnoreCase)
-                        // No explicit registry: share the [actors] PostgreSQL database so every replica sees one registry.
-                        ? ServerPlugins.Storage(actorsBinding.Backend, options.Plugins).Registry(actorsBinding.Options)
-                        : new InMemoryOrgRegistryStore());
+        if (options.RegistryStoreOverride is { } custom) return custom;
+        if (options.RegistryProvider is not null || options.RegistryConnection is not null)
+        {
+            if (string.IsNullOrWhiteSpace(options.RegistryProvider) || string.IsNullOrWhiteSpace(options.RegistryConnection)
+                || !string.IsNullOrWhiteSpace(options.RegistryPostgresConn) || !string.IsNullOrWhiteSpace(options.RegistryDir))
+                throw new ArgumentException("Use --registry-provider and --registry-connection together, without a second registry.");
+            return OpenShared(options.RegistryProvider, options.RegistryConnection);
+        }
+        if (!string.IsNullOrWhiteSpace(options.RegistryPostgresConn))
+            return OpenShared(StorageSelection.Default, options.RegistryPostgresConn);
+        if (!string.IsNullOrWhiteSpace(options.RegistryDir)) return new JsonDirOrgRegistryStore(options.RegistryDir);
+        var storage = StorageSelection.ForActors(baseBindings?.Actors, options.Plugins);
+        var features = storage.Features();
+        if (features.SharedRegistry)
+            return StorageSelection.RequireShared(storage!.Registry(baseBindings!.Actors!.Options));
+        if (features.DistributedTurns)
+            throw new InvalidOperationException($"Storage '{storage!.Name}' has distributed turns but no shared registry. Configure the registry explicitly.");
+        return new InMemoryOrgRegistryStore();
+
+        ISharedOrgRegistryStore OpenShared(string provider, string connection)
+        {
+            var selected = ServerPlugins.Storage(provider, options.Plugins);
+            if (!selected.Features().SharedRegistry)
+                throw new InvalidOperationException($"Storage '{provider}' does not provide a shared registry.");
+            return StorageSelection.RequireShared(selected.Registry(connection));
+        }
     }
 
     private static void AddBackgroundWork(ServerBackgroundServices background, WebApplication app, OrgMounts mounts, IOrgRegistryStore registry,

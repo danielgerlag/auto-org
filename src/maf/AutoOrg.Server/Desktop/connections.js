@@ -68,14 +68,19 @@ export async function connections({ el, show, action, api, approve, when, needsS
           const [agentModel, judgeModel] = read(agent, judge);
           return { provider: 'openrouter', agentModel: optional(agentModel), judgeModel: optional(judgeModel) };
         }, '', 'primary'))),
-      ...forms.map(({ provider, form }) => {
+      ...forms.map(({ provider, form, settings = [] }) => {
         const token = secret(form.keyLabel), agentModel = field('Model for agents', { placeholder: form.agentModel });
         const judgeModel = form.judgeModel && field('Model for judges', { placeholder: form.judgeModel });
+        const selectors = settings.map(({ name, label, choices }) => {
+          const input = el('select', { required: true }, choices.map(value => el('option', { value }, value)));
+          return { name, input, node: el('label', {}, label, input) };
+        });
         return section(form.label, wanted === provider,
-          form.description && el('p', { class: 'muted' }, form.description), token.node, agentModel.node, judgeModel?.node,
+          form.description && el('p', { class: 'muted' }, form.description), token.node, selectors.map(s => s.node), agentModel.node, judgeModel?.node,
           el('div', { class: 'actions' }, change(form.button || `Connect ${form.label}`, 'POST', '/desktop/model', () => {
             const [key, agent, judge] = read(token, agentModel, ...(judgeModel ? [judgeModel] : []));
-            return { provider, key, agentModel: optional(agent), judgeModel: optional(judge) };
+            return { provider, key, agentModel: optional(agent), judgeModel: optional(judge),
+              settings: selectors.length ? Object.fromEntries(selectors.map(s => [s.name, s.input.value])) : undefined };
           }, `${form.label} is connected.`, 'primary')));
       }),
       offersOpenRouter && section('Your own key', wanted === 'api_key',
