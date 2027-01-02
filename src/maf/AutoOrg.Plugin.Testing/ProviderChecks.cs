@@ -24,8 +24,12 @@ public static class ProviderChecks
         first.WriteOrAppend(key, value, "tester");
         Require(first.ReadAll().Any(s => s.Contains(value, StringComparison.Ordinal)), "Missing KV write.");
         Require(!second.ReadAll().Any(s => s.Contains(value, StringComparison.Ordinal)), "KV write crossed host scopes.");
-        first.WriteOrAppend(key, "replacement", "tester");
-        Require(!first.ReadAll().Any(s => s.Contains(value, StringComparison.Ordinal)), "KV overwrite retained the old value.");
+        var replacement = Id();
+        first.WriteOrAppend(key, replacement, "tester");
+        var updated = first.ReadAll();
+        Require(!updated.Any(s => s.Contains(value, StringComparison.Ordinal)), "KV overwrite retained the old value.");
+        Require(updated.Any(s => s.Contains(replacement, StringComparison.Ordinal)), "KV overwrite lost the replacement value.");
+        Require(!second.ReadAll().Any(s => s.Contains(replacement, StringComparison.Ordinal)), "KV overwrite crossed host scopes.");
     }
 
     public static async Task ThreadAsync(IAgentThreadStore store, CancellationToken ct = default)

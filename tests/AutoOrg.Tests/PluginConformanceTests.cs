@@ -9,6 +9,32 @@ namespace AutoOrg.Tests;
 
 public sealed class PluginConformanceTests
 {
+    private sealed class DeletesOnOverwrite : IMemoryStoreBackend
+    {
+        private readonly Dictionary<string, string> _values = new();
+        public string StoreName => "broken";
+        public MemoryKind Kind => MemoryKind.Kv;
+        public string BackendDescription => "Deletes a key on the second write";
+        public IReadOnlyList<string> ReadAll() => _values.Values.ToArray();
+        public void WriteOrAppend(string? key, string content, string author)
+        {
+            if (!_values.TryAdd(key!, content)) _values.Remove(key!);
+        }
+        public IReadOnlyList<string> Query(string queryText, int topK = 5) => throw new NotSupportedException();
+        public void Propose(string content, string author) => throw new NotSupportedException();
+        public IReadOnlyList<(string ProposedBy, string Entry)> PeekStaged() => throw new NotSupportedException();
+        public int CurateStaged(Func<string, bool>? filter = null) => throw new NotSupportedException();
+        public void ClearStaged() => throw new NotSupportedException();
+    }
+
+    [Fact]
+    public void KeyValueRejectsDeletionInsteadOfReplacement()
+    {
+        var error = Assert.Throws<InvalidOperationException>(() => ProviderChecks.KeyValue(
+            new DeletesOnOverwrite(), new InMemoryStoreBackend("other", MemoryKind.Kv)));
+        Assert.Contains("lost the replacement value", error.Message);
+    }
+
     private sealed class Fixture(List<string> log, int id) : IPlugin<IRuntimeRegistrar>, IPluginLifecycle
     {
         public void Register(IRuntimeRegistrar registrar)
