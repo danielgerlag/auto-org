@@ -88,9 +88,12 @@ class DeliveryGraph:
     # Entry points
 
     def submit(
-        self, envelope: OrgEnvelope, context: DeliveryContext, thread_id: str, *, stops_at_commit: bool = False,
+        self, envelope: OrgEnvelope, context: DeliveryContext, thread_id: str | None, *, stops_at_commit: bool = False,
         handoff: Handoff | None = None,
     ) -> dict[str, Any]:
+        if thread_id is None:
+            with self.gates.select_thread(envelope.correlation_id, f"env:{envelope.envelope_id}") as selected:
+                return self._start(envelope.correlation_id, selected, DeliverEnvelope(envelope, context), handoff, stops_at_commit)
         return self._start(envelope.correlation_id, thread_id, DeliverEnvelope(envelope, context), handoff, stops_at_commit)
 
     def deliver(

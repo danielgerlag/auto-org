@@ -1,11 +1,29 @@
 """Finds the outer-graph threads that are parked on an approval."""
 from __future__ import annotations
 
+from _thread import LockType
+from collections.abc import Iterator
+from contextlib import contextmanager
+from dataclasses import dataclass, field
 import threading
 from typing import Any
 import uuid
+from weakref import WeakKeyDictionary
+
+from langgraph.checkpoint.memory import MemorySaver
 
 _CORRELATION_METADATA_KEY = "autoorg_correlation_id"
+
+
+@dataclass
+class _Threads:
+    lock: LockType = field(default_factory=threading.Lock)
+    active: set[str] = field(default_factory=set)
+    parked: dict[str, list[str]] = field(default_factory=dict)
+
+
+_memory_threads: WeakKeyDictionary[MemorySaver, _Threads] = WeakKeyDictionary()
+_memory_threads_lock = threading.Lock()
 
 
 class ApprovalGates:
@@ -15,8 +33,13 @@ class ApprovalGates:
     def __init__(self, checkpointer: Any):
         self._checkpointer = checkpointer
         self._graph: Any = None
-        self._lock = threading.Lock()
-        self._side_threads: dict[str, list[str]] = {}
+        self._memory = isinstance(checkpointer, MemorySaver)
+        if self._memory:
+            # Sharing a memory saver also shares its parked approvals and active thread reservations.
+            with _memory_threads_lock:
+                self._threads = _memory_threads.setdefault(checkpointer, _Threads())
+        else:
+            self._threads = _Threads()
 
     def attach(self, graph: Any) -> None:
         """Sets the compiled graph whose threads these are."""
@@ -39,32 +62,48 @@ class ApprovalGates:
                 return thread_id, snapshot
         return None
 
-    def select_thread(self, correlation_id: str, discriminator: str) -> str:
-        """A thread for new input. Starting on a parked one would discard its queue and approvals, so a parked correlation
-        gets a side thread."""
-        if self._find_parked(correlation_id) is None:
-            return correlation_id
+    @contextmanager
+    def select_thread(self, correlation_id: str, discriminator: str) -> Iterator[str]:
+        """Reserves a thread for new input. A parked or active thread would discard or race another delivery's queue."""
+        parked = self._find_parked(correlation_id) is not None
         side = f"{correlation_id}#{discriminator}"
-        return side if self._find_parked(side) is None else f"{side}#{uuid.uuid4().hex[:8]}"
+        side_parked = parked and self._find_parked(side) is not None
+        with self._threads.lock:
+            if not parked and correlation_id not in self._threads.active:
+                thread_id = correlation_id
+            elif not side_parked and side not in self._threads.active:
+                thread_id = side
+            else:
+                thread_id = f"{side}#{uuid.uuid4().hex}"
+                while thread_id in self._threads.active:
+                    thread_id = f"{side}#{uuid.uuid4().hex}"
+            self._threads.active.add(thread_id)
+        try:
+            yield thread_id
+        finally:
+            with self._threads.lock:
+                self._threads.active.remove(thread_id)
 
     def track(self, correlation_id: str, thread_id: str, is_parked: bool) -> None:
-        with self._lock:
-            threads = self._side_threads.setdefault(correlation_id, [])
+        with self._threads.lock:
+            threads = self._threads.parked.setdefault(correlation_id, [])
             if is_parked and thread_id != correlation_id and thread_id not in threads:
                 threads.append(thread_id)
             elif not is_parked and thread_id in threads:
                 threads.remove(thread_id)
             if not threads:
-                self._side_threads.pop(correlation_id, None)
+                self._threads.parked.pop(correlation_id, None)
 
     def _find_parked(self, thread_id: str) -> Any | None:
         snapshot = self._graph.get_state({"configurable": {"thread_id": thread_id}})
         return snapshot if snapshot.interrupts else None
 
     def _candidates(self, correlation_id: str) -> list[str]:
-        with self._lock:
-            thread_ids = [correlation_id, *self._side_threads.get(correlation_id, [])]
-        if self._checkpointer is not None:
+        with self._threads.lock:
+            thread_ids = [correlation_id, *self._threads.parked.get(correlation_id, [])]
+        # MemorySaver.list(None) iterates its live defaultdict while get_state/put can create threads.
+        # It cannot outlive this process, so the index shared by engines using it is sufficient.
+        if self._checkpointer is not None and not self._memory:
             try:
                 for checkpoint in self._checkpointer.list(None, filter={_CORRELATION_METADATA_KEY: correlation_id}):
                     thread_ids.append(checkpoint.config["configurable"]["thread_id"])
