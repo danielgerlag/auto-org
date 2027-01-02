@@ -260,6 +260,15 @@ jobs:
             src/maf/AutoOrg.Server/AutoOrg.Server.csproj; do
             dotnet pack "$proj" -c Release -o dist-nuget
           done
+          # The offline plugin-template check restores Core's external dependencies from this feed too.
+          global_packages=$(dotnet nuget locals global-packages --list | sed 's/^global-packages: //')
+          shopt -s nullglob
+          tomlyn=("$global_packages"/tomlyn/*/tomlyn.*.nupkg)
+          if [ "${#tomlyn[@]}" -eq 0 ]; then
+            echo "Tomlyn package missing from the restored NuGet cache" >&2
+            exit 1
+          fi
+          cp "${tomlyn[@]}" dist-nuget/
           ls -la dist-nuget
 
       - name: Check portable server plugins
