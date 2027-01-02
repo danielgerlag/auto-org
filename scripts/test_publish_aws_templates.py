@@ -49,6 +49,46 @@ class ReleaseWiringTests(unittest.TestCase):
         self.assertEqual({"AWS_ROLE_ARN": "${{ secrets.AWS_ROLE_ARN }}"}, call["secrets"])
         self.assertEqual({"contents": "read", "id-token": "write", "packages": "read"}, call["permissions"])
 
+    def test_manual_release_requires_exact_tag_before_any_publication_job(self):
+        jobs = self.release["jobs"]
+        verify = jobs["verify"]
+        preflight = step(verify, "Require an existing tag for manual publication")
+        self.assertEqual("${{ github.event_name == 'workflow_dispatch' && !inputs.dry_run }}", preflight["if"])
+        self.assertEqual("${{ inputs.version }}", preflight["env"]["VERSION"])
+        self.assertEqual(verify["steps"][0], {"uses": "actions/checkout@v4"})
+        self.assertEqual(preflight, verify["steps"][1])
+        for name in ("publish-nuget", "publish-pypi", "build-binaries"):
+            self.assertEqual("verify", jobs[name]["needs"])
+        self.assertIn('--verify-tag', step(jobs["publish-github-release"], "Publish binaries to GitHub Release")["run"])
+
+        bash = shutil.which("bash")
+        if not bash:
+            self.skipTest("bash is required to run the tag check")
+        with tempfile.TemporaryDirectory() as directory:
+            calls = Path(directory) / "git"
+            setup = """
+git() {
+  printf '%s\\n' "$*" >> "$GIT_CALLS"
+  [[ "$MOCK_TAG" == "exists" ]]
+}
+"""
+            for outcome, version, code in (("exists", "0.1.0-preview.14", 0),
+                                            ("missing", "0.1.0-preview.14", 1),
+                                            ("exists", "bad/tag", 1)):
+                with self.subTest(outcome=outcome, version=version):
+                    calls.write_text("", encoding="utf-8")
+                    env = dict(os.environ, GIT_CALLS=str(calls), MOCK_TAG=outcome, VERSION=version)
+                    result = subprocess.run([bash, "-c", setup + preflight["run"]], env=env,
+                                            capture_output=True, text=True)
+                    self.assertEqual(code, result.returncode, result.stderr)
+                    if version == "bad/tag":
+                        self.assertFalse(calls.read_text())
+                    else:
+                        self.assertEqual([f"ls-remote --exit-code origin refs/tags/{TAG}"],
+                                         calls.read_text().splitlines())
+                    if outcome == "missing":
+                        self.assertIn(f"Tag {TAG} must already exist", result.stderr)
+
     def test_release_keeps_marketplace_failure_independent_from_template_publication(self):
         jobs = self.release["jobs"]
         release = jobs["publish-github-release"]
@@ -90,7 +130,8 @@ class ReleaseWiringTests(unittest.TestCase):
         publish = self.templates["jobs"]["publish"]
         publisher, checkout = publish["steps"][:2]
         self.assertEqual("${{ github.workflow_sha }}", publisher["with"]["ref"])
-        self.assertEqual("${{ inputs.tag || github.event.release.tag_name || github.sha }}", checkout["with"]["ref"])
+        self.assertEqual("${{ inputs.tag && format('refs/tags/{0}', inputs.tag) || github.event.release.tag_name && format('refs/tags/{0}', github.event.release.tag_name) || github.sha }}",
+                         checkout["with"]["ref"])
         self.assertEqual("0", checkout["with"]["fetch-depth"])
         self.assertEqual("template-source", checkout["with"]["path"])
         resolve = step(publish, "Resolve template tag")

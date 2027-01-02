@@ -39,7 +39,7 @@ jobs:
 
       - uses: actions/checkout@v4
         with:
-          ref: ${{ inputs.tag || github.event.release.tag_name || github.sha }}
+          ref: ${{ inputs.tag && format('refs/tags/{0}', inputs.tag) || github.event.release.tag_name && format('refs/tags/{0}', github.event.release.tag_name) || github.sha }}
           path: template-source
           fetch-depth: 0
 
