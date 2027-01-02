@@ -112,15 +112,25 @@ def _upgrade(config: Path, before: dict, after: dict, actions: list[str]) -> dic
     def submit(message):
         engine.submit_external("corr", "Client", "Desk", message, {"id": "K"}, message)
 
+    commits = 0
+
+    def committed(envelope, key, state, batch):
+        nonlocal commits
+        if envelope.envelope_id == "Work":
+            commits += 1
+
     def snapshot(*, initial=False):
         state = engine.actor_store.load_one("Desk", "K").state
         name = "total" if "total" in state.fields else "amount"
-        count = sum(i == "Work" for i in state.processed_envelope_ids)
+        count = int("Work" in state.processed_envelope_ids)
+        if commits != count:
+            events.append(f"commits={commits}")
         return f"{name}={state.fields[name]}" + ("" if initial else f":{count}")
 
     work = migration = None
     with AutoOrgLangGraphEngine(before, config, tools={"SlowApi": inspect}) as engine, ThreadPoolExecutor(2) as pool:
         # Install instrumentation before any turn can hold the condition.
+        engine.on_actor_committed = committed
         engine._instances._admission = ObservedAdmission()
         try:
             for action in actions:
