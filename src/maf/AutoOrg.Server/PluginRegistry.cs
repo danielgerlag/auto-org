@@ -10,17 +10,21 @@ internal static class PluginRegistry
     internal const string Artifact = "application/vnd.autoorg.plugin.v1";
     internal const string Layer = "application/vnd.autoorg.plugin.v1+zip";
 
+    internal static void ValidatePin(string id, string version, string hash, string? registry)
+    {
+        PluginPackages.ValidateId(id);
+        if ((registry is not null && !Regex.IsMatch(registry, @"\A[a-zA-Z0-9][a-zA-Z0-9.-]*(?::[0-9]+)?(?:/[a-z0-9][a-z0-9._-]*)*\z"))
+            || !Regex.IsMatch(version, @"\A[0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z.-]+)?\z")
+            || !Regex.IsMatch(hash, @"\A[0-9a-fA-F]{64}\z"))
+            throw new InvalidDataException("Expected registry[/namespace], plugin id, version and trusted ZIP SHA-256.");
+    }
+
     // ORAS handles the registry challenge and uses the operator's existing credential store.
     // Fetch only the verified layer, never extract registry-supplied filenames.
     internal static PluginManifest Pull(string root, string registry, string id, string version, string hash,
         Action<string[]>? run = null)
     {
-        if (!Regex.IsMatch(registry, @"\A[a-zA-Z0-9][a-zA-Z0-9.-]*(?::[0-9]+)?(?:/[a-z0-9][a-z0-9._-]*)*\z")
-            || !Regex.IsMatch(id, @"\A[a-z0-9][a-z0-9-]{0,63}\z")
-            || !Regex.IsMatch(version, @"\A[0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z.-]+)?\z")
-            || !Regex.IsMatch(hash, @"\A[0-9a-fA-F]{64}\z"))
-            throw new InvalidDataException("Expected registry[/namespace], plugin id, version and trusted ZIP SHA-256.");
-
+        ValidatePin(id, version, hash, registry);
         run ??= RunOras;
         var repository = $"{registry}/{id}";
         var digest = $"sha256:{hash.ToLowerInvariant()}";
