@@ -644,7 +644,11 @@ public static partial class OrgModelChecker
             {
                 double cost = ctx.Tools.GetValueOrDefault(te.ToolName)?.CostUsd ?? 0.0;
                 if (!session.PendingResultIsBound)
-                    candidates.Add((null, "", null, stateTunables, null));
+                {
+                    // An ignored value needs only one representative. Resume still checks the return contract.
+                    var type = ctx.Tools[te.ToolName].OpDecls.First(op => op.Name == te.OpName).ReturnType;
+                    candidates.Add((type == "Int" ? 0 : null, "", null, stateTunables, null));
+                }
                 else
                     foreach (var outcome in ToolReturnOutcomes(ctx.Spec, ctx.Domains, te.ToolName, te.OpName))
                         candidates.Add((outcome, $" [{te.OpName}=>{outcome}]", null, stateTunables, null));
