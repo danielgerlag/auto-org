@@ -531,3 +531,7 @@ These are exhaustive **finite-state protocol checks**, not a machine-checked ref
 Terminal-state deadlock reports are disabled because completed and deliberately blocked-sink states are valid outcomes. The named temporal properties check required progress instead, including upstream acknowledgement despite blocked descendants.
 
 The runner also requires counterexamples for deliberately broken append/ack, context, age, emit identity, receiver handoff, replay, namespace and curation variants. Provider atomicity, collision-resistant IDs, JSON/codec conformance, authorization decisions and storage service behavior remain assumptions at this abstraction level; executable contracts above check the implementation side. Existing `ThreadAndQuarantine`, `LiveBundleUpgrade` and other models remain relevant abstractions, not new implementation-refinement proofs.
+
+### LangGraph SQLite reminder restart timing
+
+On orderly shutdown the scheduler returns claimed SQLite ticks that have yet to start dispatch. They are due immediately on restart. If a worker disappears after claiming a tick or dispatch fails with uncertain delivery, the lease remains. The same schedule ID and tick sequence become eligible 60 seconds after claim by default. Actual delivery also requires a running scheduler and an available actor. Completion removes a one-shot tick or advances a periodic tick. Rescheduling creates a fresh identity.
