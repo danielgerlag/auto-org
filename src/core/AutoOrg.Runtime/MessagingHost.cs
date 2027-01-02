@@ -2,11 +2,18 @@ using AutoOrg.Core;
 
 namespace AutoOrg.Runtime;
 
+public enum InputFailurePolicy { FailFast, Restart, Degraded }
+
 /// <summary>One provider per connection. Keep alive until the engine has finished draining its outbox.</summary>
 public sealed class MessagingHost : IAsyncDisposable
 {
     private readonly Dictionary<string, IMessagingProvider> _providers = new(StringComparer.Ordinal);
     public MessagingBindings Bindings { get; }
+
+    private readonly System.Collections.Concurrent.ConcurrentDictionary<string, byte> _unavailable = new();
+    public int UnavailableInputs => _unavailable.Count;
+    public IReadOnlyDictionary<string, InputFailurePolicy> FailurePolicies { get; set; }
+        = new Dictionary<string, InputFailurePolicy>();
 
     public event Action<string>? Warning;
     private void Warn(string message)
@@ -79,20 +86,36 @@ public sealed class MessagingHost : IAsyncDisposable
         using var stop = CancellationTokenSource.CreateLinkedTokenSource(ct);
         async Task ConsumeAsync(MessagingInput input)
         {
-            try
+            var policy = FailurePolicies.GetValueOrDefault(input.Name);
+            var delay = 1;
+            while (!stop.IsCancellationRequested)
             {
-                await _providers[input.Connection].RunAsync(input, (message, token) =>
-                    AdmitAsync(inbox, input, message, token), stop.Token).ConfigureAwait(false);
-                if (!stop.IsCancellationRequested)
-                    throw new InvalidOperationException($"Messaging input '{input.Name}' stopped unexpectedly.");
+                try
+                {
+                    var run = _providers[input.Connection].RunAsync(input, (message, token) =>
+                        AdmitAsync(inbox, input, message, token), stop.Token);
+                    if (!run.IsCompleted) _unavailable.TryRemove(input.Name, out _);
+                    await run.ConfigureAwait(false);
+                    if (!stop.IsCancellationRequested)
+                        throw new InvalidOperationException($"Messaging input '{input.Name}' stopped unexpectedly.");
+                }
+                catch (OperationCanceledException) when (stop.IsCancellationRequested) { return; }
+                catch (Exception ex)
+                {
+                    var message = $"Input '{input.Name}' failed ({ex.GetType().Name}): {Summary(ex)}";
+                    _unavailable[input.Name] = 0;
+                    if (policy == InputFailurePolicy.FailFast)
+                    {
+                        await stop.CancelAsync().ConfigureAwait(false);
+                        throw new InvalidOperationException(message, ex);
+                    }
+                    Warn($"{message} ({policy})");
+                    if (policy == InputFailurePolicy.Degraded) return;
+                    try { await Task.Delay(TimeSpan.FromSeconds(delay), stop.Token).ConfigureAwait(false); }
+                    catch (OperationCanceledException) when (stop.IsCancellationRequested) { return; }
+                    delay = Math.Min(60, delay * 2);
+                }
             }
-            catch (OperationCanceledException) when (stop.IsCancellationRequested) { }
-            catch (Exception ex)
-            {
-                throw new InvalidOperationException(
-                    $"Input '{input.Name}' failed ({ex.GetType().Name}): {Summary(ex)}", ex);
-            }
-            finally { await stop.CancelAsync().ConfigureAwait(false); }
         }
         await Task.WhenAll(Bindings.Inputs.Values.Select(ConsumeAsync)).ConfigureAwait(false);
     }

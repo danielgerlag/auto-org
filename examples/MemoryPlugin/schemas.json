@@ -1,0 +1,11 @@
+{
+  "memory:board_kv": {
+    "$schema": "https://json-schema.org/draft/2020-12/schema",
+    "type": "object",
+    "required": ["backend", "path"],
+    "properties": {
+      "backend": { "const": "board_kv" },
+      "path": { "type": "string", "minLength": 1, "description": "Board data directory" }
+    }
+  }
+}

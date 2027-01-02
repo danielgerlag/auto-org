@@ -388,11 +388,14 @@ public static class FileStoreFactory
     public static void Register(string backend, FactoryFunc factory) => Registry[backend] = factory;
 
     public static IFileStore Create(FileStoreBindingEntry? binding, string? baseDirectory = null)
+        => Create(binding, baseDirectory, null);
+
+    public static IFileStore Create(FileStoreBindingEntry? binding, string? baseDirectory, RuntimeProviders? plugins)
     {
         var cfg = binding ?? new FileStoreBindingEntry();
         var ttl = cfg.TtlHours is { } h ? TimeSpan.FromHours(h) : (TimeSpan?)null;
         var backend = cfg.Backend.Trim().ToLowerInvariant();
-        if (Registry.TryGetValue(backend, out var custom))
+        if ((plugins?.File.GetValueOrDefault(backend) ?? Registry.GetValueOrDefault(backend)) is { } custom)
             return custom(cfg, baseDirectory);
 
         return backend switch

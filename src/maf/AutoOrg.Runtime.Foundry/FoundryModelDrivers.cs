@@ -24,8 +24,11 @@ public static class FoundryModelDriver
     public static void Register()
     {
         OrgModelDriverRegistry.Register(new FoundryChatDriverFactory());
-        AzureAcaSandboxProvider.RegisterDefaultTokenAcquirer(AcquireAcaTokenAsync);
+        RegisterSandboxAuthentication();
     }
+
+    public static void RegisterSandboxAuthentication() =>
+        AzureAcaSandboxProvider.RegisterDefaultTokenAcquirer(AcquireAcaTokenAsync);
 
     private static async Task<(string AccessToken, DateTimeOffset ExpiresOnUtc)> AcquireAcaTokenAsync(
         string scope,

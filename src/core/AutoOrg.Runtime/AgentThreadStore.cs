@@ -398,12 +398,15 @@ public static class AgentThreadStoreFactory
         => _registry[backendName] = factory;
 
     public static IAgentThreadStore Create(ThreadStoreBindingEntry? binding, string? baseDirectory)
+        => Create(binding, baseDirectory, null);
+
+    public static IAgentThreadStore Create(ThreadStoreBindingEntry? binding, string? baseDirectory, RuntimeProviders? plugins)
     {
         var ttl = binding?.TtlHours is { } h ? TimeSpan.FromHours(h) : (TimeSpan?)null;
         if (binding is null || binding.Backend == "in_memory")
             return new InMemoryAgentThreadStore(ttl);
 
-        if (_registry.TryGetValue(binding.Backend, out var customFactory))
+        if ((plugins?.Thread.GetValueOrDefault(binding.Backend) ?? _registry.GetValueOrDefault(binding.Backend)) is { } customFactory)
             return customFactory(binding, baseDirectory);
 
         if (binding.Backend == "json_dir")

@@ -167,17 +167,95 @@ To opt in, enable `--ui`, configure administrator authentication, set `AORG_KUBE
 
 ---
 
-## Install a messaging plugin {#distributing-trusted-messaging-plugins}
+## Appliance plugins {#distributing-trusted-messaging-plugins}
 
-If your bindings say `provider = "kafka"`, install the Kafka plugin on each
-`aorg-server` replica. The plugin connects to Kafka. The bindings tell it which
-topics to use. The server doesn't download plugins when it reads your bindings.
+`aorg-server` bundles AMQP, AWS, Azure Storage queues and Kafka. It also includes
+local and cloud memory stores, persistence providers, model drivers and sandboxes.
+Run `aorg-server plugin list --bundled` to see the registered names. Bundled
+providers work offline without a plugin directory. The server never pulls
+artifacts from bindings or during startup.
 
-**Trying this locally?** The [Kafka walkthrough](/messaging/getting-started)
-builds and installs the plugin for you. Use it if your release has no plugin ZIPs.
-Releases through `0.1.0-preview.12` predate plugins.
+Use packages to add a provider or replace a bundled messaging transport. The
+explicitly installed transport takes precedence. Removing it restores the
+bundled version on restart. Other bundled names are reserved. Two installed
+packages cannot register the same provider. External plugins run in appliance
+mode with the server's permissions. Only install trusted code. Stop the server
+before changing its plugin directory.
 
-### Download the ZIP
+### Pull from GHCR or your own registry
+
+Install [ORAS 1.3](https://oras.land/docs/installation) on the machine doing
+the installation. For private repositories, use `oras login <host>` with a
+read-only registry credential. ORAS uses its configured credential store.
+Get the SHA-256 of the **ZIP layer** from trusted release records. The manifest
+digest printed by `oras push` identifies a different object.
+
+```sh
+export AORG_PLUGIN_DIR="$HOME/.aorg/plugins"
+version=$(aorg-server --version | awk '{print $2}')
+# Use the verified SHA256SUMS.txt from the matching GitHub release.
+checksum=$(awk -v file="aorg-plugin-kafka-$version.zip" '$2 == file {print $1}' SHA256SUMS.txt)
+aorg-server plugin pull kafka "$version" --sha256 "$checksum"
+aorg-server plugin verify --all
+```
+
+The default prefix is `ghcr.io/danielgerlag/auto-org/plugins`. Override it with
+`AORG_PLUGIN_REGISTRY` or append `--registry registry.example.com/team/plugins`
+before `--plugin-dir`. The CLI resolves `<prefix>/<id>:<version>`, checks the
+layer digest, downloads that blob by digest, and checks the ZIP, ID and version
+before installing. It never retries against a different registry.
+
+### Build a memory plugin
+
+The [memory example](https://github.com/danielgerlag/auto-org/tree/main/examples/MemoryPlugin)
+implements `IAutoOrgPlugin` from `AutoOrg.Plugin.Abstractions`. It registers a
+KV store with a site-specific directory layout. In your bindings use:
+
+```toml
+[memories.Board]
+backend = "board_kv"
+path = "data/boards"
+```
+
+From the repository root, build and publish a private artifact:
+
+```sh
+python3 scripts/package_server_plugin.py examples/MemoryPlugin/MemoryPlugin.csproj \
+  --id board --version 1.0.0 --entry-type Example.BoardPlugin --export memory:board_kv \
+  --schemas examples/MemoryPlugin/schemas.json
+export AORG_PLUGIN_REGISTRY=registry.example.com/team/plugins
+(cd dist-release && oras push "$AORG_PLUGIN_REGISTRY/board:1.0.0" \
+  --artifact-type application/vnd.autoorg.plugin.v1 \
+  aorg-plugin-board-1.0.0.zip:application/vnd.autoorg.plugin.v1+zip)
+# Use the trusted ZIP hash printed by the packager.
+aorg-server plugin pull board 1.0.0 --sha256 "$BOARD_ZIP_SHA256"
+aorg-server plugin verify --all
+```
+
+Use `aorg-server plugin schema memory:board_kv` to print the optional JSON
+Schema for tooling without executing plugin code. Schema keys must match
+declared exports. Keep the whole manifest within 16 KiB. Providers validate
+their own options when opening.
+
+Register factories during startup. Open stores when the host calls the factory.
+The memory broker still manages access, upgrades, retirement and disposal.
+The backend implements `IMemoryStoreBackend`, including staging and curation.
+Use a matching server SDK version. The registration assembly shares the
+runtime's domain types, so test compatibility before upgrading.
+
+Repeat `--export kind:name` for every registration. Supported kinds are
+`memory`, `model`, `sandbox`, `actor`, `inbox`, `reminder`, `thread`, `file`
+and `messaging`. A persistence package can supply several factories under one
+backend name. Declare each separately. Schema 2 manifests select packages
+by the configured bindings. The host compares actual registrations with the
+declared set. Legacy schema 1 messaging packages still load eagerly.
+
+`plugin list` checks installed package metadata without executing factories.
+`plugin verify --all` loads every installed package and checks registrations,
+including unselected ones. It does not open broker connections or exercise
+every native library. Use integration tests for those checks.
+
+### Download the ZIP for offline installation
 
 Run `aorg-server --version` and open the matching [GitHub release](https://github.com/danielgerlag/auto-org/releases).
 Download `SHA256SUMS.txt` and the ZIP for your provider. For example, to get Kafka
@@ -222,8 +300,7 @@ alongside any other plugins you need. Point the server at that directory
 when you restart it. Switch back to the old directory to roll back.
 
 To remove Kafka from the current directory, stop the server and run
-`aorg-server plugin remove kafka`. Remove the corresponding bindings before
-restarting, or install a replacement. Keep the original ZIP and checksum.
+`aorg-server plugin remove kafka`. Restart to use the bundled Kafka transport again. Keep the original ZIP and checksum.
 `plugin list` reads package metadata but doesn't recheck the installed files.
 :::
 
@@ -246,7 +323,7 @@ ENV AORG_PLUGIN_DIR=/opt/auto-org/plugins
 
 ## Running broker bindings
 
-Start `aorg-server` in appliance mode. If you run it as a service, set
+Start `aorg-server` in appliance mode. For external plugins, set
 `AORG_PLUGIN_DIR` in the service environment. An `export` in your terminal
 only applies to processes you start from that shell.
 
@@ -263,10 +340,17 @@ You can also append `--plugin-dir <directory>` to the server or plugin
 commands. It overrides `AORG_PLUGIN_DIR`. Point it at the parent directory
 (`$HOME/.aorg/plugins`), not the `kafka` subdirectory.
 
-The server loads every plugin in that directory at startup. It won't start
-if the directory is missing, a package is invalid, two plugins register the
-same provider, or a binding names a provider that isn't installed.
-Restart after changing plugins or routes.
+A missing configured directory or malformed manifest stops startup. A valid
+schema 2 package with unused exports does not need its binaries loaded.
+Restart after changing packages or routes.
+
+A failed consumer stops the appliance by default. For optional inputs,
+use `--input-failure orders=restart` to retry the input loop after 1, 2, 4
+seconds and so on up to 60 seconds, or `--input-failure orders=degraded`
+to leave it stopped. Repeat for each input. Other inputs keep running.
+`/healthz` reports `unavailableInputs` during backoff or while an input is
+stopped. Monitor that count separately from process liveness. Restart
+reuses the existing connection and requires a provider that can run again.
 
 Use persistent storage on Fabric (`json_dir` is single-writer) or a durable Orleans
 provider. Install the same packages and routes on every replica. API mode and in-memory

@@ -108,44 +108,46 @@ public static class AzureStorageClientFactory
 
 public static class AzureStoragePersistence
 {
-    public static void Register()
+    public static void Register() => Register(RuntimeProviders.Global);
+
+    public static void Register(RuntimeProviders providers)
     {
-        MemoryBackendFactory.Register("azure_blob", (storeName, kind, binding, _, _) =>
+        providers.RegisterMemory("azure_blob", (storeName, kind, binding, _, _) =>
         {
             var serviceClient = AzureStorageClientFactory.CreateBlobServiceClient(binding.Options, "azure_blob");
             var container = binding.Options?.GetValueOrDefault("container") ?? SanitizeContainer($"autoorg-{storeName}");
             return new AzureBlobMemoryBackend(storeName, kind, serviceClient, container);
         });
 
-        MemoryBackendFactory.Register("azure_table", (storeName, kind, binding, _, _) =>
+        providers.RegisterMemory("azure_table", (storeName, kind, binding, _, _) =>
         {
             var serviceClient = AzureStorageClientFactory.CreateTableServiceClient(binding.Options, "azure_table");
             var table = binding.Options?.GetValueOrDefault("table") ?? SanitizeTable($"AutoOrgMem{storeName}");
             return new AzureTableMemoryBackend(storeName, kind, serviceClient, table);
         });
 
-        ActorStateStoreFactory.Register("azure_table", (binding, _) =>
+        providers.RegisterActor("azure_table", (binding, _) =>
         {
             var serviceClient = AzureStorageClientFactory.CreateTableServiceClient(binding.Options, "actors.azure_table");
             var table = binding.Options?.GetValueOrDefault("table") ?? "AutoOrgActors";
             return new AzureTableActorStateStore(serviceClient, table);
         });
 
-        ReminderStoreFactory.Register("azure_table", (binding, _) =>
+        providers.RegisterReminder("azure_table", (binding, _) =>
         {
             var serviceClient = AzureStorageClientFactory.CreateTableServiceClient(binding.Options, "reminders.azure_table");
             var table = binding.Options?.GetValueOrDefault("reminders_table") ?? "AutoOrgReminders";
             return new AzureTableReminderStore(serviceClient, table);
         });
 
-        InboxStoreFactory.Register("azure_table", (binding, _) =>
+        providers.RegisterInbox("azure_table", (binding, _) =>
         {
             var serviceClient = AzureStorageClientFactory.CreateTableServiceClient(binding.Options, "inbox.azure_table");
             var table = binding.Options?.GetValueOrDefault("inbox_table") ?? "AutoOrgInbox";
             return new DocumentInboxStore(new AzureTableInboxDocumentStore(serviceClient, table));
         });
 
-        AgentThreadStoreFactory.Register("azure_table", (binding, _) =>
+        providers.RegisterThread("azure_table", (binding, _) =>
         {
             var serviceClient = AzureStorageClientFactory.CreateTableServiceClient(binding.Options, "threads.azure_table");
             var table = binding.Options?.GetValueOrDefault("table") ?? "AutoOrgThreads";
@@ -153,7 +155,7 @@ public static class AzureStoragePersistence
             return new AzureTableAgentThreadStore(serviceClient, table, ttl);
         });
 
-        FileStoreFactory.Register("azure_blob", (binding, _) =>
+        providers.RegisterFile("azure_blob", (binding, _) =>
         {
             var serviceClient = AzureStorageClientFactory.CreateBlobServiceClient(binding.Options, "files.azure_blob");
             var container = binding.Options?.GetValueOrDefault("container") ?? "autoorg-files";

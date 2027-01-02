@@ -83,11 +83,14 @@ public static class ReminderStoreFactory
         => _registry[backendName] = factory;
 
     public static IReminderStore Create(ActorStoreBindingEntry? binding, string? baseDirectory, TimeProvider? timeProvider = null)
+        => Create(binding, baseDirectory, timeProvider, null);
+
+    public static IReminderStore Create(ActorStoreBindingEntry? binding, string? baseDirectory, TimeProvider? timeProvider, RuntimeProviders? plugins)
     {
         if (binding is null || string.Equals(binding.Backend, "in_memory", StringComparison.OrdinalIgnoreCase))
             return new InMemoryReminderStore(timeProvider);
 
-        if (_registry.TryGetValue(binding.Backend, out var customFactory))
+        if ((plugins?.Reminder.GetValueOrDefault(binding.Backend) ?? _registry.GetValueOrDefault(binding.Backend)) is { } customFactory)
             return customFactory(binding, baseDirectory);
 
         if (string.Equals(binding.Backend, "json_dir", StringComparison.OrdinalIgnoreCase))

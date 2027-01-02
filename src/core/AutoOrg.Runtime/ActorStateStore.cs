@@ -1544,9 +1544,12 @@ public static class ActorStateStoreFactory
     private static readonly ConcurrentDictionary<string, Func<ActorStoreBindingEntry, string?, IActorStateStore>> Registry = new(StringComparer.OrdinalIgnoreCase);
     public static void Register(string backendName, Func<ActorStoreBindingEntry, string?, IActorStateStore> factory) => Registry[backendName] = factory;
     public static IActorStateStore Create(ActorStoreBindingEntry? binding, string? baseDirectory)
+        => Create(binding, baseDirectory, null);
+
+    public static IActorStateStore Create(ActorStoreBindingEntry? binding, string? baseDirectory, RuntimeProviders? plugins)
     {
         if (binding is null || string.Equals(binding.Backend, "in_memory", StringComparison.OrdinalIgnoreCase)) return new InMemoryActorStateStore();
-        if (Registry.TryGetValue(binding.Backend, out var factory)) return factory(binding, baseDirectory);
+        if ((plugins?.Actor.GetValueOrDefault(binding.Backend) ?? Registry.GetValueOrDefault(binding.Backend)) is { } factory) return factory(binding, baseDirectory);
         if (string.Equals(binding.Backend, "json_dir", StringComparison.OrdinalIgnoreCase))
         {
             var path = string.IsNullOrWhiteSpace(binding.Path) ? "data/actors" : binding.Path;

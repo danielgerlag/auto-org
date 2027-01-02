@@ -18,6 +18,11 @@
   </PropertyGroup>
 
   <ItemGroup>
+    <ProjectReference Include="../AutoOrg.Plugin.Abstractions/AutoOrg.Plugin.Abstractions.csproj" />
+    <ProjectReference Include="../../messaging/AutoOrg.Messaging.Aws/AutoOrg.Messaging.Aws.csproj" />
+    <ProjectReference Include="../../messaging/AutoOrg.Messaging.AzureStorage/AutoOrg.Messaging.AzureStorage.csproj" />
+    <ProjectReference Include="../../messaging/AutoOrg.Messaging.Amqp/AutoOrg.Messaging.Amqp.csproj" />
+    <ProjectReference Include="../../messaging/AutoOrg.Messaging.Kafka/AutoOrg.Messaging.Kafka.csproj" />
     <InternalsVisibleTo Include="AutoOrg.Tests" />
   </ItemGroup>
 

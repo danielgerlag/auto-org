@@ -1,3 +1,6 @@
+using AutoOrg.Core;
+using AutoOrg.Runtime;
+using AutoOrg.Plugin.Abstractions;
 using System.IO.Compression;
 using System.Security.Cryptography;
 using System.Text.Json;
@@ -14,14 +17,17 @@ public sealed class PluginPackageTests : IDisposable
     public void Dispose() => _temp.Delete(true);
 
     private string Package(string id = "sample", int contract = 1, string entry = "AutoOrg.Tests.dll",
-        bool deps = true, string? extra = null)
+        bool deps = true, string? extra = null, string? export = null)
     {
         using (var zip = ZipFile.Open(Archive, ZipArchiveMode.Create))
         {
             using (var stream = zip.CreateEntry("plugin.json").Open())
                 JsonSerializer.Serialize(stream, new
                 {
-                    schemaVersion = 1, contractVersion = contract, id, version = "1.0.0", entryAssembly = entry
+                    schemaVersion = export is null ? 1 : 2,
+                    exports = export is null ? null : new[] { export },
+                    entryType = export is null ? null : typeof(CustomMemory).FullName,
+                    contractVersion = contract, id, version = "1.0.0", entryAssembly = entry
                 });
             zip.CreateEntryFromFile(typeof(PluginPackageTests).Assembly.Location, "AutoOrg.Tests.dll");
             if (deps)
@@ -31,6 +37,78 @@ public sealed class PluginPackageTests : IDisposable
             if (extra != null) zip.CreateEntry(extra);
         }
         return Convert.ToHexString(SHA256.HashData(File.ReadAllBytes(Archive)));
+    }
+
+    public sealed class CustomMemory : IAutoOrgPlugin
+    {
+        public void Register(ServerProviders providers)
+            => providers.RegisterMemory("sample_kv", (name, kind, _, _, _) => new InMemoryStoreBackend(name, kind));
+    }
+
+    [Fact]
+    public void MemoryIsScopedAndOnlyRequestedBinariesLoad()
+    {
+        var hash = Package(export: "memory:sample_kv");
+        PluginPackages.Install(Root, Archive, hash);
+        var binding = new MemoryBindingEntry("sample_kv");
+        var config = new OrgRuntimeConfig(new Dictionary<string, ModelTierBinding>(),
+            new Dictionary<string, DecisionTierBinding>());
+        var selected = config with { MemoryBindings = new Dictionary<string, MemoryBindingEntry> { ["board"] = binding } };
+        var plugins = ServerPlugins.Load(Root, selected);
+        Assert.Contains("memory:sample_kv", plugins.Exports);
+        var backend = MemoryBackendFactory.Create("board", MemoryKind.Kv, binding, Root, embedder: null, plugins: plugins);
+        Assert.IsType<InMemoryStoreBackend>(backend);
+        Assert.Throws<InvalidOperationException>(() => MemoryBackendFactory.Create("board", MemoryKind.Kv, binding, Root));
+        Assert.Contains("messaging:kafka", plugins.Exports);
+        Assert.Contains("memory:json_kv", plugins.Exports);
+        Assert.Contains("model:foundry", plugins.Exports);
+        Assert.Contains("actor:postgres", plugins.Exports);
+        Assert.Contains("sandbox:docker", plugins.Exports);
+        var writer = new StringWriter();
+        Assert.Equal(0, PluginCommands.Run(["verify", "--all", "--plugin-dir", Root], writer, writer));
+        Assert.Contains("Verified memory:sample_kv", writer.ToString());
+        File.Delete(Path.Combine(Root, "sample", "AutoOrg.Tests.deps.json"));
+        Assert.DoesNotContain("memory:sample_kv", ServerPlugins.Load(Root, config).Exports);
+        Assert.Throws<OrgBindingsValidationException>(() => ServerPlugins.Load(Root, selected));
+        Assert.Equal(1, PluginCommands.Run(["verify", "--all", "--plugin-dir", Root], writer, writer));
+    }
+
+    [Fact]
+    public void VerifyRejectsIncorrectDeclarations()
+    {
+        var hash = Package(export: "memory:incorrect");
+        PluginPackages.Install(Root, Archive, hash);
+        Assert.Contains("Unexpected plugin exports", Assert.Throws<OrgBindingsValidationException>(
+            () => ServerPlugins.Load(Root)).Message);
+    }
+
+    [Fact]
+    public void RegistryChecksDigestIdentityAndVersionBeforeCommit()
+    {
+        var hash = Package().ToLowerInvariant();
+        var calls = new List<string>();
+        void Run(string[] command)
+        {
+            calls.Add(command[^1]);
+            if (command[0] == "manifest")
+                File.WriteAllText(command[3], JsonSerializer.Serialize(new
+                {
+                    artifactType = PluginRegistry.Artifact,
+                    layers = new[] { new { mediaType = PluginRegistry.Layer, digest = $"sha256:{hash}", size = new FileInfo(Archive).Length } }
+                }));
+            else File.Copy(Archive, command[3]);
+        }
+        PluginManifest Pull(string id, string version, string pin)
+            => PluginRegistry.Pull(Root, "localhost:5000/acme", id, version, pin, Run);
+
+        Assert.Throws<InvalidDataException>(() => Pull("sample", "1.0.0", new string('0', 64)));
+        Assert.Single(calls);
+        Assert.Throws<InvalidDataException>(() => Pull("other", "1.0.0", hash));
+        Assert.Throws<InvalidDataException>(() => Pull("sample", "2.0.0", hash));
+        Assert.Empty(Directory.EnumerateFileSystemEntries(Root));
+        Assert.Equal("sample", Pull("sample", "1.0.0", hash).Id);
+        Assert.Equal("localhost:5000/acme/sample:1.0.0", calls[^2]);
+        Assert.Equal($"localhost:5000/acme/sample@sha256:{hash}", calls[^1]);
     }
 
     [Theory]

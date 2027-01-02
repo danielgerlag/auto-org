@@ -729,9 +729,12 @@ public static class AgentSandboxFactory
     }
 
     public static IAgentSandboxProvider Create(SandboxProviderContext ctx)
+        => Create(ctx, null);
+
+    public static IAgentSandboxProvider Create(SandboxProviderContext ctx, RuntimeProviders? plugins)
     {
         var backend = ctx.Binding.Backend.Trim().ToLowerInvariant();
-        if (_plugins.TryGetValue(backend, out var custom))
+        if ((plugins?.Sandbox.GetValueOrDefault(backend) ?? _plugins.GetValueOrDefault(backend)) is { } custom)
             return custom(ctx);
 
         return backend switch

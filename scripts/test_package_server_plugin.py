@@ -1,5 +1,6 @@
 import contextlib
 import io
+import json
 from pathlib import Path
 import tempfile
 import unittest
@@ -10,7 +11,7 @@ import package_server_plugin as pack
 
 
 class PluginPackagingTests(unittest.TestCase):
-    def package(self, output, assembly):
+    def package(self, output, assembly, *extra):
         def publish(command, check):
             root = Path(command[-1])
             native = root / "runtimes/linux-x64/native/lib.so"
@@ -19,7 +20,7 @@ class PluginPackagingTests(unittest.TestCase):
             (root / f"{assembly}.dll").touch()
             (root / f"{assembly}.deps.json").touch()
 
-        args = ["pack", "Provider.csproj", "--id", "sample", "--version", "1.2.3", "--output", output]
+        args = ["pack", "Provider.csproj", "--id", "sample", "--version", "1.2.3", "--output", output, *extra]
         with patch("sys.argv", args), patch.object(pack.subprocess, "run", publish):
             pack.main()
 
@@ -29,6 +30,26 @@ class PluginPackagingTests(unittest.TestCase):
                 with self.subTest(assembly=assembly), self.assertRaises(SystemExit):
                     self.package(output, assembly)
             self.assertEqual([], list(Path(output).iterdir()))
+
+    def test_memory_exports_and_binding_schema(self):
+        with tempfile.TemporaryDirectory() as output, contextlib.redirect_stdout(io.StringIO()):
+            schemas = Path(output) / "schemas.json"
+            schemas.write_text('{"memory:kv": {"type": "object"}}')
+            self.package(output, "Board", "--export", "memory:kv", "--entry-type", "Board.Plugin",
+                         "--schemas", str(schemas))
+            with zipfile.ZipFile(Path(output) / "aorg-plugin-sample-1.2.3.zip") as archive:
+                manifest = json.loads(archive.read("plugin.json"))
+                self.assertEqual(2, manifest["schemaVersion"])
+                self.assertEqual(["memory:kv"], manifest["exports"])
+                self.assertEqual("Board.Plugin", manifest["entryType"])
+                self.assertEqual({"memory:kv": {"type": "object"}}, manifest["schemas"])
+
+    def test_rejects_inconsistent_exports(self):
+        with tempfile.TemporaryDirectory() as output, contextlib.redirect_stderr(io.StringIO()):
+            for args in [("--export", "memory:kv"), ("--entry-type", "Board"),
+                         ("--export", "messaging:a", "--export", "messaging:a")]:
+                with self.assertRaises(SystemExit):
+                    self.package(output, "Board", *args)
 
     def test_preserves_native_asset_paths(self):
         with tempfile.TemporaryDirectory() as output, contextlib.redirect_stdout(io.StringIO()):

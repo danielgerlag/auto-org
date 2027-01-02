@@ -60,6 +60,7 @@ public sealed class MessagingHostTests : IDisposable
         public Func<BrokerMessage, CancellationToken, Task<AdmissionDisposition>> Admit { get; private set; } = null!;
         public List<(string Name, string Id)> Sends { get; } = [];
         public bool Fail { get; set; }
+        public int Starts { get; private set; }
         public Action? DuringSend { get; set; }
         public string? Journal { get; set; }
         private void Record(string action)
@@ -69,6 +70,7 @@ public sealed class MessagingHostTests : IDisposable
         public Task RunAsync(MessagingInput input, Func<BrokerMessage, CancellationToken, Task<AdmissionDisposition>> admit,
             CancellationToken cancellationToken)
         {
+            Starts++;
             if (input.Options.ContainsKey("fail")) throw new IOException("queue unavailable");
             Admit = admit;
             Record("started");
@@ -170,6 +172,26 @@ public sealed class MessagingHostTests : IDisposable
             stop.Cancel();
             await consumers;
         }
+    }
+
+    [Theory]
+    [InlineData("degraded", 1)]
+    [InlineData("restart", 2)]
+    public async Task ConsumerFailureIsIsolatedWhenConfigured(string policy, int expectedStarts)
+    {
+        var config = OrgRuntimeConfig.FromParsed(OrgBindingsLoader.Parse(
+            Toml.Replace("[inputs.source]", "[inputs.source]\nfail = true")), _bundle.Spec, _temp.FullName);
+        var factory = new Factory();
+        await using var host = await Open(config, factory);
+        host.FailurePolicies = AutoOrgServerOptions.ParseArgs(["--input-failure", $"source={policy}"]).InputFailures;
+        await using var engine = new OrgFabricEngine(host, _bundle, ProofPolicy.DevBfs, config, [], new AutoRespondRoleTaskHandler());
+        await using var inbox = new IngressInbox(engine, InboxStoreFactory.Create(config.ActorBinding, config.BaseDirectory),
+            null, ownsStore: true);
+        using var stop = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+        host.Warning += _ => { if (factory.Instance.Starts == expectedStarts) stop.Cancel(); };
+        await host.RunAsync(inbox, stop.Token);
+        Assert.Equal(expectedStarts, factory.Instance.Starts);
+        Assert.Equal(1, host.UnavailableInputs);
     }
 
     [Fact]
@@ -281,14 +303,14 @@ public sealed class MessagingHostTests : IDisposable
         string PathOf(string name) => Path.Combine(_temp.FullName, name);
         var root = PathOf("plugins");
         var plugin = Directory.CreateDirectory(Path.Combine(root, "fixture")).FullName;
-        Assert.Throws<OrgBindingsValidationException>(() => MessagingPlugins.Load(PathOf("missing")));
-        Assert.Throws<OrgBindingsValidationException>(() => MessagingPlugins.Load(root));
+        Assert.Throws<OrgBindingsValidationException>(() => ServerPlugins.Load(PathOf("missing")));
+        Assert.Throws<OrgBindingsValidationException>(() => ServerPlugins.Load(root));
         File.WriteAllText(Path.Combine(plugin, "plugin.json"), """
             {"schemaVersion":1,"contractVersion":1,"id":"fixture","version":"1.0.0","entryAssembly":"AutoOrg.Tests.dll"}
             """);
         foreach (var file in new[] { "AutoOrg.Tests.dll", "AutoOrg.Tests.deps.json", "AutoOrg.Core.dll" })
             File.Copy(Path.Combine(AppContext.BaseDirectory, file), Path.Combine(plugin, file));
-        var factory = MessagingPlugins.Load(root)["fixture"];
+        var factory = ServerPlugins.Load(root).Messaging["fixture"];
         Assert.NotSame(AssemblyLoadContext.Default, AssemblyLoadContext.GetLoadContext(factory.GetType().Assembly));
         File.WriteAllText(PathOf("bundle.json"), _bundle.ToManifestJson());
         var journal = PathOf("journal");

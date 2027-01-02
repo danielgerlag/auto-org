@@ -278,20 +278,21 @@ public sealed class OrgFabricEngine : IOrgIngressEngine, IOutboxStatsSource, IAs
             embedder = driver.TryCreateEmbedder();
             if (embedder is not null) break;
         }
-        Memory = new ScopedMemoryBroker(spec, config.MemoryBindings, config.BaseDirectory, embedder);
-        Threads = threadStore ?? AgentThreadStoreFactory.Create(config.ThreadBinding, config.BaseDirectory);
-        ActorStore = actorStateStore ?? ActorStateStoreFactory.Create(config.ActorBinding, config.BaseDirectory);
+        Memory = new ScopedMemoryBroker(spec, config.MemoryBindings, config.BaseDirectory, embedder, plugins: config.Plugins);
+        Threads = threadStore ?? AgentThreadStoreFactory.Create(config.ThreadBinding, config.BaseDirectory, plugins: config.Plugins);
+        ActorStore = actorStateStore ?? ActorStateStoreFactory.Create(config.ActorBinding, config.BaseDirectory, plugins: config.Plugins);
         if (messaging is { Bindings.Outputs.Count: > 0 }
             && !ActorStore.Capabilities.Split([' ', ';'], 2)[0].Equals("durable", StringComparison.OrdinalIgnoreCase))
             throw new OrgBindingsValidationException("Messaging outputs require persistent actor storage.");
         _instances = new ActorInstances(ActorStore, initial);
-        _files = new CorrelationFiles(fileStore ?? FileStoreFactory.Create(config.FileBinding, config.BaseDirectory), spec.Name, config.PinAgentCorrelationKeys);
+        _files = new CorrelationFiles(fileStore ?? FileStoreFactory.Create(config.FileBinding, config.BaseDirectory, plugins: config.Plugins), spec.Name, config.PinAgentCorrelationKeys);
         Sandboxes = AgentSandboxManager.TryCreate(
             config.SandboxBinding,
             config.BaseDirectory,
             Threads,
             Files,
             hostNodeId: null,
+            plugins: config.Plugins,
             orgScope: spec.Name,
             resolveTurnLockAgent: name => Current.Spec.Agents.FirstOrDefault(candidate => candidate.Name == name) is { } agent
                 && string.IsNullOrWhiteSpace(agent.ThreadByField) ? $"__agent_processed__:{name}" : name,
@@ -318,7 +319,7 @@ public sealed class OrgFabricEngine : IOrgIngressEngine, IOutboxStatsSource, IAs
                     sandboxAware.AttachSandboxManager(Sandboxes, config);
         }
         _ownsReminderStore = reminderStore is null;
-        Reminders = reminderStore ?? ReminderStoreFactory.Create(config.ActorBinding, config.BaseDirectory, TimeProvider);
+        Reminders = reminderStore ?? ReminderStoreFactory.Create(config.ActorBinding, config.BaseDirectory, TimeProvider, plugins: config.Plugins);
         Timers = new ActorTimerScheduler(DispatchTimerFireAsync, TimeProvider);
         if (!string.IsNullOrWhiteSpace(config.TelemetryBinding?.ReplayLogPath))
         {

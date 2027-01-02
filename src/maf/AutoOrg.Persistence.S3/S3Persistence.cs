@@ -9,9 +9,11 @@ namespace AutoOrg.Persistence.S3;
 
 public static class S3Persistence
 {
-    public static void Register()
+    public static void Register() => Register(RuntimeProviders.Global);
+
+    public static void Register(RuntimeProviders providers)
     {
-        FileStoreFactory.Register("s3", (binding, _) =>
+        providers.RegisterFile("s3", (binding, _) =>
         {
             var opts = binding.Options;
             var bucket = FileStoreFactory.RequireOption(binding, "bucket");

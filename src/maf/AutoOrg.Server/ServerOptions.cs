@@ -30,6 +30,7 @@ public sealed record AutoOrgServerOptions
     public string? SpecPath { get; init; } = Environment.GetEnvironmentVariable("AORG_SPEC");
     public string? BundlePath { get; init; } = Environment.GetEnvironmentVariable("AORG_BUNDLE");
     public string? BindingsPath { get; init; } = Environment.GetEnvironmentVariable("AORG_BINDINGS");
+    public Dictionary<string, InputFailurePolicy> InputFailures { get; } = new(StringComparer.Ordinal);
     public string? PluginDirectory { get; init; } = Environment.GetEnvironmentVariable("AORG_PLUGIN_DIR");
     public ProofPolicy? ProofPolicyOverride { get; init; }
 
@@ -225,6 +226,18 @@ public sealed record AutoOrgServerOptions
                 case "--bindings":
                     opts = opts with { BindingsPath = NextVal() };
                     break;
+                case "--input-failure":
+                    var rule = NextVal().Split('=', 2);
+                    if (rule.Length != 2 || string.IsNullOrWhiteSpace(rule[0]))
+                        throw new ArgumentException("Expected --input-failure <input>=<policy>.");
+                    opts.InputFailures.Add(rule[0], rule[1] switch
+                    {
+                        "fail-fast" => InputFailurePolicy.FailFast,
+                        "degraded" => InputFailurePolicy.Degraded,
+                        "restart" => InputFailurePolicy.Restart,
+                        _ => throw new ArgumentException("Expected fail-fast, degraded or restart.")
+                    });
+                    break;
                 case "--plugin-dir":
                     opts = opts with { PluginDirectory = NextVal() };
                     break;
@@ -408,7 +421,8 @@ public sealed record AutoOrgServerOptions
           --spec <path.aorg>                    Parse, verify (BFS), and run a .aorg source file (appliance mode)
           --bundle <path.orgir.json>            Load a sealed proof-carrying OrgBundle (appliance mode)
           --bindings <path.toml>                Declarative TOML bindings ([actors], [memories.*], [tools.*], [externs.*], [server])
-          --plugin-dir <dir>                    Load trusted messaging plugins (appliance only; env AORG_PLUGIN_DIR)
+          --input-failure <input>=<policy>      fail-fast (default), degraded or restart
+          --plugin-dir <dir>                    Load trusted provider plugins (appliance only; env AORG_PLUGIN_DIR)
           --registry-dir <dir>                  File-backed multi-org registry directory (api mode)
           --registry-postgres <conn>            PostgreSQL multi-org registry with LISTEN/NOTIFY fan-out (api mode)
           --proof-policy dev|production|strict  Bundle proof policy (default: dev for --spec, production for --bundle)

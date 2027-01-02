@@ -249,6 +249,7 @@ jobs:
             src/maf/AutoOrg.Sandbox.Kubernetes/AutoOrg.Sandbox.Kubernetes.csproj \
             src/maf/AutoOrg.Telemetry.Otlp/AutoOrg.Telemetry.Otlp.csproj \
             src/core/AutoOrg.Cli/AutoOrg.Cli.csproj \
+            src/maf/AutoOrg.Plugin.Abstractions/AutoOrg.Plugin.Abstractions.csproj \
             src/maf/AutoOrg.Server/AutoOrg.Server.csproj; do
             dotnet pack "$proj" -c Release -o dist-nuget
           done

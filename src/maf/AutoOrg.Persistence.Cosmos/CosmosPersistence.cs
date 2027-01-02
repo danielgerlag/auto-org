@@ -15,21 +15,23 @@ public static class CosmosPersistence
 {
     private readonly record struct ClientCacheKey(string Mode, string Target, string ManagedIdentityClientId, bool Insecure);
     private static readonly ConcurrentDictionary<ClientCacheKey, CosmosClient> ClientCache = new();
-    public static void Register()
+    public static void Register() => Register(RuntimeProviders.Global);
+
+    public static void Register(RuntimeProviders providers)
     {
-        MemoryBackendFactory.Register("cosmos_kv", (storeName, kind, binding, _, _) =>
+        providers.RegisterMemory("cosmos_kv", (storeName, kind, binding, _, _) =>
         {
             var (client, db, container, usesEntraId) = BuildClient(binding.Options, "autoorg-memories");
             return new CosmosKvMemoryBackend(storeName, kind, client, db, container, ensureCreated: !usesEntraId);
         });
 
-        ActorStateStoreFactory.Register("cosmos", (binding, _) =>
+        providers.RegisterActor("cosmos", (binding, _) =>
         {
             var (client, db, container, usesEntraId) = BuildClient(binding.Options, "autoorg-actors");
             return new CosmosActorStateStore(client, db, container, ensureCreated: !usesEntraId);
         });
 
-        ReminderStoreFactory.Register("cosmos", (binding, _) =>
+        providers.RegisterReminder("cosmos", (binding, _) =>
         {
             var remOpts = binding.Options is not null
                 ? new Dictionary<string, string>(binding.Options, StringComparer.OrdinalIgnoreCase)
@@ -42,14 +44,14 @@ public static class CosmosPersistence
             return new CosmosReminderStore(client, db, container, ensureCreated: !usesEntraId);
         });
 
-        AgentThreadStoreFactory.Register("cosmos", (binding, _) =>
+        providers.RegisterThread("cosmos", (binding, _) =>
         {
             var (client, db, container, usesEntraId) = BuildClient(binding.Options, "autoorg-threads");
             var ttl = binding.TtlHours is { } h ? TimeSpan.FromHours(h) : (TimeSpan?)null;
             return new CosmosAgentThreadStore(client, db, container, ttl, ensureCreated: !usesEntraId);
         });
 
-        InboxStoreFactory.Register("cosmos", (binding, _) =>
+        providers.RegisterInbox("cosmos", (binding, _) =>
         {
             var inboxOpts = binding.Options is not null
                 ? new Dictionary<string, string>(binding.Options, StringComparer.OrdinalIgnoreCase)

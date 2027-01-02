@@ -1,0 +1,12 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <TargetFramework>net10.0</TargetFramework>
+    <!-- This library is a plugin, so omit the model drivers injected into example hosts. -->
+    <ImportDirectoryBuildTargets>false</ImportDirectoryBuildTargets>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+  </PropertyGroup>
+  <ItemGroup>
+    <ProjectReference Include="../../src/maf/AutoOrg.Plugin.Abstractions/AutoOrg.Plugin.Abstractions.csproj" />
+  </ItemGroup>
+</Project>

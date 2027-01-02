@@ -50,6 +50,13 @@ def main():
                 if not bad.returncode or "SHA-256 mismatch" not in bad.stderr or any(root.iterdir()):
                     raise RuntimeError("A bad checksum must fail without installing anything")
             print(plugin("install", archive, "--sha256", digest).stdout.strip())
+        # Published installers may predate verify. CI artifacts must always exercise it.
+        if args.artifacts is not None or "verify --all" in subprocess.check_output(
+                [args.server, "plugin", "--help"], text=True, env=env):
+            verified = plugin("verify", "--all").stdout.splitlines()
+            for provider in providers:
+                if f"Verified messaging:{provider} ({provider})" not in verified:
+                    raise RuntimeError(f"Missing messaging export: {provider}")
         listed = plugin("list").stdout.splitlines()
         if sorted(line.split("\t")[:2] for line in listed) != [[name, version] for name in providers]:
             raise RuntimeError(f"Unexpected installed plugins: {listed}")

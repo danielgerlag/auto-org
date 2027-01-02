@@ -43,6 +43,7 @@
     <Project Path="src/maf/AutoOrg.Sandbox.Docker/AutoOrg.Sandbox.Docker.csproj" />
     <Project Path="src/maf/AutoOrg.Sandbox.E2B/AutoOrg.Sandbox.E2B.csproj" />
     <Project Path="src/maf/AutoOrg.Sandbox.Kubernetes/AutoOrg.Sandbox.Kubernetes.csproj" />
+    <Project Path="src/maf/AutoOrg.Plugin.Abstractions/AutoOrg.Plugin.Abstractions.csproj" />
     <Project Path="src/maf/AutoOrg.Server/AutoOrg.Server.csproj" />
     <Project Path="src/maf/AutoOrg.Telemetry.Otlp/AutoOrg.Telemetry.Otlp.csproj" />
   </Folder>

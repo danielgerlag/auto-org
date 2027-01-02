@@ -132,7 +132,7 @@ Python 3.9+ and the .NET 10 SDK. Replace `Parcel/Parcel.csproj` with your
 project path:
 
 ```sh
-python3 scripts/package_server_plugin.py Parcel/Parcel.csproj --id parcel --version 1.0.0 --output dist-release
+python3 scripts/package_server_plugin.py Parcel/Parcel.csproj --id parcel --export messaging:parcel --version 1.0.0 --output dist-release
 ```
 
 The script creates `dist-release/aorg-plugin-parcel-1.0.0.zip` and prints
@@ -143,11 +143,11 @@ on the server. Copying the DLL alone leaves out the manifest and dependencies.
 The ZIP contains `plugin.json` at its root. For an assembly named `Parcel`:
 
 ```json
-{"schemaVersion":1,"contractVersion":1,"id":"parcel","version":"1.0.0","entryAssembly":"Parcel.dll"}
+{"schemaVersion":2,"exports":["messaging:parcel"],"contractVersion":1,"id":"parcel","version":"1.0.0","entryAssembly":"Parcel.dll"}
 ```
 
 Use 1 to 64 lowercase letters, digits, or hyphens for the ID. Start with a
-letter or digit. The server accepts manifest schema 1 and messaging contract 1.
+letter or digit. The server accepts manifest schemas 1 and 2 with contract 1.
 Each plugin has a separate .NET load context but shares the host's `AutoOrg.Core`.
 
 Keep the portable publish output together: the entry DLL, its `.deps.json`,

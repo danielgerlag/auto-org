@@ -1,0 +1,11 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <TargetFramework>net10.0</TargetFramework>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Description>Registration contracts for trusted AutoOrg appliance plugins.</Description>
+  </PropertyGroup>
+  <ItemGroup>
+    <ProjectReference Include="../AutoOrg.Runtime.Maf/AutoOrg.Runtime.Maf.csproj" />
+  </ItemGroup>
+</Project>

@@ -74,6 +74,11 @@ public sealed class OrgModelDriverFactoryAttribute(Type factoryType) : Attribute
     public Type FactoryType { get; } = factoryType;
 }
 
+public interface IModelProviderSource
+{
+    IEnumerable<IOrgModelDriverFactory> Models { get; }
+}
+
 public static class OrgModelDriverRegistry
 {
     private const string ProviderAssemblyPattern = "AutoOrg.Runtime.*.dll";
@@ -96,6 +101,8 @@ public static class OrgModelDriverRegistry
     /// </summary>
     public static IReadOnlyList<IOrgModelDriver> CreateAll(OrgRuntimeConfig config)
     {
+        if (config.Plugins is IModelProviderSource plugins)
+            return plugins.Models.Select(f => f.Create(config)).ToArray();
         lock (Gate)
         {
             if (Factories.Count == 0)

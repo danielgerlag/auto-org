@@ -13,32 +13,34 @@ namespace AutoOrg.Persistence.Postgres;
 
 public static class PostgresPersistence
 {
-    public static void Register()
+    public static void Register() => Register(RuntimeProviders.Global);
+
+    public static void Register(RuntimeProviders providers)
     {
         // Stores are found by name alone, so organizations that share a database need a `scope`.
         static string Scoped(string storeName, MemoryBindingEntry binding) => binding.Options?.GetValueOrDefault("scope") is { Length: > 0 } scope ? $"{scope}::{storeName}" : storeName;
-        MemoryBackendFactory.Register("postgres_kv", (storeName, kind, binding, _, _) =>
+        providers.RegisterMemory("postgres_kv", (storeName, kind, binding, _, _) =>
             new PostgresKvMemoryBackend(Scoped(storeName, binding), kind, PostgresConnectionSource.ForBinding(binding.Options, "postgres_kv")));
 
-        MemoryBackendFactory.Register("postgres_log", (storeName, _, binding, _, _) =>
+        providers.RegisterMemory("postgres_log", (storeName, _, binding, _, _) =>
             new PostgresHashLogMemoryBackend(Scoped(storeName, binding), PostgresConnectionSource.ForBinding(binding.Options, "postgres_log")));
 
-        MemoryBackendFactory.Register("postgres_pgvector", (storeName, _, binding, _, embedder) =>
+        providers.RegisterMemory("postgres_pgvector", (storeName, _, binding, _, embedder) =>
         {
             var dims = binding.Options is not null && binding.Options.TryGetValue("dimensions", out var ds) && int.TryParse(ds, out var d) ? d : 1536;
             return new PostgresPgVectorMemoryBackend(Scoped(storeName, binding), PostgresConnectionSource.ForBinding(binding.Options, "postgres_pgvector"), embedder, binding.Deployment, dims);
         });
 
-        ActorStateStoreFactory.Register("postgres", (binding, _) =>
+        providers.RegisterActor("postgres", (binding, _) =>
             new PostgresActorStateStore(PostgresConnectionSource.ForBinding(binding.Options, "actors.postgres")));
 
-        ReminderStoreFactory.Register("postgres", (binding, _) =>
+        providers.RegisterReminder("postgres", (binding, _) =>
             new PostgresReminderStore(PostgresConnectionSource.ForBinding(binding.Options, "reminders.postgres")));
 
-        InboxStoreFactory.Register("postgres", (binding, _) =>
+        providers.RegisterInbox("postgres", (binding, _) =>
             new PostgresInboxStore(PostgresConnectionSource.ForBinding(binding.Options, "inbox.postgres")));
 
-        AgentThreadStoreFactory.Register("postgres", (binding, _) =>
+        providers.RegisterThread("postgres", (binding, _) =>
         {
             var ttl = binding.TtlHours is { } h ? TimeSpan.FromHours(h) : (TimeSpan?)null;
             return new PostgresAgentThreadStore(PostgresConnectionSource.ForBinding(binding.Options, "threads.postgres"), ttl);

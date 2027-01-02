@@ -2,7 +2,7 @@
 set -euo pipefail
 
 package() {
-  python3 scripts/package_server_plugin.py "src/messaging/$1/$1.csproj" --id "$2" --version "$3"
+  python3 scripts/package_server_plugin.py "src/messaging/$1/$1.csproj" --id "$2" --export "messaging:$2" --version "$3"
 }
 
 package AutoOrg.Messaging.Amqp amqp "$1"

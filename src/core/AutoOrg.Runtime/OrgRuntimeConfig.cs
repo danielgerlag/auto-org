@@ -52,6 +52,8 @@ public sealed record OrgRuntimeConfig(
     IReadOnlyDictionary<string, AgentSandboxBindingEntry>? AgentSandboxBindings = null,
     McpServerBindingEntry? McpServerBinding = null)
 {
+    [System.Text.Json.Serialization.JsonIgnore]
+    public RuntimeProviders? Plugins { get; init; }
     public MessagingBindings? Messaging { get; init; }
 
     /// <summary>
