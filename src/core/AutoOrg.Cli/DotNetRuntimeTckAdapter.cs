@@ -58,7 +58,7 @@ public partial class DotNetRuntimeTckAdapter : IRuntimeTckAdapter
                 {
                     ["runtime"] = "dotnet-maf-runtime/10.0",
                     ["protocolVersion"] = RuntimeCertificationHarness.ProtocolVersion,
-                    ["capabilities"] = new JsonArray("bundle", "kernel", "hot_swap", "crash_recovery", "memory", "bindings", "crypto", "shadow", "topology", "budget", "migration", "actor_features", "ingress_inbox", "internal_delivery", "sandboxes", "runtime_events", "run_scenario")
+                    ["capabilities"] = new JsonArray("bundle", "kernel", "hot_swap", "crash_recovery", "memory", "bindings", "crypto", "shadow", "topology", "budget", "migration", "actor_features", "ingress_inbox", "internal_delivery", "sandboxes", "runtime_events", "run_scenario", "run_model")
                 }),
                 "verify_bundle" => HandleVerifyBundle(p),
                 "step_turn" => HandleStepTurn(p),
@@ -81,6 +81,7 @@ public partial class DotNetRuntimeTckAdapter : IRuntimeTckAdapter
                 "inbox_status" => await HandleInboxStatusAsync(p, ct).ConfigureAwait(false),
                 "internal_delivery_test" => await HandleInternalDeliveryTestAsync(p, ct).ConfigureAwait(false),
                 "runtime_events_test" => await HandleRuntimeEventsTestAsync(p, ct).ConfigureAwait(false),
+                "run_model" => await RunModelAsync(p, ct).ConfigureAwait(false),
                 "run_scenario" => await new Scenario(p).RunAsync(ct).ConfigureAwait(false),
                 "workspace_lock_test" => await HandleWorkspaceLockTestAsync(p, ct).ConfigureAwait(false),
                 "workspace_binding_test" => await HandleWorkspaceBindingTestAsync(p).ConfigureAwait(false),

@@ -204,6 +204,15 @@ jobs:
           dotnet build AutoOrg.slnx -c Release
           dotnet test AutoOrg.slnx -c Release --no-build --verbosity normal --filter "Category!=OrleansCertification&Category!=CertificationFault"
 
+      - name: Check TLC histories and live runtime conformance
+        run: |
+          python scripts/export_certify_models.py --check
+          export PATH="$PWD/src/maf/AutoOrg.Server/bin/Release/net10.0:$PATH"
+          for model in ordered-tool-delivery reentrant-upgrade; do
+            dotnet run --no-build -c Release --project src/core/AutoOrg.Cli -- certify --builtin dotnet --model "$model"
+            dotnet run --no-build -c Release --project src/core/AutoOrg.Cli -- certify --builtin orleans --model "$model"
+          done
+
       - name: Require certify to detect injected engine and protocol faults
         run: |
           python -m venv src/langgraph/.venv
@@ -402,6 +411,9 @@ jobs:
           # Exercise TCK 14.6 with an explicit proxy and loopback excluded from ambient proxies.
           NO_PROXY=127.0.0.1,localhost no_proxy=127.0.0.1,localhost \
             dotnet run --no-build --project src/core/AutoOrg.Cli -- certify --adapter "python -m autoorg.tck_adapter"
+          for model in ordered-tool-delivery reentrant-upgrade; do
+            dotnet run --no-build --project src/core/AutoOrg.Cli -- certify --adapter "python -m autoorg.tck_adapter" --model "$model"
+          done
           for seed in 42 2 2027; do
             dotnet run --no-build --project src/core/AutoOrg.Cli -- certify --compare --builtin dotnet --adapter "python -m autoorg.tck_adapter" --seed "$seed" --count 128
           done

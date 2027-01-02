@@ -60,6 +60,32 @@ class OrleansSourceFaults(unittest.TestCase):
         finally:
             path.write_text(source, encoding="utf-8")
 
+    def test_model_detects_overtaking_and_replays(self):
+        path = self.root / "src" / GRAIN
+        source = path.read_text(encoding="utf-8")
+        guard = "var toolsHeld = storage.State.HeldToolItemId is not null;"
+        self.assertEqual(source.count(guard), 1)
+        server = self.root / "src/maf/AutoOrg.Server/bin/Release/net10.0"
+        cli = self.root / "src/core/AutoOrg.Cli/bin/Release/net10.0/aorg.dll"
+
+        def violation(*args):
+            run = subprocess.run(["dotnet", cli, "certify", "--builtin", "orleans", "--json", *args],
+                                 cwd=self.root, text=True, stdout=subprocess.PIPE, timeout=100,
+                                 env={**os.environ, "PATH": str(server) + os.pathsep + os.environ["PATH"]})
+            report = json.loads(run.stdout)
+            self.assertEqual(run.returncode, 1, run.stdout)
+            self.assertEqual(report["status"], "violation", run.stdout)
+            self.assertIn("expected held, observed B", report["error"])
+            return report["counterexample"]
+
+        try:
+            path.write_text(source.replace(guard, "var toolsHeld = false;"), encoding="utf-8")
+            self.build("src/maf/AutoOrg.Server")
+            replay = violation("--model", "ordered-tool-delivery")
+            violation("--replay", replay)
+        finally:
+            path.write_text(source, encoding="utf-8")
+
     def test_no_hop_limit(self):
         failures = self.mutate("core/AutoOrg.Runtime/InternalDeliveryController.cs",
                                "nextHopCount <= Binding.MaxHops", "nextHopCount <= int.MaxValue",

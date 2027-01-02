@@ -334,6 +334,39 @@ aorg certify --adapter "python -m autoorg_adk.tck_adapter" --suite 2
 aorg certify --adapter "node dist/tck-adapter.js" --json
 ```
 
+### Checking live executions against TLA+ models
+
+```bash
+aorg certify --builtin dotnet --model ordered-tool-delivery
+aorg certify --builtin orleans --model reentrant-upgrade --json
+aorg certify --adapter "python -m autoorg.tck_adapter" --model reentrant-upgrade
+aorg certify --builtin orleans --replay /path/to/counterexample.json
+```
+
+Use either model with any of these three targets. Orleans needs the matching `aorg-server` beside the CLI or on PATH. LangGraph uses SQLite. Each history starts with fresh storage. The CLI checks the sequence of observations at controlled barriers and the identity of each tool attempt against a finite model. The host can take internal steps between barriers. Only the external tool is scripted.
+
+| Model | Required histories | What the CLI checks |
+|---|---:|---|
+| `ordered-tool-delivery` | 8 | Fail A before application or lose its acknowledgement after application. Commit B on the same key. Optionally reopen storage or reactivate the grain. Retry A or release the hold. B must wait until retry succeeds or the operator intervenes. Retries keep the same operation ID and B has a distinct ID. |
+| `reentrant-upgrade` | 2 | Suspend Work on a read-only tool. Start an upgrade during suspension or after Work commits. Rename amount to total. Check the committed value 12 and a single processed Work ID before and after redelivery. |
+
+For ordering, the fake destination deduplicates by operation ID. The operator action discards A in standalone stores and releases its hold in Orleans. Later manual requeue after release is outside this profile. Recovery exercises a retained store or grain reactivation, without simulating a process crash. The check covers these finite schedules on one key. It establishes neither general liveness nor correctness for every interleaving.
+
+Use `--depth N` to bound input actions per history (default 5). Larger values cannot extend the embedded model. A cutoff that excludes required histories returns `incomplete`. Use `--timeout-ms N` for the adapter operation deadline (default 60000). Use `--json` to capture the model digest, total TLC state count across both profiles, required and completed histories and actual observations. Exit 0 means `bounded-pass` for the selected histories. A replay checks just one history. All model results leave `certified` false. Exit 1 means `violation`, `incomplete` or `harness-error`. Exit 2 indicates usage errors and 130 indicates cancellation.
+
+The CLI tries the shortest histories first and reports the first divergent event. On violation it writes a temporary counterexample file. Copy it to retain it. Replay takes the target from the command line, validates the model digest and matches the input schedule to the embedded oracle. It ignores expectations in the file.
+
+#### Generating the histories
+
+The CLI works offline. CI uses TLC to explore `specs/tla/certify/RuntimeCompliance.tla` and verify the embedded histories. Each reachable state includes its input and observation history, preserving paths with identical final business state. The model allows termination when a history finishes. The exporter checks coverage of all prefixes and requires TLC to detect mutants for overtaking, stale migration and duplicate processing. Run `python scripts/export_certify_models.py` to regenerate the artifact or append `--check` to verify it. Set `TLA2TOOLS_JAR` or install TLC at `~/.aorg/tools/tla2tools.jar`.
+
+#### Implementing the model adapter
+
+Advertise `run_model` in `hello.capabilities` for an external adapter that supports the profiles. Each request includes `protocol` equal to `3.0`, `model`, `actions` in order, a manifest object `bundle` and, for upgrades, `nextBundle`. Return string arrays `events` and `ids`. The CLI supplies no expected events. The built-in probes share the same actor sources.
+
+* For `park` or `lose`, submit Changed with label and envelope ID A and fail the first write permanently before or after recording it. For `queue`, submit B. For `recover`, reopen and recover. For `retry` or `release`, intervene on A and drain. Append each actual label on invocation and its operation ID to the parallel ID list. Append `held` or `clear` after each action according to the observed hold.
+* For `init`, `suspend`, `migrate`, `resume` and `replay`, use Desk on key K, messages Init and Work and their names as IDs. Report the field and value at initialization, `suspended` at tool entry and `pending` when migration waits. At completed barriers report the actual field, value and processed Work ID count, for example `total=12:1`. Report premature completion as `early`. The ID list is empty for this model.
+
 ### Comparing generated workflows
 
 ```bash
@@ -485,7 +518,7 @@ The component checks have narrower scope. `verify_bundle` checks the loader, `st
 
 Some operations return a **successful protocol response** describing a domain outcome instead. `step_turn` requires `outcome: "acl_denied"` for sender denial or `outcome: "contract_violation"` with `errorCode: "ENSURES_VIOLATION"` for the failed postcondition. `sandbox_op` requires `result.ok: false` with `result.errorCode` equal to `NOT_FOUND` for another workspace's file, `PATH_JAIL_VIOLATION` for an escape or `READ_ONLY_VIOLATION` for a write to a read-only seed. These are not interchangeable with top-level errors.
 
-The 30 protocol operations include the `aorg certify` probes and the optional `run_scenario` operation:
+The 31 protocol operations include the `aorg certify` probes and the optional `run_scenario` and `run_model` operations:
 
 | Operation | Suite(s) | Request `params` and required `result` fields |
 | :--- | :---: | :--- |
@@ -523,6 +556,7 @@ The 30 protocol operations include the `aorg certify` probes and the optional `r
 | `sandbox_snapshot` | 14 | Params: `{bindingsPath, agentName, threadKey}`. Archive the sandbox workspace to `[files]` and update its lease in `[threads]`. Result: `{snapshotId, archiveFileId}`. |
 | `sandbox_proxy_check` | 14 | Params: `{bindingsPath, agentName, threadKey, targetUrl, secretEnvName, secretValue}`. Set the test variable on the host and run a command inside the sandbox that exits 0 if the variable is absent or empty, 1 if present. Do not print environment values. Route an HTTP request to `targetUrl` through the host egress proxy. Result: `{statusCode, envExitCode}`. |
 | `sandbox_destroy` | 14 | Params: `{bindingsPath, agentName, threadKey, purge?}`. Destroy the sandbox workspace (and remove its lease/archive when `purge` is `true`). Result: `{destroyed}`. |
+| `run_model` | optional | Execute a fresh model history and return observed events and operation IDs as described under Implementing the model adapter. |
 | `run_scenario` | optional | One offline engine run with ordered observations and per-step snapshots; see below. |
 
 ### `run_scenario`: offline runtime evidence

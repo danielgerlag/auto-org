@@ -45,6 +45,7 @@ internal partial class OrleansCertificationAdapter : IRuntimeTckAdapter
         {
             object result = op switch
             {
+                "run_model" => await RunModelAsync(parameters, ct),
                 "recovery" => await RecoveryAsync(ct),
                 "upgrade" => await UpgradeAsync(ct),
                 "policy" => await PolicyAsync(ct),
@@ -130,7 +131,7 @@ internal partial class OrleansCertificationAdapter : IRuntimeTckAdapter
 
     private async Task<Silo> StartAsync(OrgBundle bundle, CancellationToken ct, OrgRuntimeConfig? config = null,
         IOrgToolAdapter[]? tools = null, IGrainStorage? storage = null, ProofPolicy policy = ProofPolicy.UnsafeUnverified,
-        ProofTrustOptions? trust = null, TimeProvider? time = null)
+        ProofTrustOptions? trust = null, TimeProvider? time = null, IIncomingGrainCallFilter? filter = null)
     {
         config = Bindings(config ?? Defaults);
         trust ??= ProofTrustOptions.None;
@@ -148,6 +149,7 @@ internal partial class OrleansCertificationAdapter : IRuntimeTckAdapter
                 .UseOrleans(silo => silo.UseLocalhostClustering(siloPort: port, gatewayPort: 0).UseInMemoryReminderService())
                 .ConfigureServices(services =>
                 {
+                    if (filter is not null) services.AddSingleton<IIncomingGrainCallFilter>(filter);
                     services.AddKeyedSingleton("AutoOrgStore", storage ?? Storage());
                     services.AddOrgActorGrains(settings);
                     services.AddSingleton<IOrleansEffectHost>(sp => new DeclarativeOrleansEffectHost(engine, sp.GetRequiredService<IGrainFactory>()));
