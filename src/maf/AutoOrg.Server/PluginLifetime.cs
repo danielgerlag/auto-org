@@ -19,7 +19,9 @@ internal sealed class PluginLifetime : IAsyncDisposable
         }
     }
 
-    public async ValueTask DisposeAsync()
+    public ValueTask DisposeAsync() => StopAsync();
+
+    internal async ValueTask StopAsync()
     {
         List<Exception>? failures = null;
         using var limit = new CancellationTokenSource(TimeSpan.FromSeconds(5));

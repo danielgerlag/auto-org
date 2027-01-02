@@ -7,11 +7,12 @@ namespace AutoOrg.Tests;
 
 public sealed class PluginLifetimeTests
 {
-    private sealed class Resource(List<string> events, string name, bool failStart = false, bool failStop = false) : IPluginLifecycle
+    private sealed class Resource(List<string> events, string name, bool failStart = false, bool failStop = false, bool timeout = false) : IPluginLifecycle
     {
         public ValueTask StartAsync(CancellationToken cancellationToken)
         {
             events.Add("start " + name);
+            if (timeout) throw new TimeoutException("plugin not ready");
             if (failStart) throw new InvalidOperationException("failed start");
             return ValueTask.CompletedTask;
         }
@@ -28,6 +29,35 @@ public sealed class PluginLifetimeTests
     {
         Mode = "api", BindHost = "127.0.0.1", ClusterMode = "none", ConfigurePlugins = configure
     };
+
+    [Fact]
+    public async Task HostedRetryStopsPartialResourcesBeforeReadingFreshOptions()
+    {
+        var events = new List<string>();
+        var attempts = 0;
+        HostedOptions Read()
+        {
+            events.Add($"read {++attempts}");
+            var plugins = new ServerProviders();
+            plugins.RegisterLifecycle(new Resource(events, "pool"));
+            plugins.RegisterLifecycle(new Resource(events, "worker", timeout: attempts == 1, failStart: attempts > 1));
+            return new HostedOptions
+            {
+                Plugins = plugins, Policy = HostedPluginPolicy.Create(plugins, "none"),
+                Origin = "http://localhost", Postgres = new Dictionary<string, string>(),
+                Sealer = new SecretSealer([Convert.ToBase64String(new byte[32])]),
+                Issuer = "issuer", Audience = "audience", ClientId = "id", ClientSecret = "test"
+            };
+        }
+        await using (var lifetime = new PluginLifetime())
+        {
+            var error = await Assert.ThrowsAsync<InvalidOperationException>(() =>
+                HostedHost.OpenAsync(lifetime, Read, TimeSpan.FromSeconds(30)));
+            Assert.Equal("failed start", error.Message);
+        }
+        Assert.Equal(["read 1", "start pool", "start worker", "stop worker", "stop pool",
+                      "read 2", "start pool", "start worker", "stop worker", "stop pool"], events);
+    }
 
     [Fact]
     public async Task HostsOwnSeparateResourcesAndStopInReverseOrder()

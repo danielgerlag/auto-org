@@ -37,7 +37,8 @@ public static class StartupRetry
         Func<ServerProviders?> plugins,
         Func<TimeSpan, CancellationToken, Task>? delay = null,
         Func<TimeSpan>? elapsed = null,
-        CancellationToken ct = default)
+        CancellationToken ct = default,
+        Func<ValueTask>? beforeRetry = null)
     {
         delay ??= Task.Delay;
         var clock = Stopwatch.StartNew();
@@ -51,6 +52,7 @@ public static class StartupRetry
             }
             catch (Exception ex) when (StoreErrorHttp.IsTransientStoreError(ex, out _, plugins()) && elapsed() + wait <= budget)
             {
+                if (beforeRetry is not null) await beforeRetry().ConfigureAwait(false);
                 log.WriteLine($"[aorg-server] startup attempt {attempt} failed: {Innermost(ex).Message} Retrying in {wait.TotalSeconds:0}s.");
                 await delay(wait, ct).ConfigureAwait(false);
                 wait = TimeSpan.FromSeconds(Math.Min(wait.TotalSeconds * 2, 15));
