@@ -470,6 +470,10 @@ The local `json_kv`, `artifact_dir`, and `foundry_embeddings` formats share atom
 
 ## Verifying persistence contracts
 
+The full provider job runs six PostgreSQL takeover cases in a disposable schema. Both MAF and LangGraph start as owner, die after commit, during an unacknowledged call or after a partial checkpoint, then restart with duplicate input after the peer recovers. A local receiver records every attempt and deduplicates applications by key. The partial case loses another response on the peer to check the original retry window.
+
+To reproduce just these cases, install the persistence dependencies below, set `AUTOORG_PERSISTENCE_POSTGRES` (Npgsql) and `AUTOORG_PERSISTENCE_POSTGRES_DSN` (psycopg) for the same disposable database and run `python scripts/verify_actor_takeover.py --report-dir /tmp/new-takeover-run`. Use a fresh directory. Match the writer and interruption point in the CI artifact under `actor-takeover/` to inspect the manifest, process logs, requests and canonical snapshots in `trace.jsonl`.
+
 Run the dedicated provider contracts without a live model, Jaeger, or cloud account:
 
 ```bash

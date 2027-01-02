@@ -205,6 +205,8 @@ def verify(report_dir: Path, only: str, with_cosmos: bool = False) -> None:
             count = require_executed_report(report, "python")
             print(f"Python provider contracts: {count} executed and passed.", flush=True)
         if only == "all":
+            run([sys.executable, "scripts/verify_actor_takeover.py", "--report-dir",
+                 str(report_dir / "actor-takeover")], env=env, timeout=600)
             run([sys.executable, "scripts/verify_memory_interop.py"], env=env, timeout=1200)
             for backend in ("postgres", "azure_table", *(("cosmos",) if with_cosmos else ())):
                 run([sys.executable, "scripts/verify_inbox_interop.py", "--backend", backend], env=env, timeout=1200)
