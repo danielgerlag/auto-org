@@ -45,7 +45,7 @@ RULES = (
       ".github/actions/test-installed-plugins/*", ".github/actions/install-pr-artifacts/*"), {"dotnet", "binaries"}),
     (("tests/AutoOrg.Messaging.*.Tests/*", "scripts/test_package_server_plugin.py"), {"dotnet"}),
     (("src/python/autoorg-messaging-*/*",), {"python"}),
-    (("src/core/AutoOrg.Plugin.Templates/*", "scripts/check_plugin_sdk.sh"), {"dotnet"}),
+    (("src/core/AutoOrg.Plugin.Templates/*", "scripts/check_plugin_sdk.sh", "scripts/check_plugin_compatibility.sh"), {"dotnet"}),
     (("src/core/AutoOrg.Plugin.Sdk/*", "src/core/AutoOrg.Core/*", "src/core/AutoOrg.Runtime/*",
       "src/maf/AutoOrg.Runtime.Maf/*"), SHARED_RUNTIME),
     (("src/core/AutoOrg.Cli/*", "src/core/AutoOrg.Verify/*",
