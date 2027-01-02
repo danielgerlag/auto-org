@@ -83,7 +83,7 @@ SAFEGUARDS = [
      "if (!approved && await UsersAsync(kind, name, CancellationToken.None)", "if (false && await UsersAsync(kind, name, CancellationToken.None)", "the model on the approval page"),
     ("the diff shows every differing character", DESKTOP + "ConsentSummary.cs",
      'var now = after.Replace("\\r\\n", "\\n").Split', 'var now = after.ReplaceLineEndings("\\n").Split', "a line ending that only"),
-    ("spending never goes down", DESKTOP + "ModelPrices.cs",
+    ("spending never goes down", "src/maf/AutoOrg.Runtime.Maf/ModelCapabilities.cs",
      "(inputTokens, outputTokens) = (Math.Max(0, inputTokens), Math.Max(0, outputTokens));", "", "a service that reports impossible"),
     ("invisible characters are marked", DESKTOP + "owner.js",
      "\\p{Default_Ignorable_Code_Point}\\u2800", "", "invisible characters are shown"),

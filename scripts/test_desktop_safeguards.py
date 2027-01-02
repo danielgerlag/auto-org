@@ -322,6 +322,15 @@ class SafeguardTests(unittest.TestCase):
         with self.assertRaisesRegex(gate.Inconclusive, "stale"):
             gate.check(item, self.folder, self.identity)
 
+    def test_every_mutation_matches_current_source(self):
+        for name, file, original, broken, _, *more in gate.SAFEGUARDS:
+            with self.subTest(name=name, file=file):
+                source = (gate.ROOT / file).read_text(encoding="utf-8")
+                for old, new in [(original, broken), *more]:
+                    self.assertEqual(source.count(old), 1)
+                    self.assertNotEqual(old, new)
+                    source = source.replace(old, new)
+
     def test_every_mutation_names_one_case_and_its_assertion(self):
         entries = gate.test_files(gate.SAFEGUARDS)
         for name, _, _, _, pattern, *_ in gate.SAFEGUARDS:
