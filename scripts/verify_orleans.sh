@@ -49,3 +49,9 @@ export AUTOORG_ORLEANS_POSTGRES="Host=127.0.0.1;Port=$pg_port;Database=orleans;U
 export AUTOORG_ORLEANS_REDIS="127.0.0.1:$redis_port"
 dotnet test tests/AutoOrg.Tests/AutoOrg.Tests.csproj \
     --filter 'FullyQualifiedName~OrleansProviderTests' --logger 'console;verbosity=normal'
+
+# Keep the durable failover run distinct from the in-memory certification score.
+reports="${RUNNER_TEMP:-${TMPDIR:-/tmp}}/orleans-failover"
+mkdir -p "$reports"
+echo "Orleans failover evidence: $reports/$name"
+python3 scripts/verify_orleans_failover.py --report-dir "$reports/$name"
