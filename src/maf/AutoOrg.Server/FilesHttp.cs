@@ -43,7 +43,7 @@ internal static class FilesHttp
         if (!AuthorizeFileAccess(ctx, security))
             return Results.Json(new { ok = false, error = "Unauthorized." }, statusCode: 401);
 
-        RaiseRequestBodyLimit(ctx, files.MaxBytes + 64 * 1024);
+        RaiseRequestBodyLimit(ctx, files.MaxBytes > long.MaxValue - 64 * 1024 ? long.MaxValue : files.MaxBytes + 64 * 1024);
 
         try
         {
@@ -67,7 +67,12 @@ internal static class FilesHttp
         }
         catch (FileStoreException ex)
         {
-            return MapError(ex);
+            return MapError(ctx, ex);
+        }
+        catch (BadHttpRequestException ex) when (ex.StatusCode == StatusCodes.Status413PayloadTooLarge)
+        {
+            return Results.Json(new { ok = false, code = "file_too_large", error = $"File exceeds max_bytes limit of {files.MaxBytes} bytes." },
+                statusCode: StatusCodes.Status413PayloadTooLarge);
         }
     }
 
@@ -97,7 +102,7 @@ internal static class FilesHttp
         }
         catch (FileStoreException ex)
         {
-            return MapError(ex);
+            return MapError(ctx, ex);
         }
     }
 
@@ -319,8 +324,10 @@ internal static class FilesHttp
         return (false, Encoding.UTF8.GetString(ms.GetBuffer(), 0, (int)ms.Length));
     }
 
-    private static IResult MapError(FileStoreException ex)
+    private static IResult MapError(HttpContext ctx, FileStoreException ex)
     {
+        if (ex.Kind == FileStoreErrorKind.Unavailable)
+            return StoreErrorHttp.UnavailableResult(ctx, 1, message: ex.Message);
         var refusal = Refusal(ex);
         return Results.Json(new { ok = false, code = refusal.Code, error = refusal.Error }, statusCode: refusal.Status);
     }
@@ -330,6 +337,7 @@ internal static class FilesHttp
         FileStoreErrorKind.TooLarge => new(413, ex.Message, "file_too_large"),
         FileStoreErrorKind.UnsupportedMediaType => new(415, ex.Message, "unsupported_media_type"),
         FileStoreErrorKind.NotFound => new(404, ex.Message, "not_found"),
+        FileStoreErrorKind.Unavailable => new(503, ex.Message, StoreErrorHttp.StoreUnavailableCode),
         _ => new(400, ex.Message, "invalid_file")
     };
 }

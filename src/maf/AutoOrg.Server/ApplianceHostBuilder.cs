@@ -254,6 +254,8 @@ public static class ApplianceHostBuilder
             }
             if (clusterMode != "orleans" && server.Engine is not null)
                 mockSpecSource.Attach(server.Engine);
+            if (server.Engine is not null)
+                await FileStoreStartup.CheckAsync(server.Engine.Files, server.App.Logger, ct).ConfigureAwait(false);
             return server;
         }
         catch

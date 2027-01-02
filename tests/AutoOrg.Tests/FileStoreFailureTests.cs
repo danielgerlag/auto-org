@@ -1,0 +1,265 @@
+using System.Diagnostics;
+using System.Net;
+using System.Net.Sockets;
+using System.Text.Json;
+using Amazon.S3;
+using AutoOrg.Core;
+using AutoOrg.Persistence.S3;
+using AutoOrg.Runtime;
+using AutoOrg.Server;
+using Microsoft.Extensions.Logging;
+using static AutoOrg.Tests.S3FileStoreTests;
+
+namespace AutoOrg.Tests;
+
+public sealed class FileStoreFailureTests : IDisposable
+{
+    private const string Spec = """
+        org FileFailures version "1.0.0"
+          msg Ping(id: Id)
+          actor Echo[id: Id] {
+            state { hits: Int = 0 }
+            on p: Ping from External { hits = hits + 1 }
+          }
+        """;
+
+    private readonly string _dir = Directory.CreateTempSubdirectory("aorg-file-failures-").FullName;
+
+    public void Dispose() => Directory.Delete(_dir, recursive: true);
+
+    [Theory]
+    [InlineData("NoSuchBucket", HttpStatusCode.NotFound, "bucket not found")]
+    [InlineData("InvalidAccessKeyId", HttpStatusCode.Forbidden, "invalid credentials")]
+    [InlineData("SignatureDoesNotMatch", HttpStatusCode.Forbidden, "invalid credentials")]
+    [InlineData("AccessDenied", HttpStatusCode.Forbidden, "access denied")]
+    [InlineData("SlowDown", HttpStatusCode.ServiceUnavailable, "request failed")]
+    public async Task S3_ProviderFailures_AreUnavailable_NotMissingFiles_OrInternalErrors(string code, HttpStatusCode status, string reason)
+    {
+        var s3 = FakeS3Client.Create();
+        using var store = new S3FileStore(s3.Proxy, "bucket");
+        await store.CheckAvailabilityAsync();
+        Assert.Equal(1, s3.HeadCalls);
+        var file = await store.PutBytesAsync("scope", new byte[] { 1 }, "text/plain");
+        s3.Failure = new AmazonS3Exception("provider-private-detail") { ErrorCode = code, StatusCode = status };
+
+        var put = await Assert.ThrowsAsync<FileStoreException>(() => store.PutBytesAsync("scope", new byte[] { 1 }, "text/plain"));
+        var get = await Assert.ThrowsAsync<FileStoreException>(() => store.OpenReadAsync("scope", file.Id));
+        var stat = await Assert.ThrowsAsync<FileStoreException>(() => store.StatAsync("scope", file.Id));
+        var delete = await Assert.ThrowsAsync<FileStoreException>(() => store.DeleteAsync("scope", file.Id));
+        foreach (var ex in new[] { put, get, stat, delete })
+        {
+            Assert.Equal(FileStoreErrorKind.Unavailable, ex.Kind);
+            Assert.Contains(reason, ex.Message);
+            Assert.DoesNotContain("provider-private-detail", ex.Message);
+            Assert.IsType<AmazonS3Exception>(ex.InnerException);
+        }
+        Assert.Equal(1, s3.HeadCalls);
+    }
+
+    [Fact]
+    public async Task S3_Ambiguous404_ProbesBucket_AndMissingKeyStillReturnsNull()
+    {
+        var s3 = FakeS3Client.Create();
+        using var store = new S3FileStore(s3.Proxy, "bucket");
+        Assert.Null(await store.OpenReadAsync("scope", "missing"));
+        Assert.Equal(0, s3.HeadCalls);
+
+        s3.Failure = new AmazonS3Exception("generic 404") { StatusCode = HttpStatusCode.NotFound };
+        s3.HeadFailure = new AmazonS3Exception("generic head 404") { StatusCode = HttpStatusCode.NotFound };
+        var ex = await Assert.ThrowsAsync<FileStoreException>(() => store.OpenReadAsync("scope", "missing"));
+        Assert.Equal(FileStoreErrorKind.Unavailable, ex.Kind);
+        Assert.Contains("bucket not found", ex.Message);
+
+        s3.HeadFailure = null;
+        Assert.Null(await store.OpenReadAsync("scope", "missing"));
+        Assert.Equal(2, s3.HeadCalls);
+    }
+
+    [Theory]
+    [InlineData("NoSuchBucket", HttpStatusCode.NotFound, "bucket not found")]
+    [InlineData("InvalidAccessKeyId", HttpStatusCode.Forbidden, "invalid credentials")]
+    [InlineData("AccessDenied", HttpStatusCode.Forbidden, "access denied")]
+    public async Task Appliance_S3Failures_AreStructured503_AndStartupWarns(string code, HttpStatusCode status, string reason)
+    {
+        var s3 = FakeS3Client.Create();
+        using var store = new S3FileStore(s3.Proxy, "bucket");
+        var logs = new CaptureLogger();
+        s3.HeadFailure = new AmazonS3Exception("private startup detail") { ErrorCode = code, StatusCode = status };
+        var port = FreePort();
+        await using var server = await BuildAsync(port, "[files]\nbackend = \"s3\"\nbucket = \"bucket\"\n",
+            providers => providers.RegisterFile("s3", (_, _) => store));
+        await FileStoreStartup.CheckAsync(store, logs, CancellationToken.None);
+        Assert.Contains(logs.Messages, m => m.Contains("s3 (bucket)") && m.Contains(reason) && !m.Contains("private startup detail"));
+        Assert.Equal(2, s3.HeadCalls);
+
+        var file = await store.PutBytesAsync("FileFailures", new byte[] { 1 }, "text/plain");
+        s3.Failure = new AmazonS3Exception("private operation detail") { ErrorCode = code, StatusCode = status };
+        await server.App.StartAsync();
+        try
+        {
+            using var http = new HttpClient { BaseAddress = new Uri($"http://127.0.0.1:{port}") };
+            var post = await http.PostAsync("/v1/files", new ByteArrayContent([1]));
+            var get = await http.GetAsync($"/v1/files/{file.Id}");
+            foreach (var response in new[] { post, get })
+            {
+                Assert.Equal(HttpStatusCode.ServiceUnavailable, response.StatusCode);
+                Assert.Equal(TimeSpan.FromSeconds(1), response.Headers.RetryAfter?.Delta);
+                using var json = JsonDocument.Parse(await response.Content.ReadAsStringAsync());
+                Assert.Equal("store_unavailable", json.RootElement.GetProperty("code").GetString());
+                Assert.Contains(reason, json.RootElement.GetProperty("error").GetString());
+                Assert.DoesNotContain("private operation detail", json.RootElement.GetRawText());
+            }
+        }
+        finally { await server.App.StopAsync(); }
+    }
+
+    [Fact]
+    public async Task Appliance_AboveKestrelDefault_Is413_AndConfiguredLargerUploadsWork()
+    {
+        var port = FreePort();
+        await using var server = await BuildAsync(port, "[files]\nbackend = \"in_memory\"\nmax_bytes = 26214400\n");
+        await server.App.StartAsync();
+        try
+        {
+            using var http = new HttpClient { BaseAddress = new Uri($"http://127.0.0.1:{port}") };
+            var response = await http.PostAsync("/v1/files", Body(30_000_001, chunked: true));
+            Assert.Equal(HttpStatusCode.RequestEntityTooLarge, response.StatusCode);
+            using var json = JsonDocument.Parse(await response.Content.ReadAsStringAsync());
+            Assert.Equal("file_too_large", json.RootElement.GetProperty("code").GetString());
+        }
+        finally { await server.App.StopAsync(); }
+
+        var largePort = FreePort();
+        await using var large = await BuildAsync(largePort, "[files]\nbackend = \"in_memory\"\nmax_bytes = 33554432\n");
+        await large.App.StartAsync();
+        try
+        {
+            using var http = new HttpClient { BaseAddress = new Uri($"http://127.0.0.1:{largePort}") };
+            var response = await http.PostAsync("/v1/files", Body(30_000_001, chunked: false));
+            Assert.Equal(HttpStatusCode.Created, response.StatusCode);
+            using var json = JsonDocument.Parse(await response.Content.ReadAsStringAsync());
+            Assert.Equal(30_000_001, json.RootElement.GetProperty("size_bytes").GetInt64());
+            var id = json.RootElement.GetProperty("id").GetString();
+            var download = await http.GetAsync($"/v1/files/{id}");
+            Assert.Equal(HttpStatusCode.OK, download.StatusCode);
+            Assert.Equal(30_000_001, download.Content.Headers.ContentLength);
+            var oversized = await http.PostAsync("/v1/files", Body(34_000_000, chunked: true));
+            Assert.Equal(HttpStatusCode.RequestEntityTooLarge, oversized.StatusCode);
+            using var error = JsonDocument.Parse(await oversized.Content.ReadAsStringAsync());
+            Assert.Equal("file_too_large", error.RootElement.GetProperty("code").GetString());
+        }
+        finally { await large.App.StopAsync(); }
+    }
+
+    [Fact]
+    public async Task ServerCli_StartupAndOptionErrors_AreConciseAndExitOne()
+    {
+        var spec = Path.Combine(_dir, "org.aorg");
+        await File.WriteAllTextAsync(spec, Spec);
+        var bindings = Path.Combine(_dir, "missing-plugin.toml");
+        await File.WriteAllTextAsync(bindings, "[files]\nbackend = \"s3\"\nbucket = \"bucket\"\n");
+        var emptyBucket = Path.Combine(_dir, "empty-bucket.toml");
+        await File.WriteAllTextAsync(emptyBucket, "[files]\nbackend = \"s3\"\nbucket = \"\"\n");
+        var port = FreePort();
+
+        var unknown = await RunCli("--frobnicate");
+        Assert.Equal(1, unknown.Exit);
+        Assert.Contains("error: Unknown option '--frobnicate'.", unknown.Error);
+        Assert.DoesNotContain("Unhandled exception", unknown.Error);
+        var badPort = await RunCli("--spec", spec, "--port", "99999");
+        Assert.Equal(1, badPort.Exit);
+        Assert.Contains("error: Invalid port '99999' for --port.", badPort.Error);
+        Assert.DoesNotContain("Parameter", badPort.Error);
+        var missing = await RunCli("--spec", spec, "--bindings", bindings, "--port", port.ToString());
+        Assert.Equal(1, missing.Exit);
+        Assert.Contains("error: File store plugin 's3' is not installed.", missing.Error);
+        Assert.DoesNotContain("Unhandled exception", missing.Error);
+
+        var options = new AutoOrgServerOptions
+        {
+            SpecPath = spec, BindingsPath = emptyBucket, Port = FreePort(),
+            ConfigurePlugins = S3Persistence.Register
+        };
+        var bucket = await Assert.ThrowsAsync<InvalidOperationException>(() => ApplianceHostBuilder.BuildAsync(options));
+        Assert.Equal("Missing required 'bucket' option for files.s3 backend.", bucket.Message);
+    }
+
+    private async Task<BuiltApplianceServer> BuildAsync(int port, string bindings, Action<AutoOrg.Plugin.Abstractions.ServerProviders>? configure = null)
+    {
+        var spec = Path.Combine(_dir, "org.aorg");
+        var path = Path.Combine(_dir, $"bindings-{port}.toml");
+        await File.WriteAllTextAsync(spec, Spec);
+        await File.WriteAllTextAsync(path, "[ingress]\ninbox = \"off\"\n" + bindings);
+        return await ApplianceHostBuilder.BuildAsync(new AutoOrgServerOptions
+        {
+            SpecPath = spec, BindingsPath = path, Port = port, BindHost = "127.0.0.1", ConfigurePlugins = configure
+        });
+    }
+
+    private static HttpContent Body(int size, bool chunked)
+    {
+        var content = new StreamContent(new RepeatingStream(size));
+        if (!chunked) content.Headers.ContentLength = size;
+        return content;
+    }
+
+    private static int FreePort()
+    {
+        var socket = new TcpListener(IPAddress.Loopback, 0);
+        socket.Start();
+        var port = ((IPEndPoint)socket.LocalEndpoint).Port;
+        socket.Stop();
+        return port;
+    }
+
+    private static async Task<(int Exit, string Error)> RunCli(params string[] args)
+    {
+        var runtime = Path.ChangeExtension(typeof(FileStoreFailureTests).Assembly.Location, ".runtimeconfig.json");
+        var deps = Path.ChangeExtension(typeof(FileStoreFailureTests).Assembly.Location, ".deps.json");
+        var psi = new ProcessStartInfo("dotnet") { RedirectStandardError = true, RedirectStandardOutput = true };
+        foreach (var arg in new[] { "exec", "--runtimeconfig", runtime, "--depsfile", deps, typeof(AutoOrgServerOptions).Assembly.Location }.Concat(args))
+            psi.ArgumentList.Add(arg);
+        using var process = Process.Start(psi)!;
+        var stderr = process.StandardError.ReadToEndAsync();
+        await process.StandardOutput.ReadToEndAsync();
+        await process.WaitForExitAsync();
+        return (process.ExitCode, await stderr);
+    }
+
+    private sealed class RepeatingStream(int size) : Stream
+    {
+        private int _position;
+        public override bool CanRead => true;
+        public override bool CanSeek => false;
+        public override bool CanWrite => false;
+        public override long Length => size;
+        public override long Position { get => _position; set => throw new NotSupportedException(); }
+        public override int Read(byte[] buffer, int offset, int count)
+        {
+            var read = Math.Min(count, size - _position);
+            Array.Clear(buffer, offset, read);
+            _position += read;
+            return read;
+        }
+        public override ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken cancellationToken = default)
+        {
+            var read = Math.Min(buffer.Length, size - _position);
+            buffer.Span[..read].Clear();
+            _position += read;
+            return ValueTask.FromResult(read);
+        }
+        public override void Flush() { }
+        public override long Seek(long offset, SeekOrigin origin) => throw new NotSupportedException();
+        public override void SetLength(long value) => throw new NotSupportedException();
+        public override void Write(byte[] buffer, int offset, int count) => throw new NotSupportedException();
+    }
+
+    private sealed class CaptureLogger : ILogger
+    {
+        public List<string> Messages { get; } = [];
+        public IDisposable? BeginScope<TState>(TState state) where TState : notnull => null;
+        public bool IsEnabled(LogLevel logLevel) => true;
+        public void Log<TState>(LogLevel logLevel, EventId eventId, TState state, Exception? exception, Func<TState, Exception?, string> formatter)
+            => Messages.Add(formatter(state, exception));
+    }
+}

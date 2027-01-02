@@ -30,6 +30,7 @@ public static class StoreErrorHttp
                 case StoreBusyException sat:
                     retryAfterSeconds = sat.RetryAfterSeconds;
                     return true;
+                case FileStoreException { Kind: FileStoreErrorKind.Unavailable }:
                 case FileInUseException:
                     return true;
                 case System.Data.Common.DbException db when ServerPlugins.StorageProviders.Any(p => p.IsTransient(db))

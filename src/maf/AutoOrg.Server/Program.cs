@@ -39,70 +39,77 @@ if (args.Length > 0 && args[0] is "upgrade" or "update" or "--upgrade")
 if (await DesktopCommands.TryRunAsync(args) is { } desktopExit)
     return desktopExit;
 
-var starting = true;
-var options = AutoOrgServerOptions.ParseArgs(args) with { ReportingStartupErrors = () => Volatile.Read(ref starting) };
-if (options.Healthcheck)
-    return await ServerHealthcheck.RunAsync(options);
-
-if (options.ShowVersion)
-{
-    Console.WriteLine($"aorg-server {AutoOrgServerOptions.ServerVersion}");
-    return 0;
-}
-
-bool isApiMode = string.Equals(options.Mode, "api", StringComparison.OrdinalIgnoreCase);
-if (options.ShowHelp || (!isApiMode && string.IsNullOrWhiteSpace(options.SpecPath) && string.IsNullOrWhiteSpace(options.BundlePath)))
-{
-    Console.WriteLine(AutoOrgServerOptions.UsageText);
-    return options.ShowHelp ? 0 : 1;
-}
-
-if (options.PodIpOrigin is null)
-{
-    var resolved = await AdvertisedAddressResolver.ResolveAsync(
-        explicitAddress: null,
-        podIp: null,
-        ecsMetadataUri: Environment.GetEnvironmentVariable("ECS_CONTAINER_METADATA_URI_V4"));
-    options = options with { PodIp = resolved.Address, PodIpOrigin = resolved.Source };
-}
-
-bool color = !Console.IsOutputRedirected
-    && string.IsNullOrEmpty(Environment.GetEnvironmentVariable("NO_COLOR"))
-    && !string.Equals(Environment.GetEnvironmentVariable("TERM"), "dumb", StringComparison.OrdinalIgnoreCase);
-string C(string code, string s) => color ? $"\x1b[{code}m{s}\x1b[0m" : s;
-
-Console.WriteLine($"[aorg-server] advertised address {options.PodIp} ({options.PodIpOrigin})");
-
-var startupBudget = StartupRetry.BudgetFromEnvironment(Environment.GetEnvironmentVariable("AORG_STARTUP_RETRY_SEC"));
-BuiltApplianceServer server;
 try
 {
-    server = await StartupRetry.RunAsync(ct => ApplianceHostBuilder.BuildAsync(options, ct), startupBudget, Console.Error);
+    var starting = true;
+    var options = AutoOrgServerOptions.ParseArgs(args) with { ReportingStartupErrors = () => Volatile.Read(ref starting) };
+    if (options.Healthcheck)
+        return await ServerHealthcheck.RunAsync(options);
+
+    if (options.ShowVersion)
+    {
+        Console.WriteLine($"aorg-server {AutoOrgServerOptions.ServerVersion}");
+        return 0;
+    }
+
+    bool isApiMode = string.Equals(options.Mode, "api", StringComparison.OrdinalIgnoreCase);
+    if (options.ShowHelp || (!isApiMode && string.IsNullOrWhiteSpace(options.SpecPath) && string.IsNullOrWhiteSpace(options.BundlePath)))
+    {
+        Console.WriteLine(AutoOrgServerOptions.UsageText);
+        return options.ShowHelp ? 0 : 1;
+    }
+
+    if (options.PodIpOrigin is null)
+    {
+        var resolved = await AdvertisedAddressResolver.ResolveAsync(
+            explicitAddress: null,
+            podIp: null,
+            ecsMetadataUri: Environment.GetEnvironmentVariable("ECS_CONTAINER_METADATA_URI_V4"));
+        options = options with { PodIp = resolved.Address, PodIpOrigin = resolved.Source };
+    }
+
+    bool color = !Console.IsOutputRedirected
+        && string.IsNullOrEmpty(Environment.GetEnvironmentVariable("NO_COLOR"))
+        && !string.Equals(Environment.GetEnvironmentVariable("TERM"), "dumb", StringComparison.OrdinalIgnoreCase);
+    string C(string code, string s) => color ? $"\x1b[{code}m{s}\x1b[0m" : s;
+
+    Console.WriteLine($"[aorg-server] advertised address {options.PodIp} ({options.PodIpOrigin})");
+
+    var startupBudget = StartupRetry.BudgetFromEnvironment(Environment.GetEnvironmentVariable("AORG_STARTUP_RETRY_SEC"));
+    var server = await StartupRetry.RunAsync(ct => ApplianceHostBuilder.BuildAsync(options, ct), startupBudget, Console.Error);
+    await using (server)
+    {
+        server.App.Lifetime.ApplicationStarted.Register(() => Volatile.Write(ref starting, false));
+        var displayHost = options.BindHost == "0.0.0.0" ? "127.0.0.1" : options.BindHost;
+        var adminOrPort = options.AdminPort ?? options.Port;
+        Console.WriteLine(
+            $"{C("1;36", "aorg-server")} {C("2", $"v{AutoOrgServerOptions.ServerVersion}")} " +
+            $"({C("1", options.Mode)}, cluster={options.ClusterMode}) " +
+            $"listening on {C("1;32", $"http://{options.BindHost}:{options.Port}")}" +
+            (options.AdminPort is { } ap && ap != options.Port ? $"  {C("33", $"admin: http://{displayHost}:{ap}")}" : "") +
+            $"  {C("36", $"Docs: http://{displayHost}:{adminOrPort}/docs")}" +
+            (options.EnableUi ? $"  {C("36", $"UI: http://{displayHost}:{adminOrPort}/ui  Mission: http://{displayHost}:{adminOrPort}/mission")}" : ""));
+        try
+        {
+            return await server.RunUntilShutdownAsync();
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            Console.Error.WriteLine($"error: {ex.Message}");
+            return 1;
+        }
+    }
 }
-catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or InvalidDataException or AutoOrg.Core.OrgBindingsValidationException)
+catch (Exception ex) when (ex is ArgumentException or NotSupportedException or InvalidOperationException
+    or InvalidDataException or IOException or UnauthorizedAccessException or AutoOrg.Core.OrgBindingsValidationException)
 {
-    Console.Error.WriteLine($"error: {ex.Message}");
+    var message = ex.Message;
+    if (ex is ArgumentException { ParamName: { } parameter })
+    {
+        var suffix = $" (Parameter '{parameter}')";
+        if (message.EndsWith(suffix, StringComparison.Ordinal))
+            message = message[..^suffix.Length];
+    }
+    Console.Error.WriteLine($"error: {message}");
     return 1;
-}
-await using (server)
-{
-    server.App.Lifetime.ApplicationStarted.Register(() => Volatile.Write(ref starting, false));
-    var displayHost = options.BindHost == "0.0.0.0" ? "127.0.0.1" : options.BindHost;
-    var adminOrPort = options.AdminPort ?? options.Port;
-    Console.WriteLine(
-        $"{C("1;36", "aorg-server")} {C("2", $"v{AutoOrgServerOptions.ServerVersion}")} " +
-        $"({C("1", options.Mode)}, cluster={options.ClusterMode}) " +
-        $"listening on {C("1;32", $"http://{options.BindHost}:{options.Port}")}" +
-        (options.AdminPort is { } ap && ap != options.Port ? $"  {C("33", $"admin: http://{displayHost}:{ap}")}" : "") +
-        $"  {C("36", $"Docs: http://{displayHost}:{adminOrPort}/docs")}" +
-        (options.EnableUi ? $"  {C("36", $"UI: http://{displayHost}:{adminOrPort}/ui  Mission: http://{displayHost}:{adminOrPort}/mission")}" : ""));
-    try
-    {
-        return await server.RunUntilShutdownAsync();
-    }
-    catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
-    {
-        Console.Error.WriteLine($"error: {ex.Message}");
-        return 1;
-    }
 }

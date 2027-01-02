@@ -49,7 +49,7 @@ public static class S3Persistence
 /// Amazon S3 implementation of <see cref="IFileStore"/> for `.aorg` <c>File</c> fields and
 /// cross-node sandbox workspace archives.
 /// </summary>
-public sealed class S3FileStore : ObjectFileStore, IDisposable
+public sealed class S3FileStore : ObjectFileStore, IFileStoreStartupCheck, IDisposable
 {
     private readonly IAmazonS3 _client;
     private readonly bool _ownsClient;
@@ -142,33 +142,83 @@ public sealed class S3FileStore : ObjectFileStore, IDisposable
     protected override async Task PutObjectAsync(string key, byte[] content, string contentType, CancellationToken ct)
     {
         using var stream = new MemoryStream(content, writable: false);
-        await _client.PutObjectAsync(new PutObjectRequest
+        await CallAsync(() => _client.PutObjectAsync(new PutObjectRequest
         {
             BucketName = Bucket,
             Key = key,
             InputStream = stream,
             ContentType = contentType,
             AutoCloseStream = false
-        }, ct).ConfigureAwait(false);
+        }, ct), ct).ConfigureAwait(false);
     }
 
     protected override async Task<Stream> OpenObjectAsync(string key, long maxBytes, CancellationToken ct)
-        => (await _client.GetObjectAsync(new GetObjectRequest { BucketName = Bucket, Key = key }, ct).ConfigureAwait(false)).ResponseStream;
+        => (await CallAsync(() => _client.GetObjectAsync(new GetObjectRequest { BucketName = Bucket, Key = key }, ct), ct).ConfigureAwait(false)).ResponseStream;
 
     protected override async Task<bool> ObjectExistsAsync(string key, CancellationToken ct)
     {
-        await _client.GetObjectMetadataAsync(new GetObjectMetadataRequest { BucketName = Bucket, Key = key }, ct).ConfigureAwait(false);
+        await CallAsync(() => _client.GetObjectMetadataAsync(new GetObjectMetadataRequest { BucketName = Bucket, Key = key }, ct), ct).ConfigureAwait(false);
         return true;
     }
 
     protected override Task DeleteObjectAsync(string key, CancellationToken ct)
-        => _client.DeleteObjectAsync(new DeleteObjectRequest { BucketName = Bucket, Key = key }, ct);
+        => CallAsync(() => _client.DeleteObjectAsync(new DeleteObjectRequest { BucketName = Bucket, Key = key }, ct), ct);
 
     protected override bool IsNotFound(Exception exception)
         => exception is AmazonS3Exception ex
-            && (ex.StatusCode == HttpStatusCode.NotFound
-                || string.Equals(ex.ErrorCode, "NoSuchKey", StringComparison.OrdinalIgnoreCase)
-                || string.Equals(ex.ErrorCode, "NotFound", StringComparison.OrdinalIgnoreCase));
+            && (string.Equals(ex.ErrorCode, "NoSuchKey", StringComparison.OrdinalIgnoreCase)
+                || string.Equals(ex.ErrorCode, "NotFound", StringComparison.OrdinalIgnoreCase)
+                || (ex.StatusCode == HttpStatusCode.NotFound && string.IsNullOrEmpty(ex.ErrorCode)));
+
+    public Task CheckAvailabilityAsync(CancellationToken ct = default)
+        => CallAsync(() => _client.HeadBucketAsync(new HeadBucketRequest { BucketName = Bucket }, ct), ct, bucketProbe: true);
+
+    private async Task<T> CallAsync<T>(Func<Task<T>> call, CancellationToken ct, bool bucketProbe = false)
+    {
+        try
+        {
+            return await call().ConfigureAwait(false);
+        }
+        catch (AmazonS3Exception ex) when (!bucketProbe && ex.StatusCode == HttpStatusCode.NotFound
+            && (string.IsNullOrEmpty(ex.ErrorCode) || string.Equals(ex.ErrorCode, "NotFound", StringComparison.OrdinalIgnoreCase)))
+        {
+            // S3-compatible stores can return a generic 404 for both a missing key and a missing bucket.
+            await CheckAvailabilityAsync(ct).ConfigureAwait(false);
+            throw;
+        }
+        catch (AmazonS3Exception ex) when (!bucketProbe && IsNotFound(ex))
+        {
+            throw;
+        }
+        catch (Exception ex) when (ex is AmazonServiceException or AmazonClientException)
+        {
+            var reason = ex is AmazonS3Exception s3 ? FailureReason(s3, bucketProbe) : "request failed";
+            throw new FileStoreException(FileStoreErrorKind.Unavailable, $"S3 file store is unavailable ({reason}).", ex);
+        }
+    }
+
+    private static string FailureReason(AmazonS3Exception ex, bool bucketProbe)
+    {
+        if (string.Equals(ex.ErrorCode, "NoSuchBucket", StringComparison.OrdinalIgnoreCase)
+            || (bucketProbe && ex.StatusCode == HttpStatusCode.NotFound))
+            return "bucket not found";
+        if (ex.ErrorCode is not null && (ex.ErrorCode.Equals("InvalidAccessKeyId", StringComparison.OrdinalIgnoreCase)
+            || ex.ErrorCode.Equals("SignatureDoesNotMatch", StringComparison.OrdinalIgnoreCase)
+            || ex.ErrorCode.Equals("InvalidToken", StringComparison.OrdinalIgnoreCase)
+            || ex.ErrorCode.Equals("ExpiredToken", StringComparison.OrdinalIgnoreCase)
+            || ex.ErrorCode.Equals("TokenRefreshRequired", StringComparison.OrdinalIgnoreCase)
+            || ex.ErrorCode.Equals("UnrecognizedClientException", StringComparison.OrdinalIgnoreCase)
+            || ex.ErrorCode.Equals("InvalidClientTokenId", StringComparison.OrdinalIgnoreCase)
+            || ex.ErrorCode.Equals("AuthFailure", StringComparison.OrdinalIgnoreCase))
+            || ex.StatusCode == HttpStatusCode.Unauthorized)
+            return "invalid credentials";
+        if (ex.ErrorCode is not null && (ex.ErrorCode.Equals("AccessDenied", StringComparison.OrdinalIgnoreCase)
+            || ex.ErrorCode.Equals("AllAccessDisabled", StringComparison.OrdinalIgnoreCase)
+            || ex.ErrorCode.Equals("Forbidden", StringComparison.OrdinalIgnoreCase))
+            || ex.StatusCode == HttpStatusCode.Forbidden)
+            return "access denied";
+        return "request failed";
+    }
 
     public void Dispose()
     {
