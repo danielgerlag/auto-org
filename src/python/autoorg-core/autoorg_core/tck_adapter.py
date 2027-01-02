@@ -160,13 +160,15 @@ def handle_tck_request(
     *,
     runtime_name: str,
     engine_factory: Callable[..., Any] | None = None,
+    model_runner: Callable[[dict[str, Any]], dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     if op == "hello":
         return {
             "runtime": runtime_name,
             "protocolVersion": "3.0",
             "capabilities": ["bundle", "kernel", "hot_swap", "crash_recovery", "memory", "bindings", "crypto", "shadow", "topology", "budget", "migration", "actor_features", "ingress_inbox", "internal_delivery", "sandboxes", "runtime_events"]
-                            + (["run_scenario"] if engine_factory is not None else []),
+                            + (["run_scenario"] if engine_factory is not None else [])
+                            + (["run_model"] if model_runner is not None else []),
         }
 
     if op == "verify_bundle":
@@ -712,6 +714,11 @@ def handle_tck_request(
     inbox_result = _handle_inbox_op(op, p, engine_factory)
     if inbox_result is not None:
         return inbox_result
+
+    if op == "run_model":
+        if model_runner is None:
+            raise RuntimeError("run_model requires a model runner")
+        return model_runner(p)
 
     if op == "run_scenario":
         from .tck_scenario import run_scenario
@@ -1389,6 +1396,7 @@ def _handle_sandbox_op(op: str, p: dict[str, Any]) -> dict[str, Any] | None:
 def run_stdio_tck_adapter(
     runtime_name: str = "autoorg-core/python",
     engine_factory: Callable[..., Any] | None = None,
+    model_runner: Callable[[dict[str, Any]], dict[str, Any]] | None = None,
 ) -> None:
     """Serve `aorg-tck/3.0` JSON-lines requests over stdin/stdout until EOF."""
     for raw_line in sys.stdin:
@@ -1400,7 +1408,8 @@ def run_stdio_tck_adapter(
         op = req.get("op", "")
         params = req.get("params") or {}
         try:
-            res = handle_tck_request(op, params, runtime_name=runtime_name, engine_factory=engine_factory)
+            res = handle_tck_request(op, params, runtime_name=runtime_name, engine_factory=engine_factory,
+                                     model_runner=model_runner)
             resp = {"id": req_id, "ok": True, "result": res}
         except Exception as exc:
             resp = {"id": req_id, "ok": False, "error": {"code": _error_code(op, exc), "message": str(exc)}}

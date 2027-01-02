@@ -35,6 +35,7 @@
   </ItemGroup>
 
   <ItemGroup>
+    <EmbeddedResource Include="RuntimeCompliance.json" LogicalName="RuntimeCompliance.json" />
     <EmbeddedResource Include="..\..\..\infra\aws\ecs\aorg-ecs.yaml" LogicalName="aorg-ecs.yaml" />
     <EmbeddedResource Include="..\..\..\infra\azure\aca\azuredeploy.json" LogicalName="azuredeploy.json" />
     <EmbeddedResource Include="..\..\..\infra\aws\ec2\aorg-ec2.yaml" LogicalName="aorg-ec2.yaml" />

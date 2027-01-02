@@ -1,0 +1,172 @@
+{
+  "digest": "2615157e3544614ea4ef1390040bd4cc59d334eeb4ab3185311cdf4bf2ec10d4",
+  "states": 23,
+  "histories": [
+    {
+      "model": "reentrant-upgrade",
+      "actions": [
+        "init",
+        "suspend",
+        "migrate",
+        "resume",
+        "replay"
+      ],
+      "events": [
+        "amount=7",
+        "suspended",
+        "pending",
+        "total=12:1",
+        "total=12:1"
+      ]
+    },
+    {
+      "model": "reentrant-upgrade",
+      "actions": [
+        "init",
+        "suspend",
+        "resume",
+        "migrate",
+        "replay"
+      ],
+      "events": [
+        "amount=7",
+        "suspended",
+        "amount=12:1",
+        "total=12:1",
+        "total=12:1"
+      ]
+    },
+    {
+      "model": "ordered-tool-delivery",
+      "actions": [
+        "lose",
+        "queue",
+        "recover",
+        "release"
+      ],
+      "events": [
+        "A",
+        "held",
+        "held",
+        "held",
+        "B",
+        "clear"
+      ]
+    },
+    {
+      "model": "ordered-tool-delivery",
+      "actions": [
+        "lose",
+        "queue",
+        "recover",
+        "retry"
+      ],
+      "events": [
+        "A",
+        "held",
+        "held",
+        "held",
+        "A",
+        "B",
+        "clear"
+      ]
+    },
+    {
+      "model": "ordered-tool-delivery",
+      "actions": [
+        "lose",
+        "queue",
+        "release"
+      ],
+      "events": [
+        "A",
+        "held",
+        "held",
+        "B",
+        "clear"
+      ]
+    },
+    {
+      "model": "ordered-tool-delivery",
+      "actions": [
+        "lose",
+        "queue",
+        "retry"
+      ],
+      "events": [
+        "A",
+        "held",
+        "held",
+        "A",
+        "B",
+        "clear"
+      ]
+    },
+    {
+      "model": "ordered-tool-delivery",
+      "actions": [
+        "park",
+        "queue",
+        "recover",
+        "release"
+      ],
+      "events": [
+        "A",
+        "held",
+        "held",
+        "held",
+        "B",
+        "clear"
+      ]
+    },
+    {
+      "model": "ordered-tool-delivery",
+      "actions": [
+        "park",
+        "queue",
+        "recover",
+        "retry"
+      ],
+      "events": [
+        "A",
+        "held",
+        "held",
+        "held",
+        "A",
+        "B",
+        "clear"
+      ]
+    },
+    {
+      "model": "ordered-tool-delivery",
+      "actions": [
+        "park",
+        "queue",
+        "release"
+      ],
+      "events": [
+        "A",
+        "held",
+        "held",
+        "B",
+        "clear"
+      ]
+    },
+    {
+      "model": "ordered-tool-delivery",
+      "actions": [
+        "park",
+        "queue",
+        "retry"
+      ],
+      "events": [
+        "A",
+        "held",
+        "held",
+        "A",
+        "B",
+        "clear"
+      ]
+    }
+  ]
+}
