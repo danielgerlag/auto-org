@@ -20,6 +20,9 @@ internal sealed class BatchDelivery(
     TimeProvider clock,
     Func<DeliveryContext, LocalOutboxHost> hostFor)
 {
+    private readonly record struct StoredDelivery(bool Delivered, Task? WaitForHead);
+    private readonly record struct LeaseEnd(ActorDeliveryBatch Batch, bool Deferred, Task? WaitForHead);
+
     /// <summary>
     /// Runs <paramref name="entry"/>, then delivers the batches it left in the backlog, and theirs, until none is left. An
     /// error stops it: the remaining batches are stored, so recovery delivers them.
@@ -53,12 +56,31 @@ internal sealed class BatchDelivery(
             return true;
         }
         if (context.InInternalPool)
-            return await DeliverStoredAsync(committed, context, isRetry: false, ct).ConfigureAwait(false);
+            return (await DeliverStoredAsync(committed, context, isRetry: false, ct).ConfigureAwait(false)).Delivered;
 
-        var delivered = false;
-        await flow.RunInInternalPoolAsync(async () => delivered = await DeliverStoredAsync(
-            committed, context with { InInternalPool = true }, isRetry: false, ct).ConfigureAwait(false), ct).ConfigureAwait(false);
-        return delivered;
+        // An inbox cascade that awaits forwarded work also awaits a preceding external send owned here.
+        while (true)
+        {
+            StoredDelivery result = default;
+            await flow.RunInInternalPoolAsync(async () => result = await DeliverStoredAsync(
+                committed, context with { InInternalPool = true }, isRetry: false, ct,
+                awaitHead: context.AwaitForwardedCascade).ConfigureAwait(false), ct).ConfigureAwait(false);
+            if (result.Delivered) return true;
+            if (result.WaitForHead is not { } head) return false;
+            // The preceding output owns this process's lease; wait outside the pool so it can finish and release it.
+            try { await head.WaitAsync(leases.WaitTimeout, clock, ct).ConfigureAwait(false); }
+            catch (TimeoutException)
+            {
+                context.Tally?.RecordLeftBatch();
+                ScheduleRetry(committed, context.InboxRoot);
+                return false;
+            }
+            catch (OperationCanceledException) when (ct.IsCancellationRequested)
+            {
+                ScheduleRetry(committed, context.InboxRoot);
+                throw;
+            }
+        }
     }
 
     /// <summary>
@@ -83,27 +105,30 @@ internal sealed class BatchDelivery(
         AddToBacklog(context, below);
     }
 
-    private async Task<bool> DeliverStoredAsync(CommittedBatch committed, DeliveryContext context, bool isRetry, CancellationToken ct)
+    private async Task<StoredDelivery> DeliverStoredAsync(
+        CommittedBatch committed, DeliveryContext context, bool isRetry, CancellationToken ct, bool awaitHead = false)
     {
         var below = context.ForBatch() with { Internal = true, Retry = isRetry, InStoredBatch = true };
         enclosing.Enter(below);
         if (await DeliverUnderLeaseAsync(committed, below, ct).ConfigureAwait(false) is not { } end)
         {
             context.Tally?.RecordLeftBatch();
-            return false;
+            return new(false, null);
         }
         // The lease is released by now. A deferred batch still passes on what its delivered effects committed.
         if (end.Deferred)
         {
+            if (awaitHead && end.WaitForHead is not null)
+                return new(false, end.WaitForHead);
             context.Tally?.RecordLeftBatch();
             ScheduleRetry((committed.Actor, committed.Key, end.Batch), context.InboxRoot);
         }
         AddToBacklog(context, below);
-        return !end.Deferred;
+        return new(!end.Deferred, null);
     }
 
     /// <summary>Returns null when another deliverer has the batch, whether from the start or by taking the lease over.</summary>
-    private async Task<(ActorDeliveryBatch Batch, bool Deferred)?> DeliverUnderLeaseAsync(
+    private async Task<LeaseEnd?> DeliverUnderLeaseAsync(
         CommittedBatch committed, DeliveryContext context, CancellationToken ct)
     {
         var (actor, key, _) = committed;
@@ -143,7 +168,7 @@ internal sealed class BatchDelivery(
             await ReplayAsync(batch, context, cursor - batch.Effects.Count, AdvanceTo, lease.Token).ConfigureAwait(false);
             if (!await lease.TryAcknowledgeAsync().ConfigureAwait(false)) return null;
             flow.MarkAcknowledged(RetryKey(actor, key, batch));
-            return (batch, false);
+            return new(batch, false, null);
         }
         catch (DeliveryDeferredException ex) when (!ct.IsCancellationRequested)
         {
@@ -151,7 +176,7 @@ internal sealed class BatchDelivery(
             flow.RecordDeferred(ex.Reason);
             events.RecordFlight(batch.CorrelationId, $"{actor.Name}[{key}]", "OUTBOX_DEFERRED",
                 $"batch={batch.BatchId} delivered_through={cursor} reason={ex.Reason}");
-            return (batch with { DeliveredThrough = cursor }, true);
+            return new(batch with { DeliveredThrough = cursor }, true, lease.EarlierExternalOutput);
         }
         catch (OperationCanceledException) when (lease.Lost && !ct.IsCancellationRequested)
         {

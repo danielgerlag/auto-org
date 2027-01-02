@@ -14,13 +14,22 @@ internal sealed class OutboxDeliveryLeases(
     Func<TimeSpan> duration, Action<string, string, string, string> recordFlight)
 {
     private readonly CancellationTokenSource _closing = new();
-    private readonly ConcurrentDictionary<string, byte> _deliveringBatches = new(StringComparer.Ordinal);
+    private readonly ConcurrentDictionary<string, TaskCompletionSource> _deliveringBatches = new(StringComparer.Ordinal);
     private readonly IActorStateStore _store = store;
     private readonly string _owner = owner;
     private readonly string _orgName = orgName;
     private readonly TimeProvider _clock = clock;
     private readonly Func<TimeSpan> _duration = duration;
     private readonly Action<string, string, string, string> _recordFlight = recordFlight;
+
+    public TimeSpan WaitTimeout => _duration();
+
+    private static string LocalId(string actorName, string key, string batchId) => $"{actorName}\n{key}\n{batchId}";
+
+    private void ReleaseLocal(string localId)
+    {
+        if (_deliveringBatches.TryRemove(localId, out var done)) done.TrySetResult();
+    }
 
     /// <summary>
     /// Gives up every lease that is still held, without waiting for its delivery. A call that hangs can't be stopped, but its
@@ -35,8 +44,8 @@ internal sealed class OutboxDeliveryLeases(
     /// </summary>
     public async Task<Lease?> TryAcquireAsync(ActorDecl actor, string key, ActorDeliveryBatch batch, CancellationToken ct)
     {
-        var localId = $"{actor.Name}\n{key}\n{batch.BatchId}";
-        if (!_deliveringBatches.TryAdd(localId, 0)) return null;
+        var localId = LocalId(actor.Name, key, batch.BatchId);
+        if (!_deliveringBatches.TryAdd(localId, new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously))) return null;
         bool claimed = false;
         try
         {
@@ -49,6 +58,13 @@ internal sealed class OutboxDeliveryLeases(
                     ? await _store.LoadToolBatchHeadAsync(actor.Name, key, actor, batch.BatchId, ct).ConfigureAwait(false) : null;
                 var output = batch.HasPendingExternalOutput()
                     ? await _store.LoadExternalOutputBatchHeadAsync(actor.Name, key, actor, batch.BatchId, ct).ConfigureAwait(false) : null;
+                if (output is not null && output.BatchId != batch.BatchId
+                    && !_deliveringBatches.ContainsKey(LocalId(actor.Name, key, output.BatchId)))
+                {
+                    // The head may have acknowledged between the store read and the local lookup. Recheck before
+                    // reporting an incomplete inbox cascade; another pod's still-pending head remains a normal deferral.
+                    output = await _store.LoadExternalOutputBatchHeadAsync(actor.Name, key, actor, batch.BatchId, ct).ConfigureAwait(false);
+                }
                 var head = tool ?? output;
                 if (head is null && !batch.ContainsToolCall() && !batch.HasPendingExternalOutput())
                     head = await _store.LoadPendingBatchAsync(actor.Name, key, actor, batch.BatchId, ct).ConfigureAwait(false);
@@ -62,11 +78,13 @@ internal sealed class OutboxDeliveryLeases(
                     var outputBlocked = output is not null && output.BatchId != batch.BatchId;
                     var reason = toolBlocked ? "earlier_tool_batch" : outputBlocked ? "earlier_external_output_batch" : null;
                     var fresh = reason is null ? head : batch;
-                    return new Lease(this, actor.Name, key, fresh, localId, reason, ct);
+                    var earlierOutput = outputBlocked && _deliveringBatches.TryGetValue(LocalId(actor.Name, key, output!.BatchId), out var running)
+                        ? running.Task : null;
+                    return new Lease(this, actor.Name, key, fresh, localId, reason, earlierOutput, ct);
                 }
                 await _store.ReleaseBatchClaimAsync(actor.Name, key, batch.BatchId, _owner, CancellationToken.None).ConfigureAwait(false);
             }
-            _deliveringBatches.TryRemove(localId, out _);
+            ReleaseLocal(localId);
             return null;
         }
         catch
@@ -75,7 +93,7 @@ internal sealed class OutboxDeliveryLeases(
             {
                 try { await _store.ReleaseBatchClaimAsync(actor.Name, key, batch.BatchId, _owner, CancellationToken.None).ConfigureAwait(false); } catch { }
             }
-            _deliveringBatches.TryRemove(localId, out _);
+            ReleaseLocal(localId);
             throw;
         }
     }
@@ -111,7 +129,8 @@ internal sealed class OutboxDeliveryLeases(
         private bool _acknowledged;
         private volatile bool _lost;
 
-        internal Lease(OutboxDeliveryLeases leases, string actorName, string key, ActorDeliveryBatch batch, string localId, string? deferredReason, CancellationToken ct)
+        internal Lease(OutboxDeliveryLeases leases, string actorName, string key, ActorDeliveryBatch batch, string localId,
+            string? deferredReason, Task? earlierExternalOutput, CancellationToken ct)
         {
             _delivery = CancellationTokenSource.CreateLinkedTokenSource(ct);
             _leases = leases;
@@ -119,6 +138,7 @@ internal sealed class OutboxDeliveryLeases(
             _key = key;
             Batch = batch;
             DeferredReason = deferredReason;
+            EarlierExternalOutput = earlierExternalOutput;
             _localId = localId;
             _renewal = RenewAsync(_stopRenewal.Token);
             _onClose = leases._closing.Token.Register(() =>
@@ -131,6 +151,7 @@ internal sealed class OutboxDeliveryLeases(
 
         public ActorDeliveryBatch Batch { get; }
         public string? DeferredReason { get; }
+        public Task? EarlierExternalOutput { get; }
         public CancellationToken Token => _delivery.Token;
         public bool Lost => _lost;
 
@@ -201,7 +222,7 @@ internal sealed class OutboxDeliveryLeases(
             catch { /* the lease expires on its own */ }
             finally
             {
-                _leases._deliveringBatches.TryRemove(_localId, out _);
+                _leases.ReleaseLocal(_localId);
             }
         }
     }

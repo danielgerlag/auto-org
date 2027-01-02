@@ -169,9 +169,10 @@ public sealed class OrderedBrokerOutputTests : IDisposable
             $"confirmed={string.Join(",", broker.Confirmed.Select(s => s.Seq))}; attempts={string.Join(",", broker.Attempts.Select(s => s.Seq))}; " +
             $"pending={string.Join(",", (await engine.ActorStore.LoadOneAsync("OrderManager", "A", _bundle.Spec.Actors[0], ct))!.PendingBatches.Select(b => b.InputEnvelopeId))}; " +
             $"flights={string.Join(",", engine.FlightLog.Where(f => f.EventKind.Contains("OUTBOX")).Select(f => f.Detail))}");
-        await Task.WhenAll(Enumerable.Range(1, 30).Select(seq =>
+        var terminal = await Task.WhenAll(Enumerable.Range(1, 30).Select(seq =>
             inbox.WaitForTerminalAsync($"mb_{InboxEntryCodec.Sha256Hex(IngressLane.EncodeLengthPrefixed("StressOrders", "bus", "orders", $"message-{seq}"))}",
                 TimeSpan.FromSeconds(10), ct)));
+        Assert.All(terminal, entry => Assert.True(entry!.OutputsComplete));
         Assert.Equal(Enumerable.Range(1, 30), broker.Confirmed.Select(s => s.Seq));
         Assert.Equal(Enumerable.Range(1, 30), broker.Confirmed.Select(s => s.Count));
         Assert.Equal(30, broker.Confirmed.Select(s => s.Id).Distinct().Count());
@@ -269,6 +270,32 @@ public sealed class OrderedBrokerOutputTests : IDisposable
         Assert.Equal(1, await engine.RecoverPendingOutboxesAsync(ct));
         Assert.Equal([1, 2], broker.Confirmed.Select(s => s.Seq));
         Assert.Equal(2, calls);
+    }
+
+    [Fact]
+    public async Task InboxCascadeWaitsForALocalOutputHeadWithoutHoldingAnInternalSlot()
+    {
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+        var ct = timeout.Token;
+        var config = Config("kafka");
+        var broker = new Broker("kafka") { HoldFirst = true };
+        await using var host = await Open("kafka", broker, config);
+        await using var engine = Engine(host, config);
+        var first = await engine.SubmitExternalWithHandoffAsync(Input(1), ct);
+        var firstDelivery = engine.DeliverPendingAsync(first, ct, awaitForwardedCascade: true);
+        await broker.First.Task.WaitAsync(ct);
+        var second = await engine.SubmitExternalWithHandoffAsync(Input(2), ct);
+        var secondDelivery = engine.DeliverPendingAsync(second, ct, awaitForwardedCascade: true);
+        try
+        {
+            await Task.WhenAny(broker.Second.Task, Task.Delay(150, ct));
+            Assert.False(secondDelivery.IsCompleted);
+            Assert.Equal([1], broker.Attempts.Select(s => s.Seq));
+        }
+        finally { broker.Release.TrySetResult(); }
+        Assert.True(await firstDelivery);
+        Assert.True(await secondDelivery);
+        Assert.Equal([1, 2], broker.Confirmed.Select(s => s.Seq));
     }
 
     [Fact]
