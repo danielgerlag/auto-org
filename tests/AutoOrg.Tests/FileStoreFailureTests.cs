@@ -86,6 +86,92 @@ public sealed class FileStoreFailureTests : IDisposable
         Assert.Equal(2, s3.HeadCalls);
     }
 
+    [Fact]
+    public async Task S3_LazyReadFailures_AreTranslated_AndSeekableResponsesStillSupportRanges()
+    {
+        var s3 = FakeS3Client.Create();
+        using var store = new S3FileStore(s3.Proxy, "bucket");
+        var bytes = new byte[128 * 1024];
+        for (var i = 0; i < bytes.Length; i++) bytes[i] = (byte)(i % 251);
+        var file = await store.PutBytesAsync("scope", bytes, "application/octet-stream");
+
+        var seekable = await store.OpenReadAsync("scope", file.Id);
+        Assert.NotNull(seekable);
+        await using (var stream = seekable.Value.Content)
+        {
+            Assert.True(stream.CanSeek);
+            Assert.Equal(bytes.Length, stream.Length);
+            Assert.Equal(23, stream.Seek(23, SeekOrigin.Begin));
+            Assert.Equal(bytes[23], stream.ReadByte());
+            stream.Position = 70_000;
+            Assert.Equal(bytes[70_000], stream.ReadByte());
+            stream.Position = 0;
+            using var copy = new MemoryStream();
+            await stream.CopyToAsync(copy);
+            Assert.Equal(bytes, copy.ToArray());
+        }
+
+        s3.WrapResponse = (key, inner) => key.EndsWith(".bin", StringComparison.Ordinal)
+            ? new FailingReadStream(inner, 70_000, new IOException("private lazy detail"))
+            : inner;
+        var opened = await store.OpenReadAsync("scope", file.Id);
+        Assert.NotNull(opened);
+        await using (var stream = opened.Value.Content)
+        {
+            Assert.False(stream.CanSeek);
+            var buffer = new byte[16 * 1024];
+            var late = await Assert.ThrowsAsync<FileStoreException>(async () =>
+            {
+                while (await stream.ReadAsync(buffer) > 0) { }
+            });
+            Assert.Equal(FileStoreErrorKind.Unavailable, late.Kind);
+            Assert.DoesNotContain("private lazy detail", late.Message);
+            Assert.IsType<IOException>(late.InnerException);
+        }
+
+        s3.WrapResponse = (key, inner) => key.EndsWith(".bin", StringComparison.Ordinal)
+            ? new FailingReadStream(inner, 8, new AmazonS3Exception("private early detail") { ErrorCode = "NoSuchBucket", StatusCode = HttpStatusCode.NotFound })
+            : inner;
+        var early = await Assert.ThrowsAsync<FileStoreException>(() => store.OpenReadAsync("scope", file.Id));
+        Assert.Equal(FileStoreErrorKind.Unavailable, early.Kind);
+        Assert.Contains("bucket not found", early.Message);
+        Assert.DoesNotContain("private early detail", early.Message);
+
+        s3.WrapResponse = (key, inner) => key.EndsWith(".json", StringComparison.Ordinal)
+            ? new FailingReadStream(inner, 8, new AmazonS3Exception("private metadata detail") { ErrorCode = "AccessDenied", StatusCode = HttpStatusCode.Forbidden })
+            : inner;
+        var metadata = await Assert.ThrowsAsync<FileStoreException>(() => store.StatAsync("scope", file.Id));
+        Assert.Equal(FileStoreErrorKind.Unavailable, metadata.Kind);
+        Assert.Contains("access denied", metadata.Message);
+    }
+
+    [Fact]
+    public async Task Appliance_S3LazyReadFailure_Returns503BeforeStartingResponse()
+    {
+        var s3 = FakeS3Client.Create();
+        using var store = new S3FileStore(s3.Proxy, "bucket");
+        var port = FreePort();
+        await using var server = await BuildAsync(port, "[files]\nbackend = \"s3\"\nbucket = \"bucket\"\n",
+            providers => providers.RegisterFile("s3", (_, _) => store));
+        var file = await store.PutBytesAsync("FileFailures", new byte[128], "text/plain");
+        s3.WrapResponse = (key, inner) => key.EndsWith(".bin", StringComparison.Ordinal)
+            ? new FailingReadStream(inner, 8, new AmazonS3Exception("private early detail") { ErrorCode = "AccessDenied", StatusCode = HttpStatusCode.Forbidden })
+            : inner;
+        await server.App.StartAsync();
+        try
+        {
+            using var http = new HttpClient { BaseAddress = new Uri($"http://127.0.0.1:{port}") };
+            var response = await http.GetAsync($"/v1/files/{file.Id}");
+            Assert.Equal(HttpStatusCode.ServiceUnavailable, response.StatusCode);
+            Assert.Equal(TimeSpan.FromSeconds(1), response.Headers.RetryAfter?.Delta);
+            using var json = JsonDocument.Parse(await response.Content.ReadAsStringAsync());
+            Assert.Equal("store_unavailable", json.RootElement.GetProperty("code").GetString());
+            Assert.Contains("access denied", json.RootElement.GetProperty("error").GetString());
+            Assert.DoesNotContain("private early detail", json.RootElement.GetRawText());
+        }
+        finally { await server.App.StopAsync(); }
+    }
+
     [Theory]
     [InlineData("NoSuchBucket", HttpStatusCode.NotFound, "bucket not found")]
     [InlineData("InvalidAccessKeyId", HttpStatusCode.Forbidden, "invalid credentials")]
@@ -353,6 +439,43 @@ public sealed class FileStoreFailureTests : IDisposable
         public override long Seek(long offset, SeekOrigin origin) => throw new NotSupportedException();
         public override void SetLength(long value) => throw new NotSupportedException();
         public override void Write(byte[] buffer, int offset, int count) => throw new NotSupportedException();
+    }
+
+    private sealed class FailingReadStream(Stream inner, int failAfter, Exception failure) : Stream
+    {
+        private int _read;
+        public override bool CanRead => true;
+        public override bool CanSeek => false;
+        public override bool CanWrite => false;
+        public override long Length => throw new NotSupportedException();
+        public override long Position { get => throw new NotSupportedException(); set => throw new NotSupportedException(); }
+        public override int Read(byte[] buffer, int offset, int count) => Read(buffer.AsSpan(offset, count));
+        public override int Read(Span<byte> buffer)
+        {
+            if (_read >= failAfter) throw failure;
+            var count = inner.Read(buffer[..Math.Min(buffer.Length, failAfter - _read)]);
+            _read += count;
+            return count;
+        }
+        public override Task<int> ReadAsync(byte[] buffer, int offset, int count, CancellationToken cancellationToken)
+            => ReadAsync(buffer.AsMemory(offset, count), cancellationToken).AsTask();
+        public override ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken cancellationToken = default)
+        {
+            if (_read >= failAfter) return ValueTask.FromException<int>(failure);
+            return ReadMoreAsync(buffer, cancellationToken);
+        }
+        private async ValueTask<int> ReadMoreAsync(Memory<byte> buffer, CancellationToken ct)
+        {
+            var count = await inner.ReadAsync(buffer[..Math.Min(buffer.Length, failAfter - _read)], ct);
+            _read += count;
+            return count;
+        }
+        public override void Flush() { }
+        public override long Seek(long offset, SeekOrigin origin) => throw new NotSupportedException();
+        public override void SetLength(long value) => throw new NotSupportedException();
+        public override void Write(byte[] buffer, int offset, int count) => throw new NotSupportedException();
+        protected override void Dispose(bool disposing) { if (disposing) inner.Dispose(); base.Dispose(disposing); }
+        public override ValueTask DisposeAsync() => inner.DisposeAsync();
     }
 
     private sealed class CaptureLogger : ILogger

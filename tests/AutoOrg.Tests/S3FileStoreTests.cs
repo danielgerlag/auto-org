@@ -104,6 +104,7 @@ public class S3FileStoreTests
         public Exception? Failure { get; set; }
         public Exception? HeadFailure { get; set; }
         public Func<CancellationToken, Task<HeadBucketResponse>>? HeadProbe { get; set; }
+        public Func<string, Stream, Stream>? WrapResponse { get; set; }
         public int HeadCalls { get; private set; }
         public List<string> Calls { get; } = [];
 
@@ -162,12 +163,14 @@ public class S3FileStoreTests
         {
             if (!Objects.TryGetValue((req.BucketName, req.Key), out var entry))
                 return Task.FromException<GetObjectResponse>(NotFound(req.Key));
+            Stream stream = new MemoryStream(entry.Bytes, writable: false);
+            if (WrapResponse is { } wrap) stream = wrap(req.Key, stream);
             return Task.FromResult(new GetObjectResponse
             {
                 BucketName = req.BucketName,
                 Key = req.Key,
                 HttpStatusCode = HttpStatusCode.OK,
-                ResponseStream = new MemoryStream(entry.Bytes, writable: false)
+                ResponseStream = stream
             });
         }
 
