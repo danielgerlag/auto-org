@@ -40,6 +40,7 @@ internal sealed class ActorTurnRunner(
             await locks.AcquireAsync(context, context.IngressRoot ? admission : null, ct).ConfigureAwait(false);
 
         var committed = await instances.LoadCommittedAsync(actor, key, version.Spec.Version, ct).ConfigureAwait(false);
+        ct.ThrowIfCancellationRequested();
         using var activity = OrgTelemetry.StartTurn(version.Spec.Name, version.Bundle.LawSha256, actor.Name, key, env);
         var beforeTurn = log.Shadows ? committed.Clone() : null;
         log.Started(env, actor.Name);
@@ -75,6 +76,7 @@ internal sealed class ActorTurnRunner(
         }
         clock.Stop();
 
+        ct.ThrowIfCancellationRequested();
         log.Decided(env, actor.Name, key, version.Bundle.LawSha256, beforeTurn, results, rebasedStates, step);
         activity?.SetTag("org.outcome", step.GetType().Name);
         OnExecuted?.Invoke(env.CorrelationId, actor.Name, key, env.MsgType, step.GetType().Name);
@@ -113,15 +115,19 @@ internal sealed class ActorTurnRunner(
         ActorDecl actor, OrgEnvelope env, DeliveryContext context, Func<CommittedBatch, Task> deliver, CancellationToken ct)
     {
         if (await DecideStatelessAsync(actor.Name, env, context, ct).ConfigureAwait(false) is not var (step, batch, elapsedMs)) return false;
+        ct.ThrowIfCancellationRequested();
         OnExecuted?.Invoke(env.CorrelationId, actor.Name, OrgStepKernel.StatelessKey, env.MsgType, step.GetType().Name);
         log.FinishedStateless(env, actor.Name, step, elapsedMs);
         if (batch is { } committed)
         {
             await deliver(committed).ConfigureAwait(false);
+            ct.ThrowIfCancellationRequested();
             context.Handoff?.Report(env.EnvelopeId, InboxOutcome.StatelessCompleted);
         }
-        else if (step is GuardBlocked)
-            context.Handoff?.Report(env.EnvelopeId, InboxOutcome.GuardBlocked);
+        else
+        {
+            if (step is GuardBlocked) context.Handoff?.Report(env.EnvelopeId, InboxOutcome.GuardBlocked);
+        }
         ThrowIfViolated(step);
         return true;
     }

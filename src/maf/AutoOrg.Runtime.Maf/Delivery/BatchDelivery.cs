@@ -74,11 +74,12 @@ internal sealed class BatchDelivery(
         void CheckWindow(int next)
         {
             // A tool can ignore the token and return after the stored batch's lease was lost. Its new holder runs this turn again.
-            if (below.InStoredBatch) ct.ThrowIfCancellationRequested();
+            ct.ThrowIfCancellationRequested();
             if (MayRepeatToolCall(batch with { DeliveredThrough = next })) below.CheckWindow?.Invoke();
         }
         CheckWindow(0);
         await dispatcher.DispatchAsync(actor, key, batch, hostFor(below), onDelivered: CheckWindow, ct: ct).ConfigureAwait(false);
+        ct.ThrowIfCancellationRequested();
         await ReplayAsync(batch, below, start: 0, onDelivered: null, ct).ConfigureAwait(false);
         AddToBacklog(context, below);
     }

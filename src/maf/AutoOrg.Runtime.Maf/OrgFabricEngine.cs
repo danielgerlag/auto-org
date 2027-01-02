@@ -36,6 +36,11 @@ public sealed class OrgFabricEngine : IOrgIngressEngine, IOutboxStatsSource, IAs
     private volatile bool _disposed;
     private readonly object _disposeLock = new();
     private Task? _disposeTask;
+    private readonly TaskCompletionSource _deliveriesDrained = new(TaskCreationOptions.RunContinuationsAsynchronously);
+    private readonly CancellationTokenSource _shutdown = new();
+    private int _activeDeliveries;
+    private volatile bool _shutdownComplete;
+    private Action<OrgEnvelope, Func<CancellationToken, Task>>? _onEnvelopeScheduled;
     private OutboxBacklogStats _cachedOutboxStats;
 
     private BundleVersion Current => _instances.Current;
@@ -152,8 +157,13 @@ public sealed class OrgFabricEngine : IOrgIngressEngine, IOutboxStatsSource, IAs
     /// </summary>
     public Action<OrgEnvelope, Func<CancellationToken, Task>>? OnEnvelopeScheduled
     {
-        get => _router.OnScheduled;
-        set => _router.OnScheduled = value;
+        get => _onEnvelopeScheduled;
+        set
+        {
+            _onEnvelopeScheduled = value;
+            _router.OnScheduled = value is null ? null : (env, dispatch) =>
+                value(env, ct => TrackDeliveryAsync(dispatch, ct, allowClosing: true));
+        }
     }
     /// <summary>Optional correlation-wide cap on agent emit steps (matching the checker's <c>MaxAgentSteps</c> bound).</summary>
     public int? MaxAgentStepsPerCorrelation
@@ -204,6 +214,8 @@ public sealed class OrgFabricEngine : IOrgIngressEngine, IOutboxStatsSource, IAs
         string? timeoutEnvelopeId = null,
         CancellationToken ct = default)
     {
+        using var delivery = EnterDelivery(ct);
+        ct = delivery.Token;
         if (Outbox.RecordRoleTimeout(correlationId, actorName, actorKey, roleName, taskName, boundHash, escalatedToRole, timeoutEnvelopeId) is { } timeout)
             await RouteAsync(timeout, _enclosing.Begin(), ct).ConfigureAwait(false);
     }
@@ -370,17 +382,22 @@ public sealed class OrgFabricEngine : IOrgIngressEngine, IOutboxStatsSource, IAs
         OrgTelemetry.RegisterOutboxStatsSource(this);
     }
 
-    public void StartReminderScheduler()
+    public void StartReminderScheduler() => StartReminderScheduler(allowClosing: false);
+
+    private void StartReminderScheduler(bool allowClosing)
     {
         lock (_reminderSchedulerLock)
         {
-            ReminderDispatcher ??= new ReminderScheduler(Reminders, DispatchReminderTickAsync, TimeProvider);
+            if (_disposed && !allowClosing) throw new ObjectDisposedException(nameof(OrgFabricEngine));
+            if (_shutdownComplete) return;
+            ReminderDispatcher ??= new ReminderScheduler(Reminders, DispatchReminderWithAcknowledgementAsync, TimeProvider,
+                drainTimeout: TimeSpan.Zero, acknowledge: false);
         }
     }
 
     private void WakeReminderScheduler()
     {
-        StartReminderScheduler();
+        StartReminderScheduler(allowClosing: true);
         // The local directory store notifies the scheduler with the actual due time.
         if (Reminders is not JsonDirReminderStore) ReminderDispatcher?.SignalWakeup();
     }
@@ -405,6 +422,8 @@ public sealed class OrgFabricEngine : IOrgIngressEngine, IOutboxStatsSource, IAs
     /// </summary>
     public async Task<int> RecoverPendingOutboxesAsync(CancellationToken ct = default, bool isolateFailures = false)
     {
+        using var delivery = EnterDelivery(ct);
+        ct = delivery.Token;
         var entries = await ActorStore.LoadAllAsync(Current.Actors, ct).ConfigureAwait(false);
         int recovered = 0;
         foreach (var entry in entries)
@@ -438,15 +457,34 @@ public sealed class OrgFabricEngine : IOrgIngressEngine, IOutboxStatsSource, IAs
     public ValueTask DisposeAsync()
     {
         lock (_disposeLock)
-            return new ValueTask(_disposeTask ??= DisposeCoreAsync());
+        {
+            if (_disposeTask is null)
+            {
+                _disposed = true;
+                if (_activeDeliveries == 0)
+                {
+                    _shutdownComplete = true;
+                    _deliveriesDrained.TrySetResult();
+                }
+                _disposeTask = DisposeCoreAsync();
+            }
+            return new ValueTask(_disposeTask);
+        }
     }
 
     private async Task DisposeCoreAsync()
     {
-        _disposed = true;
-        // Deliveries that a sweep left running still use what is disposed below. One that hangs is left behind.
-        for (var (slot, limit) = (0, DateTime.UtcNow.AddSeconds(5)); slot < RecoveryConcurrency; slot++)
-            if (!await _recoverySlots.WaitAsync(limit > DateTime.UtcNow ? limit - DateTime.UtcNow : TimeSpan.Zero).ConfigureAwait(false)) break;
+        try { await _deliveriesDrained.Task.WaitAsync(TimeSpan.FromSeconds(5)).ConfigureAwait(false); }
+        catch (TimeoutException)
+        {
+            // An adapter that ignores cancellation may outlive shutdown; its delivery must not continue once it returns.
+            lock (_disposeLock) _shutdownComplete = true;
+            try { _shutdown.Cancel(); }
+            catch (AggregateException ex)
+            {
+                _events.WriteError($"[autoorg.shutdown] cancellation callback failed: {ex}");
+            }
+        }
         _outboxLeases.Close();
         await InternalDelivery.DisposeAsync().ConfigureAwait(false);
         await Timers.DisposeAsync().ConfigureAwait(false);
@@ -471,6 +509,57 @@ public sealed class OrgFabricEngine : IOrgIngressEngine, IOutboxStatsSource, IAs
         if (Sandboxes is not null)
         {
             try { await Sandboxes.DisposeAsync().ConfigureAwait(false); } catch { }
+        }
+        _shutdown.Dispose();
+    }
+
+    /// <summary>Admits a root delivery before shutdown, or a scheduler/recovery continuation while it is still draining.</summary>
+    private DeliveryLease EnterDelivery(CancellationToken ct, bool allowClosing = false)
+    {
+        lock (_disposeLock)
+        {
+            if (_disposed && (!allowClosing || _shutdownComplete))
+                throw new ObjectDisposedException(nameof(OrgFabricEngine));
+            var linked = CancellationTokenSource.CreateLinkedTokenSource(ct, _shutdown.Token);
+            _activeDeliveries++;
+            return new DeliveryLease(this, linked);
+        }
+    }
+
+    private void LeaveDelivery()
+    {
+        lock (_disposeLock)
+        {
+            if (--_activeDeliveries == 0 && _disposed)
+            {
+                _shutdownComplete = true;
+                _deliveriesDrained.TrySetResult();
+            }
+        }
+    }
+
+    private Task TrackDeliveryAsync(Func<CancellationToken, Task> work, CancellationToken ct, bool allowClosing = false)
+    {
+        var delivery = EnterDelivery(ct, allowClosing);
+        return RunTrackedAsync(delivery, work);
+    }
+
+    private static async Task RunTrackedAsync(DeliveryLease delivery, Func<CancellationToken, Task> work)
+    {
+        using (delivery)
+            await work(delivery.Token).ConfigureAwait(false);
+    }
+
+    private sealed class DeliveryLease(OrgFabricEngine engine, CancellationTokenSource linked) : IDisposable
+    {
+        private int _disposed;
+        public CancellationToken Token => linked.Token;
+
+        public void Dispose()
+        {
+            if (Interlocked.Exchange(ref _disposed, 1) != 0) return;
+            linked.Dispose();
+            engine.LeaveDelivery();
         }
     }
 
@@ -737,9 +826,9 @@ public sealed class OrgFabricEngine : IOrgIngressEngine, IOutboxStatsSource, IAs
         _events.EmitNodeStatus(env.CorrelationId, env.Sender, "idle");
     }
 
-    private void ValidateSubmission(string correlationId, string msgType, IReadOnlyDictionary<string, object?> payload)
+    private void ValidateSubmission(string correlationId, string msgType, IReadOnlyDictionary<string, object?> payload, bool allowClosing = false)
     {
-        if (_disposed) throw new ObjectDisposedException(nameof(OrgFabricEngine));
+        if (_disposed && !allowClosing) throw new ObjectDisposedException(nameof(OrgFabricEngine));
         ArgumentException.ThrowIfNullOrWhiteSpace(correlationId);
         ArgumentNullException.ThrowIfNull(payload);
         OrgValueTypes.ValidateIngressPayload(Current.Spec, msgType, payload);
@@ -772,20 +861,29 @@ public sealed class OrgFabricEngine : IOrgIngressEngine, IOutboxStatsSource, IAs
         int hopCount,
         string? rootEnvelopeId = null)
     {
-        ValidateSubmission(correlationId, msgType, payload);
-        var context = _enclosing.Begin();
-        context = context with
+        var delivery = EnterDelivery(ct);
+        try
         {
-            InboxRoot = rootEnvelopeId ?? context.InboxRoot,
-            HopCount = hopCount,
-            IngressRoot = ingressRoot,
-            // Nobody reads this list: the caller asked to leave the batches for recovery.
-            Committed = receiverCommitOnly ? [] : null
-        };
-        var id = envelopeId ?? $"env_{Guid.NewGuid():N}"[..16];
-        var env = new OrgEnvelope(id, correlationId, externalSender, target, msgType, payload, context.InboxRoot ?? id);
-        RecordExternalInput(env);
-        return RouteAsync(env, context, ct);
+            ValidateSubmission(correlationId, msgType, payload, allowClosing: true);
+            var context = _enclosing.Begin();
+            context = context with
+            {
+                InboxRoot = rootEnvelopeId ?? context.InboxRoot,
+                HopCount = hopCount,
+                IngressRoot = ingressRoot,
+                // Nobody reads this list: the caller asked to leave the batches for recovery.
+                Committed = receiverCommitOnly ? [] : null
+            };
+            var id = envelopeId ?? $"env_{Guid.NewGuid():N}"[..16];
+            var env = new OrgEnvelope(id, correlationId, externalSender, target, msgType, payload, context.InboxRoot ?? id);
+            RecordExternalInput(env);
+            return RunTrackedAsync(delivery, token => RouteAsync(env, context, token));
+        }
+        catch
+        {
+            delivery.Dispose();
+            throw;
+        }
     }
 
     /// <summary>
@@ -824,9 +922,9 @@ public sealed class OrgFabricEngine : IOrgIngressEngine, IOutboxStatsSource, IAs
 
         var context = _enclosing.Begin() with { CheckWindow = firstFailedAtUtc is null ? null : CheckWindow, FailingSince = () => firstFailedAtUtc };
         var root = inboxRootEnvelopeId ?? context.InboxRoot ?? envelopeId;
-        return RouteAsync(
+        return TrackDeliveryAsync(token => RouteAsync(
             new OrgEnvelope(envelopeId, correlationId, sender, target, msgType, payload, root),
-            context with { InboxRoot = root, Internal = isStored, Retry = isRetry, HopCount = hopCount }, ct);
+            context with { InboxRoot = root, Internal = isStored, Retry = isRetry, HopCount = hopCount }, token), ct);
     }
 
     /// <summary>
@@ -841,7 +939,9 @@ public sealed class OrgFabricEngine : IOrgIngressEngine, IOutboxStatsSource, IAs
 
     public async Task<IngressHandoff> SubmitExternalWithHandoffAsync(OrgEnvelope env, CancellationToken ct, bool awaitForwardedCascade, int hopCount)
     {
-        ValidateSubmission(env.CorrelationId, env.MsgType, env.Payload);
+        using var delivery = EnterDelivery(ct);
+        ct = delivery.Token;
+        ValidateSubmission(env.CorrelationId, env.MsgType, env.Payload, allowClosing: true);
         RecordExternalInput(env);
         var context = _enclosing.Begin();
         var root = env.RootEnvelopeId ?? context.InboxRoot ?? env.EnvelopeId;
@@ -881,6 +981,8 @@ public sealed class OrgFabricEngine : IOrgIngressEngine, IOutboxStatsSource, IAs
     /// </summary>
     public async Task<bool> DeliverPendingAsync(IngressHandoff handoff, CancellationToken ct = default, bool awaitForwardedCascade = false)
     {
+        using var delivery = EnterDelivery(ct);
+        ct = delivery.Token;
         var tally = new DeliveryTally();
         foreach (var batch in handoff.Pending)
         {
@@ -917,9 +1019,15 @@ public sealed class OrgFabricEngine : IOrgIngressEngine, IOutboxStatsSource, IAs
 
     public async Task<int> PollDueRemindersAsync(CancellationToken ct = default)
     {
+        using var delivery = EnterDelivery(ct);
+        ct = delivery.Token;
         var due = await Reminders.ClaimDueAsync(ct: ct).ConfigureAwait(false);
         foreach (var tick in due)
+        {
+            ct.ThrowIfCancellationRequested();
             await ReminderScheduler.DispatchTickAsync(Reminders, DispatchReminderTickAsync, tick, ct).ConfigureAwait(false);
+        }
+        ct.ThrowIfCancellationRequested();
         return due.Count;
     }
 
@@ -930,14 +1038,14 @@ public sealed class OrgFabricEngine : IOrgIngressEngine, IOutboxStatsSource, IAs
             payload[decl.KeyBy.Name] = tick.Key;
         var schedTag = string.IsNullOrEmpty(tick.ScheduleId) ? "" : $"{tick.ScheduleId}_";
         var envId = $"rem_{tick.ActorName}_{tick.Key}_{tick.ReminderName}_{schedTag}{tick.TickSeq}";
-        return SubmitExternalAsync(
-            tick.CorrelationId,
-            OrgStepKernel.ReminderSender,
-            tick.ActorName,
-            OrgStepKernel.ReminderMsgType(tick.ReminderName),
-            payload,
-            envId,
-            ct);
+        return SubmitScheduledAsync(tick.CorrelationId, OrgStepKernel.ReminderSender, tick.ActorName,
+            OrgStepKernel.ReminderMsgType(tick.ReminderName), payload, envId, ct);
+    }
+
+    private async Task DispatchReminderWithAcknowledgementAsync(DueReminderTick tick, CancellationToken ct)
+    {
+        using var delivery = EnterDelivery(ct, allowClosing: true);
+        await ReminderScheduler.DispatchTickAsync(Reminders, DispatchReminderTickAsync, tick, delivery.Token).ConfigureAwait(false);
     }
 
     private Task DispatchTimerFireAsync(ScheduledTimerFire fire, CancellationToken ct)
@@ -946,14 +1054,27 @@ public sealed class OrgFabricEngine : IOrgIngressEngine, IOutboxStatsSource, IAs
         if (Current.Actors.TryGetValue(fire.ActorName, out var decl) && decl.KeyBy is not null)
             payload[decl.KeyBy.Name] = fire.Key;
         var envId = $"tmr_{fire.ActorName}_{fire.Key}_{fire.TimerName}_{fire.ScheduleId}_{fire.TickSeq}";
-        return SubmitExternalAsync(
-            fire.CorrelationId,
-            OrgStepKernel.TimerSender,
-            fire.ActorName,
-            OrgStepKernel.TimerMsgType(fire.TimerName),
-            payload,
-            envId,
-            ct);
+        return SubmitScheduledAsync(fire.CorrelationId, OrgStepKernel.TimerSender, fire.ActorName,
+            OrgStepKernel.TimerMsgType(fire.TimerName), payload, envId, ct);
+    }
+
+    private Task SubmitScheduledAsync(string correlationId, string sender, string target, string msgType,
+        Dictionary<string, object?> payload, string envelopeId, CancellationToken ct)
+    {
+        var delivery = EnterDelivery(ct, allowClosing: true);
+        try
+        {
+            ValidateSubmission(correlationId, msgType, payload, allowClosing: true);
+            var context = _enclosing.Begin();
+            var env = new OrgEnvelope(envelopeId, correlationId, sender, target, msgType, payload, context.InboxRoot ?? envelopeId);
+            RecordExternalInput(env);
+            return RunTrackedAsync(delivery, token => RouteAsync(env, context, token));
+        }
+        catch
+        {
+            delivery.Dispose();
+            throw;
+        }
     }
 
     /// <summary>
@@ -963,13 +1084,23 @@ public sealed class OrgFabricEngine : IOrgIngressEngine, IOutboxStatsSource, IAs
     /// <param name="minAge">Zero for everything that is due, when a host starts.</param>
     public async Task<int> RecoverStaleDistributedOutboxesAsync(TimeSpan minAge, CancellationToken ct = default)
     {
+        var callerToken = ct;
+        using var delivery = EnterDelivery(ct);
+        ct = delivery.Token;
         var stale = await ActorStore.LoadStalePendingOutboxesAsync(Current.Actors, minAge, ct).ConfigureAwait(false);
         // Several actors at once, those that never failed first: a tool that is down can hold each of its calls until they time out.
         var waiting = new ConcurrentQueue<ActorPersistedEntry>(stale.OrderBy(entry => entry.PendingBatches.Any(b => b.FirstFailedAtUtc is not null)));
         var recovered = 0;
         var workers = new List<Task>();
-        while (workers.Count < Math.Min(stale.Count, RecoveryConcurrency) && _recoverySlots.Wait(0, CancellationToken.None))
-            workers.Add(Task.Run(WorkAsync, CancellationToken.None));
+        while (workers.Count < Math.Min(stale.Count, RecoveryConcurrency))
+        {
+            ct.ThrowIfCancellationRequested();
+            if (!_recoverySlots.Wait(0, CancellationToken.None)) break;
+            DeliveryLease worker;
+            try { worker = EnterDelivery(callerToken, allowClosing: true); }
+            catch { _recoverySlots.Release(); throw; }
+            workers.Add(Task.Run(() => RunTrackedAsync(worker, WorkAsync), CancellationToken.None));
+        }
 
         // A call that hangs keeps its slot, but the next sweep must still find what the other actors have to retry.
         try { await Task.WhenAll(workers).WaitAsync(RecoveryWait, CancellationToken.None).ConfigureAwait(false); }
@@ -977,18 +1108,18 @@ public sealed class OrgFabricEngine : IOrgIngressEngine, IOutboxStatsSource, IAs
         ct.ThrowIfCancellationRequested();
         return Volatile.Read(ref recovered);
 
-        async Task WorkAsync()
+        async Task WorkAsync(CancellationToken token)
         {
             try
             {
-                while (!ct.IsCancellationRequested && waiting.TryDequeue(out var candidate))
+                while (!token.IsCancellationRequested && waiting.TryDequeue(out var candidate))
                 {
                     if (!Current.Actors.TryGetValue(candidate.ActorName, out var actor)) continue;
                     foreach (var batch in candidate.PendingBatches)
                     {
                         try
                         {
-                            if (!await DeliverStoredAsync((actor, candidate.Key, batch), _enclosing.Begin(), ct).ConfigureAwait(false)) continue;
+                            if (!await DeliverStoredAsync((actor, candidate.Key, batch), _enclosing.Begin(), token).ConfigureAwait(false)) continue;
                             OrgTelemetry.OutboxRecovered.Add(1,
                                 new KeyValuePair<string, object?>("org.name", Current.Spec.Name),
                                 new KeyValuePair<string, object?>("reason", minAge == TimeSpan.Zero ? "startup" : "reaper"));
@@ -998,7 +1129,7 @@ public sealed class OrgFabricEngine : IOrgIngressEngine, IOutboxStatsSource, IAs
                         {
                             // Failure and dead-letter transition were already recorded on the batch.
                         }
-                        if (ct.IsCancellationRequested) return;
+                        if (token.IsCancellationRequested) return;
                     }
                 }
             }
@@ -1183,9 +1314,15 @@ public sealed class OrgFabricEngine : IOrgIngressEngine, IOutboxStatsSource, IAs
 
     public async Task DeliverOutputAsync(ExternalOutputEvent output, CancellationToken ct)
     {
+        using var delivery = EnterDelivery(ct, allowClosing: _enclosing.Exists);
+        ct = delivery.Token;
         if (DeliverExternalOutput is { } deliveries)
             foreach (Func<ExternalOutputEvent, CancellationToken, Task> deliver in deliveries.GetInvocationList())
+            {
+                ct.ThrowIfCancellationRequested();
                 await deliver(output, ct).ConfigureAwait(false);
+            }
+        ct.ThrowIfCancellationRequested();
         RecordExternalOutput(output);
     }
 
