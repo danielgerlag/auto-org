@@ -1,3 +1,4 @@
+using System.IO.Compression;
 using System.Reflection;
 using System.Runtime.Loader;
 using AutoOrg.Core;
@@ -10,6 +11,8 @@ namespace AutoOrg.Server;
 internal static class ServerPlugins
 {
     private static readonly Assembly[] Shared = [
+        // Hosted control-plane stores and package stores must share the Npgsql pool and exception types.
+        typeof(Persistence.Postgres.PostgresConnectionSource).Assembly, typeof(Npgsql.NpgsqlConnection).Assembly,
         typeof(IAutoOrgPlugin).Assembly, typeof(IMessagingProviderFactory).Assembly,
         typeof(RuntimeProviders).Assembly, typeof(IOrgModelDriverFactory).Assembly,
         typeof(Microsoft.Agents.AI.AIAgent).Assembly, typeof(Microsoft.Extensions.AI.IChatClient).Assembly
@@ -17,11 +20,16 @@ internal static class ServerPlugins
 
     private static HashSet<string> Requested(OrgRuntimeConfig config)
     {
-        var names = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        // The local package provides the implicit in-memory defaults.
+        var names = new HashSet<string>(StringComparer.OrdinalIgnoreCase) { "memory:in_memory" };
         if (config.Messaging is { } bindings)
             foreach (var connection in bindings.Connections.Values) names.Add($"messaging:{connection.Provider}");
         if (config.MemoryBindings is { } stores)
-            foreach (var store in stores.Values) names.Add($"memory:{store.Backend}");
+            foreach (var store in stores.Values)
+            {
+                names.Add($"memory:{store.Backend}");
+                if (store.Backend is "foundry_embeddings" or "postgres_pgvector") names.Add("model:foundry");
+            }
         foreach (var tier in config.ModelTiers.Values)
         {
             names.Add($"model:{tier.Provider}");
@@ -37,55 +45,102 @@ internal static class ServerPlugins
         return names;
     }
 
-    // Null config means explicit verification of the entire directory.
+    private sealed record Bundle(PluginManifest Manifest, Lazy<Assembly> Assembly);
+
+    // Embedded ZIPs keep the standalone distribution self contained. Extract only selected
+    // packages, once per process. Provider instances remain scoped to their owning host.
+    private static readonly Lazy<Bundle[]> Bundles = new(() =>
+    {
+        var host = typeof(ServerPlugins).Assembly;
+        return host.GetManifestResourceNames()
+            .Where(name => name.StartsWith("plugins/", StringComparison.Ordinal) && name.EndsWith(".zip", StringComparison.Ordinal))
+            .Order(StringComparer.Ordinal).Select(name =>
+            {
+                using var zip = new ZipArchive(host.GetManifestResourceStream(name)!, ZipArchiveMode.Read);
+                using var json = zip.GetEntry("plugin.json")!.Open();
+                var manifest = PluginPackages.Parse(json, name["plugins/".Length..^4]);
+                return new Bundle(manifest, new Lazy<Assembly>(() =>
+                {
+                    var directory = Directory.CreateTempSubdirectory("aorg-plugin-");
+                    AppDomain.CurrentDomain.ProcessExit += (_, _) =>
+                    {
+                        try { directory.Delete(recursive: true); }
+                        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { }
+                    };
+                    using var stream = host.GetManifestResourceStream(name)!;
+                    PluginPackages.UnpackBundle(stream, directory.FullName, manifest);
+                    return Open(directory.FullName, manifest);
+                }));
+            }).ToArray();
+    });
+
+    public static IEnumerable<PluginManifest> Bundled => Bundles.Value.Select(b => b.Manifest);
+
+    private static Assembly Open(string directory, PluginManifest package)
+    {
+        var path = Path.Combine(directory, package.EntryAssembly);
+        return new PluginContext(path).LoadFromAssemblyPath(path);
+    }
+
+    // Null config means explicit verification of the entire catalog.
     public static ServerProviders Load(string? root, OrgRuntimeConfig? config = null, Action<string, string>? verified = null)
     {
-        var providers = ApplianceHostBuilder.Defaults();
-        if (root != null)
+        var providers = new ServerProviders();
+        var requested = config is null ? null : Requested(config);
+        string? id = null;
+        try
         {
-            if (!Directory.Exists(root))
-                throw new OrgBindingsValidationException($"Expected an existing plugin directory: '{root}'.");
-            root = Path.GetFullPath(root);
-            string? id = null;
-            try
+            if (Bundles.Value.Length == 0) throw new InvalidDataException("Missing server plugin bundle.");
+            foreach (var bundle in Bundles.Value)
             {
-                foreach (var package in PluginPackages.List(root, config is null ? null : Requested(config)))
+                id = bundle.Manifest.Id;
+                if (requested == null || bundle.Manifest.Exports.Any(requested.Contains))
+                    Register(providers, bundle.Manifest, bundle.Assembly.Value, verified);
+            }
+            if (root != null)
+            {
+                id = null;
+                root = Path.GetFullPath(root);
+                foreach (var package in PluginPackages.List(root, requested))
                 {
                     id = package.Id;
-                    var before = providers.Exports.ToHashSet(StringComparer.Ordinal);
-                    var entry = Path.Combine(root, id, package.EntryAssembly);
-                    var assembly = new PluginContext(entry).LoadFromAssemblyPath(entry);
-                    if (package.EntryType is { } typeName)
-                    {
-                        var type = assembly.GetType(typeName, throwOnError: true)!;
-                        if (!type.IsVisible || !typeof(IAutoOrgPlugin).IsAssignableFrom(type))
-                            throw new InvalidDataException($"Expected a public IAutoOrgPlugin: {typeName}");
-                        ((IAutoOrgPlugin)Activator.CreateInstance(type)!).Register(providers);
-                    }
-                    else
-                    {
-                        foreach (var factory in MessagingProviders.Discover([assembly]).Values)
-                            providers.RegisterMessaging(factory);
-                    }
-                    var added = providers.Exports.Except(before).ToHashSet(StringComparer.Ordinal);
-                    if (!added.SetEquals(package.Exports))
-                        throw new InvalidDataException($"Unexpected plugin exports [{string.Join(", ", added)}].");
-                    foreach (var export in added.Order(StringComparer.Ordinal)) verified?.Invoke(id, export);
+                    PluginPackages.EnsureExternal(package);
+                    Register(providers, package, Open(Path.Combine(root, id), package), verified);
                 }
             }
-            catch (Exception ex) when (ex is not OutOfMemoryException)
+            return providers;
+        }
+        catch (Exception ex) when (ex is not OutOfMemoryException)
+        {
+            throw new OrgBindingsValidationException($"Cannot load plugin '{id}' ({root ?? "bundled"}): {ex.GetBaseException().Message}");
+        }
+    }
+
+    private static void Register(ServerProviders providers, PluginManifest package, Assembly assembly,
+        Action<string, string>? verified)
+    {
+        var before = providers.Exports.ToHashSet(StringComparer.Ordinal);
+        if (package.EntryType is { } typeName)
+        {
+            var type = assembly.GetType(typeName, throwOnError: true)!;
+            if (!type.IsVisible) throw new InvalidDataException($"Expected a public plugin type: {typeName}");
+            switch (Activator.CreateInstance(type))
             {
-                throw new OrgBindingsValidationException($"Cannot load plugin '{id}' from '{root}': {ex.GetBaseException().Message}");
+                case IAutoOrgPlugin plugin: plugin.Register(providers); break;
+                case IRuntimePlugin runtime: runtime.Register(providers); break;
+                case IOrgModelDriverFactory model: providers.RegisterModel(model); break;
+                default: throw new InvalidDataException($"Unsupported plugin type: {typeName}");
             }
         }
-        // Explicit installations may replace a bundled transport. Two installations cannot claim the same name.
-        IMessagingProviderFactory[] bundled = [
-            new Messaging.Amqp.AmqpProviderFactory(), new Messaging.Aws.AwsMessagingProviderFactory(),
-            new Messaging.AzureStorage.AzureStorageFactory(), new Messaging.Kafka.KafkaProviderFactory()
-        ];
-        foreach (var factory in bundled)
-            if (!providers.Messaging.ContainsKey(factory.Provider)) providers.RegisterMessaging(factory);
-        return providers;
+        else
+        {
+            foreach (var factory in MessagingProviders.Discover([assembly]).Values)
+                providers.RegisterMessaging(factory);
+        }
+        var added = providers.Exports.Except(before).ToHashSet(StringComparer.Ordinal);
+        if (!added.SetEquals(package.Exports))
+            throw new InvalidDataException($"Unexpected plugin exports [{string.Join(", ", added)}].");
+        foreach (var export in added.Order(StringComparer.Ordinal)) verified?.Invoke(package.Id, export);
     }
 
     private sealed class PluginContext(string entry) : AssemblyLoadContext(Path.GetFileNameWithoutExtension(entry))

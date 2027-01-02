@@ -29,7 +29,7 @@ For a different protocol, [build a provider](/messaging/providers).
 
 ## Install the provider
 
-`aorg-server` [bundles all four providers](/server#distributing-trusted-messaging-plugins). Broker bindings require appliance mode and persistent storage.
+For `aorg-server`, [install the transport package](/server#distributing-trusted-messaging-plugins) on every replica. Broker bindings require appliance mode and persistent storage.
 
 If you host the organization yourself, use the package for your language.
 In .NET, [register the factory](https://github.com/danielgerlag/auto-org/blob/main/examples/EventDrivenOrders/maf/Program.cs).

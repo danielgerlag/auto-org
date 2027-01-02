@@ -2,11 +2,31 @@ using AutoOrg.Core;
 
 namespace AutoOrg.Runtime;
 
+/// <summary>Registration entry point for framework-independent provider packages.</summary>
+public interface IRuntimePlugin
+{
+    void Register(RuntimeProviders providers);
+}
+
 /// <summary>Per-host providers. Populate before constructing the engine.</summary>
 public class RuntimeProviders
 {
     /// <summary>Compatibility adapter for embedded hosts using static factories.</summary>
     public static RuntimeProviders Global { get; } = new();
+
+    // Local factories delegate to the runtime's standalone implementations, which are
+    // already available in control-plane mode. Don't register them recursively.
+    internal void RegisterGlobalBackends()
+    {
+        foreach (var (name, factory) in Actor.Where(p => p.Key != "json_dir")) Global.RegisterActor(name, factory);
+        foreach (var (name, factory) in Thread.Where(p => p.Key != "json_dir")) Global.RegisterThread(name, factory);
+        foreach (var (name, factory) in Inbox.Where(p => p.Key != "json_dir")) Global.RegisterInbox(name, (binding, root) => factory(binding, root, null));
+        foreach (var (name, factory) in Reminder.Where(p => p.Key != "json_dir")) Global.RegisterReminder(name, (binding, root) => factory(binding, root, null));
+        foreach (var (name, factory) in File.Where(p => p.Key is not ("local" or "file" or "filesystem")))
+            Global.RegisterFile(name, factory);
+        foreach (var (name, factory) in Memory) Global.RegisterMemory(name, factory);
+        foreach (var (name, factory) in Sandbox) Global.RegisterSandbox(name, factory);
+    }
 
     private readonly HashSet<string> _exports = new(StringComparer.Ordinal);
     public IEnumerable<string> Exports => _exports.Order(StringComparer.Ordinal);
@@ -34,18 +54,30 @@ public class RuntimeProviders
         else Add(Actor, "actor", name, factory);
     }
 
-    internal Dictionary<string, Func<ActorStoreBindingEntry, string?, IReminderStore>> Reminder { get; } = new(StringComparer.OrdinalIgnoreCase);
+    internal Dictionary<string, Func<ActorStoreBindingEntry, string?, TimeProvider?, IReminderStore>> Reminder { get; } = new(StringComparer.OrdinalIgnoreCase);
     public void RegisterReminder(string name, Func<ActorStoreBindingEntry, string?, IReminderStore> factory)
     {
         if (this == Global) ReminderStoreFactory.Register(name, factory);
-        else Add(Reminder, "reminder", name, factory);
+        else RegisterReminder(name, (binding, root, _) => factory(binding, root));
     }
 
-    internal Dictionary<string, Func<ActorStoreBindingEntry, string?, IInboxStore>> Inbox { get; } = new(StringComparer.OrdinalIgnoreCase);
+    public void RegisterReminder(string name, Func<ActorStoreBindingEntry, string?, TimeProvider?, IReminderStore> factory)
+    {
+        if (this == Global) throw new InvalidOperationException("Clock-aware stores require a scoped registry.");
+        Add(Reminder, "reminder", name, factory);
+    }
+
+    internal Dictionary<string, Func<ActorStoreBindingEntry, string?, TimeProvider?, IInboxStore>> Inbox { get; } = new(StringComparer.OrdinalIgnoreCase);
     public void RegisterInbox(string name, Func<ActorStoreBindingEntry, string?, IInboxStore> factory)
     {
         if (this == Global) InboxStoreFactory.Register(name, factory);
-        else Add(Inbox, "inbox", name, factory);
+        else RegisterInbox(name, (binding, root, _) => factory(binding, root));
+    }
+
+    public void RegisterInbox(string name, Func<ActorStoreBindingEntry, string?, TimeProvider?, IInboxStore> factory)
+    {
+        if (this == Global) throw new InvalidOperationException("Clock-aware stores require a scoped registry.");
+        Add(Inbox, "inbox", name, factory);
     }
 
     internal Dictionary<string, Func<ThreadStoreBindingEntry, string?, IAgentThreadStore>> Thread { get; } = new(StringComparer.OrdinalIgnoreCase);

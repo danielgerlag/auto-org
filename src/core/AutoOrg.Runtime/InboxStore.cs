@@ -256,7 +256,9 @@ public static class InboxStoreFactory
         EnsureSupported(binding, plugins);
         if (binding is null || string.Equals(binding.Backend, "in_memory", StringComparison.OrdinalIgnoreCase))
             return new InMemoryInboxStore(timeProvider);
-        if ((plugins?.Inbox.GetValueOrDefault(binding.Backend) ?? Registry.GetValueOrDefault(binding.Backend)) is { } factory)
+        if (plugins?.Inbox.GetValueOrDefault(binding.Backend) is { } scoped)
+            return scoped(binding, baseDirectory, timeProvider);
+        if (Registry.TryGetValue(binding.Backend, out var factory))
             return factory(binding, baseDirectory);
         var rel = string.IsNullOrWhiteSpace(binding.Path) ? "data/actors" : binding.Path;
         var root = baseDirectory ?? Directory.GetCurrentDirectory();

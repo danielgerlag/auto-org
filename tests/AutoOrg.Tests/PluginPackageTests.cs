@@ -39,6 +39,39 @@ public sealed class PluginPackageTests : IDisposable
         return Convert.ToHexString(SHA256.HashData(File.ReadAllBytes(Archive)));
     }
 
+    [Fact]
+    public void BundlesAreRealPackagesWithExactExports()
+    {
+        var packages = ServerPlugins.Bundled.ToDictionary(p => p.Id);
+        Assert.Equal(["bedrock", "copilot-sdk", "docker", "foundry", "github-copilot", "local", "openrouter", "postgres", "vertex"],
+            packages.Keys.Order(StringComparer.Ordinal));
+        Assert.Equal(["actor:postgres", "inbox:postgres", "memory:postgres_kv", "memory:postgres_log", "reminder:postgres", "thread:postgres"],
+            packages["postgres"].Exports.Order(StringComparer.Ordinal));
+        var loaded = ServerPlugins.Load(null);
+        Assert.Empty(loaded.Messaging);
+        Assert.Equal(packages.Values.SelectMany(p => p.Exports).Order(StringComparer.Ordinal), loaded.Exports);
+        Assert.Equal(6, loaded.Models.Count());
+        Assert.All(loaded.Models, factory => Assert.NotSame(System.Runtime.Loader.AssemblyLoadContext.Default,
+            System.Runtime.Loader.AssemblyLoadContext.GetLoadContext(factory.GetType().Assembly)));
+        Assert.Contains("sandbox:local_dir", loaded.Exports);
+        Assert.Contains("sandbox:docker", loaded.Exports);
+        Assert.DoesNotContain("memory:postgres_pgvector", loaded.Exports);
+        Assert.DoesNotContain("file:s3", loaded.Exports);
+        Assert.DoesNotContain("sandbox:k8s_agent_sandbox", loaded.Exports);
+    }
+
+    [Fact]
+    public void BindingsSelectWholePackages()
+    {
+        var config = new OrgRuntimeConfig(new Dictionary<string, ModelTierBinding> { ["tier"] = new("test", Provider: "vertex") },
+            new Dictionary<string, DecisionTierBinding>(), ActorBinding: new("postgres"));
+        var selected = ServerPlugins.Load(null, config);
+        Assert.Equal("vertex", Assert.Single(selected.Models).Name);
+        Assert.Contains("memory:postgres_log", selected.Exports);
+        Assert.Contains("inbox:postgres", selected.Exports);
+        Assert.DoesNotContain("sandbox:docker", selected.Exports);
+    }
+
     public sealed class CustomMemory : IAutoOrgPlugin
     {
         public void Register(ServerProviders providers)
@@ -59,11 +92,10 @@ public sealed class PluginPackageTests : IDisposable
         var backend = MemoryBackendFactory.Create("board", MemoryKind.Kv, binding, Root, embedder: null, plugins: plugins);
         Assert.IsType<InMemoryStoreBackend>(backend);
         Assert.Throws<InvalidOperationException>(() => MemoryBackendFactory.Create("board", MemoryKind.Kv, binding, Root));
-        Assert.Contains("messaging:kafka", plugins.Exports);
+        Assert.Empty(plugins.Messaging);
         Assert.Contains("memory:json_kv", plugins.Exports);
-        Assert.Contains("model:foundry", plugins.Exports);
-        Assert.Contains("actor:postgres", plugins.Exports);
-        Assert.Contains("sandbox:docker", plugins.Exports);
+        Assert.DoesNotContain("actor:postgres", plugins.Exports);
+        Assert.DoesNotContain("sandbox:docker", plugins.Exports);
         var writer = new StringWriter();
         Assert.Equal(0, PluginCommands.Run(["verify", "--all", "--plugin-dir", Root], writer, writer));
         Assert.Contains("Verified memory:sample_kv", writer.ToString());
@@ -71,6 +103,16 @@ public sealed class PluginPackageTests : IDisposable
         Assert.DoesNotContain("memory:sample_kv", ServerPlugins.Load(Root, config).Exports);
         Assert.Throws<OrgBindingsValidationException>(() => ServerPlugins.Load(Root, selected));
         Assert.Equal(1, PluginCommands.Run(["verify", "--all", "--plugin-dir", Root], writer, writer));
+    }
+
+    [Theory]
+    [InlineData("local", "memory:sample")]
+    [InlineData("other", "memory:postgres_log")]
+    public void CannotShadowBundledPackages(string id, string export)
+    {
+        var hash = Package(id, export: export);
+        Assert.Throws<InvalidDataException>(() => PluginPackages.Install(Root, Archive, hash));
+        Assert.Empty(Directory.EnumerateFileSystemEntries(Root));
     }
 
     [Fact]

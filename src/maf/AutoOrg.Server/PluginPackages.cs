@@ -57,6 +57,7 @@ internal static class PluginPackages
         {
             Extract(zip, stage);
             var manifest = Read(stage, expectedId);
+            EnsureExternal(manifest);
             if (expectedVersion != null && manifest.Version != expectedVersion)
                 throw new InvalidDataException("Plugin version differs from the requested OCI tag.");
             var destination = Path.Combine(root, manifest.Id);
@@ -68,6 +69,18 @@ internal static class PluginPackages
         finally
         {
             if (Directory.Exists(stage)) Directory.Delete(stage, recursive: true);
+        }
+    }
+
+    internal static void EnsureExternal(PluginManifest package)
+    {
+        foreach (var bundled in ServerPlugins.Bundled)
+        {
+            if (bundled.Id == package.Id)
+                throw new InvalidDataException($"Package '{package.Id}' is bundled with this server.");
+            var conflict = package.Exports.Intersect(bundled.Exports, StringComparer.OrdinalIgnoreCase).FirstOrDefault();
+            if (conflict != null)
+                throw new InvalidDataException($"Export '{conflict}' belongs to bundled package '{bundled.Id}'.");
         }
     }
 
@@ -139,20 +152,8 @@ internal static class PluginPackages
         RejectLink(path);
         var file = Path.Combine(path, "plugin.json");
         RejectLink(file);
-        var manifest = JsonSerializer.Deserialize<PluginManifest>(File.ReadAllBytes(file), Json)
-            ?? throw new InvalidDataException("Missing plugin manifest.");
-        ValidateId(manifest.Id);
-        var exports = manifest.Exports;
-        if (manifest.ContractVersion != 1 || manifest.SchemaVersion != 2 || exports.Length == 0
-            || manifest.Schemas?.Any(pair => !exports.Contains(pair.Key) || pair.Value.ValueKind != JsonValueKind.Object) == true
-            || exports.Distinct(StringComparer.OrdinalIgnoreCase).Count() != exports.Length
-            || exports.Any(e => e is null || !Regex.IsMatch(e,
-                @"\A(messaging|memory|model|sandbox|actor|thread|file|inbox|reminder):[a-zA-Z0-9_.-]+\z"))
-            || (manifest.EntryType is null && exports.Any(e => !e.StartsWith("messaging:", StringComparison.Ordinal)))
-            || (expectedId != null && manifest.Id != expectedId)
-            || !Regex.IsMatch(manifest.Version, @"\A[0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z.-]+)?\z")
-            || !SafeName(manifest.EntryAssembly) || !manifest.EntryAssembly.EndsWith(".dll", StringComparison.Ordinal))
-            throw new InvalidDataException("Invalid or incompatible plugin manifest.");
+        using var stream = File.OpenRead(file);
+        var manifest = Parse(stream, expectedId);
         if (requested != null && !manifest.Exports.Any(requested.Contains))
             return manifest;
         var assembly = Path.Combine(path, manifest.EntryAssembly);
@@ -175,5 +176,31 @@ internal static class PluginPackages
                 && dll.ValueKind == JsonValueKind.Object))
             throw new InvalidDataException("Expected a portable .NET 10 plugin with matching dependencies.");
         return manifest;
+    }
+
+    internal static PluginManifest Parse(Stream stream, string? expectedId)
+    {
+        var manifest = JsonSerializer.Deserialize<PluginManifest>(stream, Json)
+            ?? throw new InvalidDataException("Missing plugin manifest.");
+        ValidateId(manifest.Id);
+        var exports = manifest.Exports;
+        if (manifest.ContractVersion != 1 || manifest.SchemaVersion != 2 || exports.Length == 0
+            || manifest.Schemas?.Any(pair => !exports.Contains(pair.Key) || pair.Value.ValueKind != JsonValueKind.Object) == true
+            || exports.Distinct(StringComparer.OrdinalIgnoreCase).Count() != exports.Length
+            || exports.Any(e => e is null || !Regex.IsMatch(e,
+                @"\A(messaging|memory|model|sandbox|actor|thread|file|inbox|reminder):[a-zA-Z0-9_.-]+\z"))
+            || (manifest.EntryType is null && exports.Any(e => !e.StartsWith("messaging:", StringComparison.Ordinal)))
+            || (expectedId != null && manifest.Id != expectedId)
+            || !Regex.IsMatch(manifest.Version, @"\A[0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z.-]+)?\z")
+            || !SafeName(manifest.EntryAssembly) || !manifest.EntryAssembly.EndsWith(".dll", StringComparison.Ordinal))
+            throw new InvalidDataException("Invalid or incompatible plugin manifest.");
+        return manifest;
+    }
+
+    internal static void UnpackBundle(Stream stream, string directory, PluginManifest expected)
+    {
+        using var archive = new ZipArchive(stream, ZipArchiveMode.Read);
+        Extract(archive, directory);
+        Read(directory, expected.Id);
     }
 }

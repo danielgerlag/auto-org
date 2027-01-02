@@ -31,7 +31,8 @@ internal static class PluginCommands
             }
             if (args is ["list", "--bundled"])
             {
-                foreach (var export in ServerPlugins.Load(null).Exports) output.WriteLine(export);
+                foreach (var package in ServerPlugins.Bundled)
+                    output.WriteLine($"{package.Id}\t{package.Version}\t{string.Join(", ", package.Exports)}");
                 return 0;
             }
             var registry = Environment.GetEnvironmentVariable("AORG_PLUGIN_REGISTRY") ?? PluginRegistry.Default;
@@ -39,6 +40,11 @@ internal static class PluginCommands
             {
                 registry = value;
                 args = args[..^2];
+            }
+            if (args is ["verify", "--all"])
+            {
+                ServerPlugins.Load(root, verified: (package, export) => output.WriteLine($"Verified {export} ({package})"));
+                return 0;
             }
             if (string.IsNullOrWhiteSpace(root))
                 throw new InvalidDataException("Specify --plugin-dir or AORG_PLUGIN_DIR.");
@@ -52,9 +58,6 @@ internal static class PluginCommands
                 case ["pull", var id, var version, "--sha256", var pin]:
                     var pulled = PluginRegistry.Pull(root, registry, id, version, pin);
                     output.WriteLine($"Installed {pulled.Id} {pulled.Version}");
-                    break;
-                case ["verify", "--all"]:
-                    ServerPlugins.Load(root, verified: (package, export) => output.WriteLine($"Verified {export} ({package})"));
                     break;
                 case ["schema", var export]:
                     var schemas = PluginPackages.List(root).Where(p => p.Schemas?.ContainsKey(export) == true).ToArray();

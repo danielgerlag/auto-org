@@ -90,7 +90,9 @@ public static class ReminderStoreFactory
         if (binding is null || string.Equals(binding.Backend, "in_memory", StringComparison.OrdinalIgnoreCase))
             return new InMemoryReminderStore(timeProvider);
 
-        if ((plugins?.Reminder.GetValueOrDefault(binding.Backend) ?? _registry.GetValueOrDefault(binding.Backend)) is { } customFactory)
+        if (plugins?.Reminder.GetValueOrDefault(binding.Backend) is { } scoped)
+            return scoped(binding, baseDirectory, timeProvider);
+        if (_registry.TryGetValue(binding.Backend, out var customFactory))
             return customFactory(binding, baseDirectory);
 
         if (string.Equals(binding.Backend, "json_dir", StringComparison.OrdinalIgnoreCase))

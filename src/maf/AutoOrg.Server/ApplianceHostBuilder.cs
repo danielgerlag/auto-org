@@ -1,25 +1,10 @@
 using System.Text.Json;
 using System.Text.Json.Nodes;
 using AutoOrg.Core;
-using AutoOrg.Plugin.Abstractions;
-using AutoOrg.Persistence.AzureStorage;
-using AutoOrg.Persistence.Cosmos;
-using AutoOrg.Persistence.Gcs;
-using AutoOrg.Persistence.Postgres;
-using AutoOrg.Persistence.S3;
 using AutoOrg.Runtime;
-using AutoOrg.Runtime.Bedrock;
 using AutoOrg.Runtime.Foundry;
-using AutoOrg.Runtime.GitHubCopilot;
-using AutoOrg.Runtime.CopilotSdk;
 using AutoOrg.Runtime.Maf;
-using AutoOrg.Runtime.OpenRouter;
 using AutoOrg.Runtime.Orleans;
-using AutoOrg.Runtime.Vertex;
-using AutoOrg.Sandbox.Daytona;
-using AutoOrg.Sandbox.Docker;
-using AutoOrg.Sandbox.E2B;
-using AutoOrg.Sandbox.Kubernetes;
 using AutoOrg.Telemetry.Otlp;
 using AutoOrg.Verify;
 using AutoOrg.Visualizer;
@@ -93,51 +78,15 @@ public sealed class BuiltApplianceServer : IAsyncDisposable
 
 public static class ApplianceHostBuilder
 {
-    internal static ServerProviders Defaults()
+    // The control plane also constructs stores outside an appliance's OrgRuntimeConfig.
+    private static readonly Lazy<bool> ControlPlanePlugins = new(() =>
     {
-        var providers = new ServerProviders();
-        PostgresPersistence.Register(providers);
-        AzureStoragePersistence.Register(providers);
-        CosmosPersistence.Register(providers);
-        GcsPersistence.Register(providers);
-        S3Persistence.Register(providers);
-        providers.RegisterModel(new FoundryChatDriverFactory());
-        providers.RegisterModel(new BedrockDriverFactory());
-        providers.RegisterModel(new OpenRouterDriverFactory());
-        providers.RegisterModel(new VertexDriverFactory());
-        providers.RegisterModel(new GitHubCopilotDriverFactory());
-        providers.RegisterModel(new CopilotSdkDriverFactory());
-        DaytonaSandboxProviders.Register(providers);
-        DockerSandboxProviders.Register(providers);
-        E2BSandboxProviders.Register(providers);
-        KubernetesSandboxProviders.Register(providers);
-        MemoryBackendFactory.RegisterDefaults(providers);
-        return providers;
-    }
-
-    private static int _pluginsRegistered;
-
-    private static void EnsurePluginsRegistered()
-    {
-        if (Interlocked.Exchange(ref _pluginsRegistered, 1) == 0)
-        {
-            PostgresPersistence.Register();
-            AzureStoragePersistence.Register();
-            CosmosPersistence.Register();
-            GcsPersistence.Register();
-            S3Persistence.Register();
-            FoundryModelDriver.Register();
-            BedrockModelDriver.Register();
-            OpenRouterModelDriver.Register();
-            VertexModelDriver.Register();
-            GitHubCopilotModelDriver.Register();
-            CopilotSdkModelDriver.Register();
-            DaytonaSandboxProviders.Register();
-            DockerSandboxProviders.Register();
-            E2BSandboxProviders.Register();
-            KubernetesSandboxProviders.Register();
-        }
-    }
+        var providers = ServerPlugins.Load(null);
+        foreach (var model in providers.Models) OrgModelDriverRegistry.Register(model);
+        providers.RegisterGlobalBackends();
+        FoundryModelDriver.RegisterSandboxAuthentication();
+        return true;
+    });
 
     public static async Task<BuiltApplianceServer> BuildAsync(AutoOrgServerOptions options, CancellationToken ct = default)
     {
@@ -145,7 +94,7 @@ public static class ApplianceHostBuilder
             _ = options.EffectiveOrleansProvider;
         if (string.Equals(options.Mode, "api", StringComparison.OrdinalIgnoreCase))
         {
-            EnsurePluginsRegistered();
+            _ = ControlPlanePlugins.Value;
             return await ControlPlaneHostBuilder.BuildAsync(options, ct).ConfigureAwait(false);
         }
 

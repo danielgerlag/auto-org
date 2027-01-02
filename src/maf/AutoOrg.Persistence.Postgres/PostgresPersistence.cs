@@ -15,21 +15,31 @@ public static class PostgresPersistence
 {
     public static void Register() => Register(RuntimeProviders.Global);
 
+    // Stores are found by name alone, so organizations that share a database need a `scope`.
+    private static string Scoped(string storeName, MemoryBindingEntry binding) => binding.Options?.GetValueOrDefault("scope") is { Length: > 0 } scope ? $"{scope}::{storeName}" : storeName;
+
     public static void Register(RuntimeProviders providers)
     {
-        // Stores are found by name alone, so organizations that share a database need a `scope`.
-        static string Scoped(string storeName, MemoryBindingEntry binding) => binding.Options?.GetValueOrDefault("scope") is { Length: > 0 } scope ? $"{scope}::{storeName}" : storeName;
-        providers.RegisterMemory("postgres_kv", (storeName, kind, binding, _, _) =>
-            new PostgresKvMemoryBackend(Scoped(storeName, binding), kind, PostgresConnectionSource.ForBinding(binding.Options, "postgres_kv")));
+        RegisterStores(providers);
+        RegisterPgvector(providers);
+    }
 
-        providers.RegisterMemory("postgres_log", (storeName, _, binding, _, _) =>
-            new PostgresHashLogMemoryBackend(Scoped(storeName, binding), PostgresConnectionSource.ForBinding(binding.Options, "postgres_log")));
-
+    public static void RegisterPgvector(RuntimeProviders providers)
+    {
         providers.RegisterMemory("postgres_pgvector", (storeName, _, binding, _, embedder) =>
         {
             var dims = binding.Options is not null && binding.Options.TryGetValue("dimensions", out var ds) && int.TryParse(ds, out var d) ? d : 1536;
             return new PostgresPgVectorMemoryBackend(Scoped(storeName, binding), PostgresConnectionSource.ForBinding(binding.Options, "postgres_pgvector"), embedder, binding.Deployment, dims);
         });
+    }
+
+    public static void RegisterStores(RuntimeProviders providers)
+    {
+        providers.RegisterMemory("postgres_kv", (storeName, kind, binding, _, _) =>
+            new PostgresKvMemoryBackend(Scoped(storeName, binding), kind, PostgresConnectionSource.ForBinding(binding.Options, "postgres_kv")));
+
+        providers.RegisterMemory("postgres_log", (storeName, _, binding, _, _) =>
+            new PostgresHashLogMemoryBackend(Scoped(storeName, binding), PostgresConnectionSource.ForBinding(binding.Options, "postgres_log")));
 
         providers.RegisterActor("postgres", (binding, _) =>
             new PostgresActorStateStore(PostgresConnectionSource.ForBinding(binding.Options, "actors.postgres")));

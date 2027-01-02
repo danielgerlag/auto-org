@@ -89,6 +89,8 @@ publish_tool() {
     echo "    $out"
     if [ "$name" = aorg ]; then
       "$PYTHON" packaging/z3/test_cli.py "$archive"
+    elif [ "$name" = aorg-server ]; then
+      "$stage_dir/$bin_file" plugin verify --all
     fi
     case "$out" in
       *"$VERSION"*) ;;

@@ -113,7 +113,7 @@ public static class OrgModelDriverRegistry
 
     private static IEnumerable<IOrgModelDriverFactory> Discover()
     {
-        var assemblies = AppDomain.CurrentDomain.GetAssemblies().ToDictionary(a => a.GetName().Name ?? "", StringComparer.OrdinalIgnoreCase);
+        var assemblies = System.Runtime.Loader.AssemblyLoadContext.Default.Assemblies.ToDictionary(a => a.GetName().Name ?? "", StringComparer.OrdinalIgnoreCase);
         foreach (var path in Directory.EnumerateFiles(AppContext.BaseDirectory, ProviderAssemblyPattern))
         {
             var name = Path.GetFileNameWithoutExtension(path);

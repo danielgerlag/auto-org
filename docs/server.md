@@ -7,7 +7,7 @@ description: Run any .aorg spec or sealed .orgir.json bundle in Appliance Mode w
 
 `aorg-server` (`src/maf/AutoOrg.Server`) is a turnkey `.NET 10` server binary and chiseled container image that hosts any `.aorg` source file or sealed `.orgir.json` `OrgBundle` without writing C# or Python host code.
 
-It bundles the `.aorg` compiler and verifier, `OrgFabricEngine`, Microsoft Orleans 10.4.2, `OrgClusterRouter`, declarative `http`/`mcp`/`cli` tools, HTTP and WebAssembly `extern` dispatch, Postgres/Cosmos/Azure Storage/`git_memory_graph` persistence, OpenTelemetry OTLP export, HMAC ingress/egress, a Role-Task Inbox, an inbound `[mcp_server]` gateway, and the live Mission Control / Visualizer UI.
+It bundles the `.aorg` compiler and verifier, `OrgFabricEngine`, Microsoft Orleans 10.4.2, `OrgClusterRouter`, declarative `http`/`mcp`/`cli` tools, HTTP and WebAssembly `extern` dispatch, PostgreSQL and local persistence, OpenTelemetry OTLP export, HMAC ingress/egress, a Role-Task Inbox, an inbound `[mcp_server]` gateway, and the live Mission Control / Visualizer UI.
 
 ## Server guide index
 
@@ -169,18 +169,40 @@ To opt in, enable `--ui`, configure administrator authentication, set `AORG_KUBE
 
 ## Appliance plugins {#distributing-trusted-messaging-plugins}
 
-`aorg-server` bundles AMQP, AWS, Azure Storage queues and Kafka. It also includes
-local and cloud memory stores, persistence providers, model drivers and sandboxes.
-Run `aorg-server plugin list --bundled` to see the registered names. Bundled
-providers work offline without a plugin directory. The server never pulls
-artifacts from bindings or during startup.
+`aorg-server` ships nine portable ZIP packages inside the server. Run
+`aorg-server plugin list --bundled` to inspect their IDs, versions and exports.
+The standalone executable, .NET tool and container carry the same packages.
+The appliance reads manifests at startup and extracts selected packages to
+private temporary directories. Allow space in the system temporary directory.
+The server never downloads plugins at startup.
 
-Use packages to add a provider or replace a bundled messaging transport. The
-explicitly installed transport takes precedence. Removing it restores the
-bundled version on restart. Other bundled names are reserved. Two installed
-packages cannot register the same provider. External plugins run in appliance
-mode with the server's permissions. Only install trusted code. Stop the server
-before changing its plugin directory.
+| Bundled package | Exports |
+| --- | --- |
+| `local` | In-memory, JSON KV, hash-chained log, artifact directory, local embedding index and Git graph memory. JSON directory actor, inbox, reminder and thread stores. Local files and local-directory sandbox. |
+| `postgres` | Actor, inbox, reminder and thread stores, plus `postgres_kv` and `postgres_log` memory. |
+| `docker` | Docker sandbox with `docker` and `oci` names. |
+| `foundry`, `bedrock`, `vertex`, `openrouter`, `github-copilot`, `copilot-sdk` | One model driver per package. The two Copilot binding names are `github_copilot` and `copilot_sdk`. |
+
+Installed and bundled plugins share the same manifest checks, assembly loader,
+registration checks and provider registry. Selecting an export loads the whole
+package. The local package supplies default memory. The server reserves bundled
+IDs and export names. Use `plugin verify --all` to load all bundled and installed
+packages, including those absent from the current bindings.
+
+### Optional packages
+
+| Install by ID | Capabilities |
+| --- | --- |
+| `amqp`, `aws`, `azure-storage`, `kafka` | Messaging transports. Every broker binding needs its package. |
+| `pgvector` | PostgreSQL semantic memory (`postgres_pgvector`). |
+| `azure` | Azure Table persistence and memory, Blob files and memory, Azure Container Apps sandbox. Azure queues use the separate `azure-storage` transport. |
+| `cosmos` | Cosmos actor, inbox, reminder, thread and KV memory stores. |
+| `s3`, `gcs` | Object storage for files. |
+| `daytona`, `e2b`, `kubernetes` | Sandbox providers. Use `k8s_agent_sandbox` in bindings for Kubernetes. |
+
+External plugins run in appliance mode with the server's permissions. Only
+install trusted code. Stop the server before changing its plugin directory.
+Keep the same packages on every replica. Bundled packages update with the server.
 
 ### Pull from GHCR or your own registry
 
@@ -243,6 +265,8 @@ The backend implements `IMemoryStoreBackend`, including staging and curation.
 Use a matching server SDK version. The registration assembly shares the
 runtime's domain types, so test compatibility before upgrading.
 
+For model-only plugins, `--entry-type` can name a public `IOrgModelDriverFactory`.
+Storage and sandbox packages can implement `IRuntimePlugin` from `AutoOrg.Runtime`.
 Repeat `--export kind:name` for every registration. Supported kinds are
 `memory`, `model`, `sandbox`, `actor`, `inbox`, `reminder`, `thread`, `file`
 and `messaging`. A persistence package can supply several factories under one
@@ -300,7 +324,7 @@ alongside any other plugins you need. Point the server at that directory
 when you restart it. Switch back to the old directory to roll back.
 
 To remove Kafka from the current directory, stop the server and run
-`aorg-server plugin remove kafka`. Restart to use the bundled Kafka transport again. Keep the original ZIP and checksum.
+`aorg-server plugin remove kafka`. Remove Kafka bindings before restarting without the package. Keep the original ZIP and checksum.
 `plugin list` reads package metadata but doesn't recheck the installed files.
 :::
 

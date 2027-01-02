@@ -1,0 +1,77 @@
+<Project>
+  <!-- The release packager also reads this catalog. Only bundled projects participate in server builds. -->
+  <ItemGroup>
+    <ServerPlugin Include="../AutoOrg.Runtime.Foundry/AutoOrg.Runtime.Foundry.csproj" Id="foundry" Bundle="true"
+                  Entry="AutoOrg.Runtime.Foundry.FoundryChatDriverFactory" Exports='["model:foundry"]' />
+    <ServerPlugin Include="../AutoOrg.Runtime.OpenRouter/AutoOrg.Runtime.OpenRouter.csproj" Id="openrouter" Bundle="true"
+                  Entry="AutoOrg.Runtime.OpenRouter.OpenRouterDriverFactory" Exports='["model:openrouter"]' />
+    <ServerPlugin Include="../AutoOrg.Runtime.Bedrock/AutoOrg.Runtime.Bedrock.csproj" Id="bedrock" Bundle="true"
+                  Entry="AutoOrg.Runtime.Bedrock.BedrockDriverFactory" Exports='["model:bedrock"]' />
+    <ServerPlugin Include="../AutoOrg.Runtime.Vertex/AutoOrg.Runtime.Vertex.csproj" Id="vertex" Bundle="true"
+                  Entry="AutoOrg.Runtime.Vertex.VertexDriverFactory" Exports='["model:vertex"]' />
+    <ServerPlugin Include="../AutoOrg.Runtime.GitHubCopilot/AutoOrg.Runtime.GitHubCopilot.csproj" Id="github-copilot" Bundle="true"
+                  Entry="AutoOrg.Runtime.GitHubCopilot.GitHubCopilotDriverFactory" Exports='["model:github_copilot"]' />
+    <ServerPlugin Include="../AutoOrg.Runtime.CopilotSdk/AutoOrg.Runtime.CopilotSdk.csproj" Id="copilot-sdk" Bundle="true"
+                  Entry="AutoOrg.Runtime.CopilotSdk.CopilotSdkDriverFactory" Exports='["model:copilot_sdk"]' />
+    <ServerPlugin Include="../AutoOrg.Plugin.Local/AutoOrg.Plugin.Local.csproj" Id="local" Bundle="true"
+                  Entry="AutoOrg.Plugin.Local.Plugin" Exports='["memory:in_memory","memory:json_kv","memory:jsonl_hash_log","memory:artifact_dir","memory:foundry_embeddings","memory:git_memory_graph","actor:json_dir","thread:json_dir","reminder:json_dir","inbox:json_dir","file:local","file:file","file:filesystem","sandbox:local_dir"]' />
+    <ServerPlugin Include="../AutoOrg.Plugin.Postgres/AutoOrg.Plugin.Postgres.csproj" Id="postgres" Bundle="true"
+                  Entry="AutoOrg.Plugin.Postgres.Plugin" Exports='["actor:postgres","inbox:postgres","reminder:postgres","thread:postgres","memory:postgres_kv","memory:postgres_log"]' />
+    <ServerPlugin Include="../AutoOrg.Plugin.Pgvector/AutoOrg.Plugin.Pgvector.csproj" Id="pgvector" Bundle="false"
+                  Entry="AutoOrg.Plugin.Pgvector.Plugin" Exports='["memory:postgres_pgvector"]' />
+    <ServerPlugin Include="../AutoOrg.Sandbox.Docker/AutoOrg.Sandbox.Docker.csproj" Id="docker" Bundle="true"
+                  Entry="AutoOrg.Sandbox.Docker.Plugin" Exports='["sandbox:docker","sandbox:oci"]' />
+    <ServerPlugin Include="../AutoOrg.Sandbox.Daytona/AutoOrg.Sandbox.Daytona.csproj" Id="daytona" Bundle="false"
+                  Entry="AutoOrg.Sandbox.Daytona.Plugin" Exports='["sandbox:daytona"]' />
+    <ServerPlugin Include="../AutoOrg.Sandbox.E2B/AutoOrg.Sandbox.E2B.csproj" Id="e2b" Bundle="false"
+                  Entry="AutoOrg.Sandbox.E2B.Plugin" Exports='["sandbox:e2b"]' />
+    <ServerPlugin Include="../AutoOrg.Sandbox.Kubernetes/AutoOrg.Sandbox.Kubernetes.csproj" Id="kubernetes" Bundle="false"
+                  Entry="AutoOrg.Sandbox.Kubernetes.Plugin" Exports='["sandbox:k8s_agent_sandbox"]' />
+    <ServerPlugin Include="../AutoOrg.Persistence.AzureStorage/AutoOrg.Persistence.AzureStorage.csproj" Id="azure" Bundle="false"
+                  Entry="AutoOrg.Persistence.AzureStorage.Plugin" Exports='["actor:azure_table","inbox:azure_table","reminder:azure_table","thread:azure_table","memory:azure_blob","memory:azure_table","file:azure_blob","sandbox:aca_sandbox"]' />
+    <ServerPlugin Include="../AutoOrg.Persistence.Cosmos/AutoOrg.Persistence.Cosmos.csproj" Id="cosmos" Bundle="false"
+                  Entry="AutoOrg.Persistence.Cosmos.Plugin" Exports='["actor:cosmos","inbox:cosmos","reminder:cosmos","thread:cosmos","memory:cosmos_kv"]' />
+    <ServerPlugin Include="../AutoOrg.Persistence.S3/AutoOrg.Persistence.S3.csproj" Id="s3" Bundle="false"
+                  Entry="AutoOrg.Persistence.S3.Plugin" Exports='["file:s3"]' />
+    <ServerPlugin Include="../AutoOrg.Persistence.Gcs/AutoOrg.Persistence.Gcs.csproj" Id="gcs" Bundle="false"
+                  Entry="AutoOrg.Persistence.Gcs.Plugin" Exports='["file:gcs"]' />
+    <ServerPlugin Include="../../messaging/AutoOrg.Messaging.Amqp/AutoOrg.Messaging.Amqp.csproj" Id="amqp" Bundle="false"
+                  Exports='["messaging:amqp"]' />
+    <ServerPlugin Include="../../messaging/AutoOrg.Messaging.Aws/AutoOrg.Messaging.Aws.csproj" Id="aws" Bundle="false"
+                  Exports='["messaging:aws"]' />
+    <ServerPlugin Include="../../messaging/AutoOrg.Messaging.AzureStorage/AutoOrg.Messaging.AzureStorage.csproj" Id="azure-storage" Bundle="false"
+                  Exports='["messaging:azure-storage"]' />
+    <ServerPlugin Include="../../messaging/AutoOrg.Messaging.Kafka/AutoOrg.Messaging.Kafka.csproj" Id="kafka" Bundle="false"
+                  Exports='["messaging:kafka"]' />
+    <_Bundle Include="@(ServerPlugin->WithMetadataValue('Bundle','true'))" />
+    <ProjectReference Include="@(_Bundle)" Exclude="@(ProjectReference)" ReferenceOutputAssembly="false" PrivateAssets="all" />
+  </ItemGroup>
+
+  <!-- Keep bundled archives inside the executable, including single-file and dotnet tool builds.
+       Always publish portable class libraries, even when cross-publishing a self-contained server. -->
+  <Target Name="EmbedServerPlugins" BeforeTargets="AssignTargetPaths" DependsOnTargets="ResolveProjectReferences"
+          Condition="'$(DesignTimeBuild)' != 'true'">
+    <PropertyGroup>
+      <_BundleRoot>$(MSBuildProjectDirectory)/$(IntermediateOutputPath)server-plugins/</_BundleRoot>
+    </PropertyGroup>
+    <ItemGroup>
+      <_PublishPlugin Include="@(_Bundle)">
+        <AdditionalProperties>PublishDir=$(_BundleRoot)%(_Bundle.Id)/;SelfContained=false;PublishSingleFile=false;CopilotSkipCliDownload=true</AdditionalProperties>
+      </_PublishPlugin>
+    </ItemGroup>
+    <RemoveDir Directories="$(_BundleRoot)" />
+    <MSBuild Projects="@(_PublishPlugin)" Targets="Publish" BuildInParallel="true"
+             RemoveProperties="RuntimeIdentifier;PublishAot;PublishTrimmed;PublishReadyToRun;IncludeNativeLibrariesForSelfExtract;IncludeAllContentForSelfExtract;EnableCompressionInSingleFile;UseAppHost;NoBuild;PublishRelease;_CommandLineDefinedRuntimeIdentifier" />
+    <!-- The shared contract assemblies are resolved by the host load context. -->
+    <ItemGroup>
+      <_Shared Include="$(_BundleRoot)*/*.pdb;$(_BundleRoot)*/AutoOrg.Core.dll;$(_BundleRoot)*/AutoOrg.Runtime.dll;$(_BundleRoot)*/AutoOrg.Runtime.Maf.dll;$(_BundleRoot)*/AutoOrg.Persistence.Postgres.dll;$(_BundleRoot)*/Npgsql.dll" />
+    </ItemGroup>
+    <Delete Files="@(_Shared)" />
+    <WriteLinesToFile File="$(_BundleRoot)%(_Bundle.Id)/plugin.json" Overwrite="true"
+      Lines='{"schemaVersion":2,"contractVersion":1,"id":"%(_Bundle.Id)","version":"$(Version)","entryAssembly":"%(_Bundle.Filename).dll","entryType":"%(_Bundle.Entry)","exports":%(_Bundle.Exports)}' />
+    <ZipDirectory SourceDirectory="$(_BundleRoot)%(_Bundle.Id)" DestinationFile="$(_BundleRoot)%(_Bundle.Id).zip" Overwrite="true" />
+    <ItemGroup>
+      <EmbeddedResource Include="$(_BundleRoot)%(_Bundle.Id).zip" LogicalName="plugins/%(_Bundle.Id).zip" />
+    </ItemGroup>
+  </Target>
+</Project>
