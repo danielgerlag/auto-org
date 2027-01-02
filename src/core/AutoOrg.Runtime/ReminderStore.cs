@@ -519,6 +519,7 @@ public sealed class ReminderScheduler : IAsyncDisposable
     private readonly ITimer _wakeTimer;
     private readonly CancellationTokenSource _cts = new();
     private readonly Task _loopTask;
+    private readonly TimeSpan _drainTimeout;
     private long _cycleCount;
     private long _armedDeadline = long.MaxValue;
     private int _disposed;
@@ -530,11 +531,14 @@ public sealed class ReminderScheduler : IAsyncDisposable
     public ReminderScheduler(
         IReminderStore store,
         Func<DueReminderTick, CancellationToken, Task> onDue,
-        TimeProvider? timeProvider = null)
+        TimeProvider? timeProvider = null,
+        TimeSpan? drainTimeout = null)
     {
         _store = store;
         _onDue = onDue;
         _time = timeProvider ?? TimeProvider.System;
+        _drainTimeout = drainTimeout ?? TimeSpan.FromSeconds(5);
+        if (_drainTimeout < TimeSpan.Zero) throw new ArgumentOutOfRangeException(nameof(drainTimeout));
         _wakeTimer = _time.CreateTimer(_ => SignalWakeup(), null, Timeout.InfiniteTimeSpan, Timeout.InfiniteTimeSpan);
         _loopTask = Task.Run(RunLoopAsync);
     }
@@ -606,7 +610,7 @@ public sealed class ReminderScheduler : IAsyncDisposable
                 var due = await _store.ClaimDueAsync(ct: token).ConfigureAwait(false);
                 // Always finish dispatching every already-claimed tick before honoring shutdown so claimed reminders are never dropped!
                 foreach (var tick in due)
-                    await DispatchTickAsync(_store, _onDue, tick, CancellationToken.None).ConfigureAwait(false);
+                    await DispatchTickAsync(_store, _onDue, tick, token).ConfigureAwait(false);
                 if (Volatile.Read(ref _disposed) != 0 || token.IsCancellationRequested) break;
 
                 var nextDue = await _store.PeekNextDueAsync(ct: token).ConfigureAwait(false);
@@ -664,16 +668,11 @@ public sealed class ReminderScheduler : IAsyncDisposable
         try { if (_signal.CurrentCount == 0) _signal.Release(); } catch { }
         try
         {
-            var finished = await Task.WhenAny(_loopTask, Task.Delay(TimeSpan.FromSeconds(5))).ConfigureAwait(false);
-            if (finished != _loopTask)
-            {
-                try { _cts.Cancel(); } catch { }
-                try { await _loopTask.ConfigureAwait(false); } catch { }
-            }
-            else
-            {
-                try { _cts.Cancel(); } catch { }
-            }
+            if (_drainTimeout > TimeSpan.Zero)
+                await Task.WhenAny(_loopTask, Task.Delay(_drainTimeout)).ConfigureAwait(false);
+            try { _cts.Cancel(); } catch { }
+            // An adapter can ignore cancellation indefinitely. The loop keeps its token and exits when it returns.
+            if (_loopTask.IsCompleted) await _loopTask.ConfigureAwait(false);
         }
         catch { }
         _signal.Dispose();

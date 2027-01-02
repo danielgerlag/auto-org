@@ -65,10 +65,10 @@ public sealed class OrgFabricEngineDisposalTests
         }
     }
 
-    private static OrgFabricEngine Engine(BlockingExtern externs)
-        => new(OrgBundle.Build(AorgParser.Parse(Source), Source), ProofPolicy.UnsafeUnverified,
+    private static OrgFabricEngine Engine(BlockingExtern externs, string source = Source, IReminderStore? reminders = null)
+        => new(OrgBundle.Build(AorgParser.Parse(source), source), ProofPolicy.UnsafeUnverified,
             new OrgRuntimeConfig(new Dictionary<string, ModelTierBinding>(), new Dictionary<string, DecisionTierBinding>()),
-            [], new AutoRespondRoleTaskHandler(), externDispatcher: externs);
+            [], new AutoRespondRoleTaskHandler(), externDispatcher: externs, reminderStore: reminders);
 
     private static Dictionary<string, object?> Payload(string key, int n) => new() { ["id"] = key, ["n"] = n };
 
@@ -324,5 +324,132 @@ public sealed class OrgFabricEngineDisposalTests
         {
             release.TrySetResult();
         }
+    }
+
+    [Fact]
+    public async Task AdmittedSchedulerContinuation_CanFinishDuringShutdown()
+    {
+        var externs = new BlockingExtern();
+        var gate = externs.Gates[1] = new Gate(1);
+        await using var engine = Engine(externs);
+        Func<CancellationToken, Task>? dispatch = null;
+        var scheduled = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        engine.OnEnvelopeScheduled = (_, send) =>
+        {
+            dispatch = send;
+            scheduled.TrySetResult();
+        };
+        await engine.SubmitExternalAsync("K", "Client", "Relay", "Work", Payload("K", 1), "e1");
+        await scheduled.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        var active = Submit(engine, "A", 1, "e2");
+        await gate.Entered.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        var disposal = engine.DisposeAsync().AsTask();
+        var continuation = dispatch!(CancellationToken.None);
+        gate.Release.TrySetResult();
+        await Task.WhenAll(active, continuation, disposal).WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.Equal(1, engine.GetActorState("Worker", "K")!["last"]);
+    }
+
+    [Fact]
+    public async Task ShutdownRejectsNewHandoffValidationButAdmittedValidationCanFinish()
+    {
+        var externs = new BlockingExtern();
+        var gate = externs.Gates[1] = new Gate(1);
+        await using var engine = Engine(externs);
+        var active = Submit(engine, "A", 1, "e1");
+        await gate.Entered.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        var disposal = engine.DisposeAsync().AsTask();
+        var rejected = await Assert.ThrowsAsync<ObjectDisposedException>(() => engine.SubmitExternalWithHandoffAsync(
+            new OrgEnvelope("e2", "K", "Client", "Worker", "Work", Payload("K", 1))));
+        Assert.Equal(nameof(OrgFabricEngine), rejected.ObjectName);
+        // Direct admission exposes the same ordering as shutdown between admission and validation.
+        var enter = typeof(OrgFabricEngine).GetMethod("EnterDelivery", BindingFlags.Instance | BindingFlags.NonPublic)!;
+        using var admitted = Assert.IsAssignableFrom<IDisposable>(enter.Invoke(engine, [CancellationToken.None, true]));
+        var validate = typeof(OrgFabricEngine).GetMethod("ValidateSubmission", BindingFlags.Instance | BindingFlags.NonPublic)!;
+        Assert.Null(validate.Invoke(engine, ["K", "Work", Payload("K", 1), true]));
+        gate.Release.TrySetResult();
+        await active.WaitAsync(TimeSpan.FromSeconds(5));
+        admitted.Dispose();
+        await disposal.WaitAsync(TimeSpan.FromSeconds(5));
+    }
+
+    [Fact]
+    public async Task LateOutputSubscriber_DoesNotStartAfterEarlierSubscriberIgnoresCancellation()
+    {
+        await using var engine = Engine(new BlockingExtern());
+        var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var later = 0;
+        engine.DeliverExternalOutput += async (_, _) =>
+        {
+            entered.TrySetResult();
+            await release.Task.ConfigureAwait(false);
+        };
+        engine.DeliverExternalOutput += (_, _) =>
+        {
+            Interlocked.Increment(ref later);
+            return Task.CompletedTask;
+        };
+        using var caller = new CancellationTokenSource();
+        var delivery = engine.DeliverOutputAsync(new ExternalOutputEvent(DateTimeOffset.UtcNow, "e1", "K", "Worker", "Done", Payload("K", 1)), caller.Token);
+        await entered.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        caller.Cancel();
+        release.TrySetResult();
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => delivery.WaitAsync(TimeSpan.FromSeconds(5)));
+        Assert.Equal(0, Volatile.Read(ref later));
+        Assert.Empty(engine.GetExternalOutputs("K"));
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task ReminderShutdown_StopsWhenItsExternIgnoresCancellation_AndPollingReportsCancellation(bool auto)
+    {
+        const string source = """
+            org Disposal
+              actor Worker[id: Id] {
+                state { last: Int = 0 }
+                on reminder nudge {
+                  let result = extern wait(1)
+                  last = result
+                }
+              }
+              extern wait(n: Int) -> Int
+            """;
+        var externs = new BlockingExtern();
+        var gate = externs.Gates[1] = new Gate(1, ignoresCancellation: true);
+        var reminders = new InMemoryReminderStore();
+        if (!auto)
+        {
+            await using var manual = Engine(externs, source, reminders);
+            await manual.ReminderDispatcher!.DisposeAsync();
+            await reminders.ScheduleAsync("Worker", "K", "nudge", "K", TimeSpan.Zero);
+            var poll = manual.PollDueRemindersAsync();
+            await gate.Entered.Task.WaitAsync(TimeSpan.FromSeconds(5));
+            var disposal = manual.DisposeAsync().AsTask();
+            try
+            {
+                await gate.Cancelled.Task.WaitAsync(TimeSpan.FromSeconds(10));
+                await disposal.WaitAsync(TimeSpan.FromSeconds(5));
+                gate.Release.TrySetResult();
+                await Assert.ThrowsAnyAsync<OperationCanceledException>(() => poll.WaitAsync(TimeSpan.FromSeconds(5)));
+                Assert.Single(await reminders.ListActiveAsync());
+            }
+            finally { gate.Release.TrySetResult(); }
+            return;
+        }
+        await using var engine = Engine(externs, source, reminders);
+        await reminders.ScheduleAsync("Worker", "K", "nudge", "K", TimeSpan.Zero);
+        await gate.Entered.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        var stopping = engine.DisposeAsync().AsTask();
+        try
+        {
+            await gate.Cancelled.Task.WaitAsync(TimeSpan.FromSeconds(10));
+            await stopping.WaitAsync(TimeSpan.FromSeconds(5));
+            gate.Release.TrySetResult();
+            Assert.Equal(0, engine.GetActorState("Worker", "K")?["last"]);
+            Assert.Single(await reminders.ListActiveAsync());
+        }
+        finally { gate.Release.TrySetResult(); }
     }
 }

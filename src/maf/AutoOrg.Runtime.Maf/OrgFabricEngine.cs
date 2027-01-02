@@ -162,7 +162,7 @@ public sealed class OrgFabricEngine : IOrgIngressEngine, IOutboxStatsSource, IAs
         {
             _onEnvelopeScheduled = value;
             _router.OnScheduled = value is null ? null : (env, dispatch) =>
-                value(env, ct => TrackDeliveryAsync(dispatch, ct));
+                value(env, ct => TrackDeliveryAsync(dispatch, ct, allowClosing: true));
         }
     }
     /// <summary>Optional correlation-wide cap on agent emit steps (matching the checker's <c>MaxAgentSteps</c> bound).</summary>
@@ -390,7 +390,7 @@ public sealed class OrgFabricEngine : IOrgIngressEngine, IOutboxStatsSource, IAs
         {
             if (_disposed && !allowClosing) throw new ObjectDisposedException(nameof(OrgFabricEngine));
             if (_shutdownComplete) return;
-            ReminderDispatcher ??= new ReminderScheduler(Reminders, DispatchReminderTickAsync, TimeProvider);
+            ReminderDispatcher ??= new ReminderScheduler(Reminders, DispatchReminderTickAsync, TimeProvider, drainTimeout: TimeSpan.Zero);
         }
     }
 
@@ -927,7 +927,7 @@ public sealed class OrgFabricEngine : IOrgIngressEngine, IOutboxStatsSource, IAs
     {
         using var delivery = EnterDelivery(ct);
         ct = delivery.Token;
-        ValidateSubmission(env.CorrelationId, env.MsgType, env.Payload);
+        ValidateSubmission(env.CorrelationId, env.MsgType, env.Payload, allowClosing: true);
         RecordExternalInput(env);
         var context = _enclosing.Begin();
         var root = env.RootEnvelopeId ?? context.InboxRoot ?? env.EnvelopeId;
@@ -1009,7 +1009,11 @@ public sealed class OrgFabricEngine : IOrgIngressEngine, IOutboxStatsSource, IAs
         ct = delivery.Token;
         var due = await Reminders.ClaimDueAsync(ct: ct).ConfigureAwait(false);
         foreach (var tick in due)
+        {
+            ct.ThrowIfCancellationRequested();
             await ReminderScheduler.DispatchTickAsync(Reminders, DispatchReminderTickAsync, tick, ct).ConfigureAwait(false);
+        }
+        ct.ThrowIfCancellationRequested();
         return due.Count;
     }
 
@@ -1283,7 +1287,10 @@ public sealed class OrgFabricEngine : IOrgIngressEngine, IOutboxStatsSource, IAs
     {
         if (DeliverExternalOutput is { } deliveries)
             foreach (Func<ExternalOutputEvent, CancellationToken, Task> deliver in deliveries.GetInvocationList())
+            {
+                ct.ThrowIfCancellationRequested();
                 await deliver(output, ct).ConfigureAwait(false);
+            }
         ct.ThrowIfCancellationRequested();
         RecordExternalOutput(output);
     }
