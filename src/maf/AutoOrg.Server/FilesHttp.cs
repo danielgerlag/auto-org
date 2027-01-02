@@ -45,7 +45,15 @@ internal static class FilesHttp
 
         var multipart = IsMultipart(ctx.Request.ContentType, out var boundary);
         if (multipart)
-            RaiseRequestBodyLimit(ctx, files.MaxBytes > long.MaxValue - 64 * 1024 ? long.MaxValue : files.MaxBytes + 64 * 1024);
+        {
+            var limit = files.MaxBytes > long.MaxValue - 64 * 1024 ? long.MaxValue : files.MaxBytes + 64 * 1024;
+            if (ctx.Request.ContentLength is { } length && length > limit)
+            {
+                RaiseRequestBodyLimit(ctx, null);
+                return TooLarge(files.MaxBytes);
+            }
+            RaiseRequestBodyLimit(ctx, limit);
+        }
         else
         {
             // Raw uploads are bounded by the store itself, including chunked bodies. A lower Kestrel limit would

@@ -143,6 +143,11 @@ public sealed class FileStoreFailureTests : IDisposable
             using var knownJson = JsonDocument.Parse(await knownLength.Content.ReadAsStringAsync());
             Assert.Equal("file_too_large", knownJson.RootElement.GetProperty("code").GetString());
             Assert.Equal("File exceeds max_bytes limit of 26214400 bytes.", knownJson.RootElement.GetProperty("error").GetString());
+
+            var knownMultipart = await http.PostAsync("/v1/files", MultipartBody(30_000_001));
+            Assert.Equal(HttpStatusCode.RequestEntityTooLarge, knownMultipart.StatusCode);
+            using var multipartJson = JsonDocument.Parse(await knownMultipart.Content.ReadAsStringAsync());
+            Assert.Equal("file_too_large", multipartJson.RootElement.GetProperty("code").GetString());
         }
         finally { await server.App.StopAsync(); }
 
@@ -160,6 +165,11 @@ public sealed class FileStoreFailureTests : IDisposable
             var download = await http.GetAsync($"/v1/files/{id}");
             Assert.Equal(HttpStatusCode.OK, download.StatusCode);
             Assert.Equal(30_000_001, download.Content.Headers.ContentLength);
+
+            var multipart = await http.PostAsync("/v1/files", MultipartBody(30_000_001));
+            Assert.Equal(HttpStatusCode.Created, multipart.StatusCode);
+            using var multipartJson = JsonDocument.Parse(await multipart.Content.ReadAsStringAsync());
+            Assert.Equal(30_000_001, multipartJson.RootElement.GetProperty("size_bytes").GetInt64());
             var oversized = await http.PostAsync("/v1/files", Body(34_000_000, chunked: true));
             Assert.Equal(HttpStatusCode.RequestEntityTooLarge, oversized.StatusCode);
             using var error = JsonDocument.Parse(await oversized.Content.ReadAsStringAsync());
@@ -253,6 +263,45 @@ public sealed class FileStoreFailureTests : IDisposable
         var content = new StreamContent(new RepeatingStream(size));
         if (!chunked) content.Headers.ContentLength = size;
         return content;
+    }
+
+    private static HttpContent MultipartBody(int size) => new MultipartBodyContent(size);
+
+    private sealed class MultipartBodyContent : HttpContent
+    {
+        const string boundary = "aorg-test-boundary";
+        private readonly int _size;
+        private static readonly byte[] Header = System.Text.Encoding.ASCII.GetBytes(
+            $"--{boundary}\r\nContent-Type: application/octet-stream\r\nContent-Disposition: form-data; name=file; filename=large.bin\r\n\r\n");
+        private static readonly byte[] Footer = System.Text.Encoding.ASCII.GetBytes($"\r\n--{boundary}--\r\n");
+
+        public MultipartBodyContent(int size)
+        {
+            _size = size;
+            Headers.ContentType = new System.Net.Http.Headers.MediaTypeHeaderValue("multipart/form-data") { Parameters = { new("boundary", boundary) } };
+        }
+
+        protected override bool TryComputeLength(out long length)
+        {
+            length = Header.Length + _size + Footer.Length;
+            return true;
+        }
+
+        protected override Task SerializeToStreamAsync(Stream stream, TransportContext? context)
+            => SerializeToStreamAsync(stream, context, CancellationToken.None);
+
+        protected override async Task SerializeToStreamAsync(Stream stream, TransportContext? context, CancellationToken ct)
+        {
+            await stream.WriteAsync(Header, ct);
+            var buffer = new byte[16 * 1024];
+            for (var left = _size; left > 0;)
+            {
+                var count = Math.Min(left, buffer.Length);
+                await stream.WriteAsync(buffer.AsMemory(0, count), ct);
+                left -= count;
+            }
+            await stream.WriteAsync(Footer, ct);
+        }
     }
 
     private static int FreePort()
