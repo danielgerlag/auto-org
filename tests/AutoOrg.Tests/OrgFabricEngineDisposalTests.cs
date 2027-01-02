@@ -531,7 +531,7 @@ public sealed class OrgFabricEngineDisposalTests
             gate.Release.TrySetResult();
             await Assert.ThrowsAnyAsync<OperationCanceledException>(() => turn.WaitAsync(TimeSpan.FromSeconds(5)));
             Assert.Empty(engine.Memory.PeekCanonical("Audit"));
-            Assert.DoesNotContain(engine.FlightLog, f => f.EventKind == "ACTOR_TURN");
+            Assert.Contains(engine.FlightLog, f => f.EventKind == "ACTOR_TURN");
         }
         finally { gate.Release.TrySetResult(); }
     }
