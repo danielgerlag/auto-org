@@ -269,8 +269,10 @@ public sealed partial class DesktopProfile
     /// Some providers run an agent harness with its own shell and file tools, which a draft must not have. A tier that needs one
     /// is left out, so that agent has no model until the organization goes live.
     /// </summary>
-    private static Dictionary<string, ModelTierEntry> PlainChatOnly(IReadOnlyDictionary<string, ModelTierEntry> tiers)
-        => tiers.Where(t => PlainChatProviders.Contains(t.Value.Provider)).ToDictionary(t => t.Key, t => t.Value with { AllowBuiltinTools = null }, StringComparer.Ordinal);
+    private Dictionary<string, ModelTierEntry> PlainChatOnly(IReadOnlyDictionary<string, ModelTierEntry> tiers)
+        => tiers.Where(t => PlainChatProviders.Contains(t.Value.Provider)
+            || Plugins.Models.OfType<IModelKeyConnectionProvider>().Any(p => string.Equals(p.Name, t.Value.Provider, StringComparison.OrdinalIgnoreCase)))
+            .ToDictionary(t => t.Key, t => t.Value with { AllowBuiltinTools = null }, StringComparer.Ordinal);
 
     private static readonly HashSet<string> PlainChatProviders = new(StringComparer.OrdinalIgnoreCase) { "foundry", "openrouter", "github_copilot", "bedrock", "vertex" };
 

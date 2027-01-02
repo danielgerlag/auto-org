@@ -76,7 +76,20 @@ try
     Console.WriteLine($"[aorg-server] advertised address {options.PodIp} ({options.PodIpOrigin})");
 
     var startupBudget = StartupRetry.BudgetFromEnvironment(Environment.GetEnvironmentVariable("AORG_STARTUP_RETRY_SEC"));
-    var server = await StartupRetry.RunAsync(ct => ApplianceHostBuilder.BuildAsync(options, ct), startupBudget, Console.Error);
+    // Each attempt builds a fresh registry. Keep its classifiers until retry handling completes.
+    AutoOrg.Plugin.Abstractions.ServerProviders? providers = null;
+    var server = await StartupRetry.RunWithPluginsAsync(ct =>
+    {
+        providers = null;
+        return ApplianceHostBuilder.BuildAsync(options with
+        {
+            ConfigurePlugins = plugins =>
+            {
+                providers = plugins;
+                options.ConfigurePlugins?.Invoke(plugins);
+            }
+        }, ct);
+    }, startupBudget, Console.Error, () => providers);
     await using (server)
     {
         server.App.Lifetime.ApplicationStarted.Register(() => Volatile.Write(ref starting, false));

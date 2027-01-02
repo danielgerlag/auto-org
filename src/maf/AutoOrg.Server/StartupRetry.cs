@@ -1,3 +1,4 @@
+using AutoOrg.Plugin.Abstractions;
 using System.Diagnostics;
 using System.Net.Sockets;
 
@@ -20,13 +21,24 @@ public static class StartupRetry
         return TimeSpan.FromSeconds(seconds);
     }
 
-    public static async Task<T> RunAsync<T>(
+    public static Task<T> RunAsync<T>(
         Func<CancellationToken, Task<T>> build,
         TimeSpan budget,
         TextWriter log,
         Func<TimeSpan, CancellationToken, Task>? delay = null,
         Func<TimeSpan>? elapsed = null,
         CancellationToken ct = default)
+        => RunWithPluginsAsync(build, budget, log, () => null, delay, elapsed, ct);
+
+    internal static async Task<T> RunWithPluginsAsync<T>(
+        Func<CancellationToken, Task<T>> build,
+        TimeSpan budget,
+        TextWriter log,
+        Func<ServerProviders?> plugins,
+        Func<TimeSpan, CancellationToken, Task>? delay = null,
+        Func<TimeSpan>? elapsed = null,
+        CancellationToken ct = default,
+        Func<ValueTask>? beforeRetry = null)
     {
         delay ??= Task.Delay;
         var clock = Stopwatch.StartNew();
@@ -38,8 +50,9 @@ public static class StartupRetry
             {
                 return await build(ct).ConfigureAwait(false);
             }
-            catch (Exception ex) when (IsTransient(ex) && elapsed() + wait <= budget)
+            catch (Exception ex) when (StoreErrorHttp.IsTransientStoreError(ex, out _, plugins()) && elapsed() + wait <= budget)
             {
+                if (beforeRetry is not null) await beforeRetry().ConfigureAwait(false);
                 log.WriteLine($"[aorg-server] startup attempt {attempt} failed: {Innermost(ex).Message} Retrying in {wait.TotalSeconds:0}s.");
                 await delay(wait, ct).ConfigureAwait(false);
                 wait = TimeSpan.FromSeconds(Math.Min(wait.TotalSeconds * 2, 15));

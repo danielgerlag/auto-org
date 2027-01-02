@@ -72,6 +72,11 @@ internal static class DesktopHost
                 Console.Error.WriteLine($"[aorg-server] port {profile.Port} was just taken; choosing another.");
                 await server.DisposeAsync().ConfigureAwait(false);
             }
+            catch
+            {
+                await server.DisposeAsync().ConfigureAwait(false);
+                throw;
+            }
         }
     }
 

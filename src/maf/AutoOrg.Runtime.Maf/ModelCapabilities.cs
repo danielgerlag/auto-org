@@ -47,3 +47,13 @@ public sealed record ModelPrice(decimal Input, decimal Output, decimal PerReques
         return (inputTokens * input + outputTokens * output) / 1_000_000m + PerRequest * requests;
     }
 }
+
+/// <summary>Opt in a metered, plain-chat driver without built-in tools to the owner's bearer-key form and draft use. The host owns the key, approval and outbound HTTP policy.
+/// The driver must accept api_key and endpoint settings. A null judge default disables judges.</summary>
+public interface IModelKeyConnectionProvider : IModelConnectionProvider
+{
+    ModelKeyForm KeyForm { get; }
+}
+
+public sealed record ModelKeyForm(string Label, string AgentModel, string? JudgeModel = null,
+    string KeyLabel = "API key", string? Description = null, string? Button = null);

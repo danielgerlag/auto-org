@@ -19,8 +19,11 @@ public static class GitHubCopilotModelDriver
     public static void Register() => OrgModelDriverRegistry.Register(new GitHubCopilotDriverFactory());
 }
 
-public sealed class GitHubCopilotDriverFactory : IModelConnectionProvider
+public sealed class GitHubCopilotDriverFactory : IModelKeyConnectionProvider
 {
+    public ModelKeyForm KeyForm => new("GitHub Copilot", "claude-haiku-5.5", KeyLabel: "GitHub token",
+        Description: "Uses your Copilot plan. Needs a GitHub token that is allowed to make Copilot requests. Copilot can’t run judges.",
+        Button: "Connect Copilot");
     public string DefaultEndpoint => GitHubCopilotProviders.DefaultEndpoint;
     public IOrgModelDriver Create(OrgRuntimeConfig config, HttpClient outbound) => new GitHubCopilotChatDriver(config, outbound);
     public HttpRequestMessage Probe(string endpoint, bool defaultService)

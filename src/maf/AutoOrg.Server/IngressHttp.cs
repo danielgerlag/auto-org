@@ -178,7 +178,7 @@ internal static class IngressHttp
             return Failed(host, env, StatusCodes.Status409Conflict,
                 $"This {env.Target} is stopped, because its stored bundle does not meet the server's proof policy.", "bundle_rejected");
         }
-        catch (Exception ex) when (StoreErrorHttp.IsTransientStoreError(ex, out var retryAfter))
+        catch (Exception ex) when (StoreErrorHttp.IsTransientStoreError(ctx, ex, out var retryAfter))
         {
             logger.LogWarning(ex, "Transient store error on ingress for scope={Scope} correlationId={CorrelationId} envelopeId={EnvelopeId} target={Target} msgType={MsgType}",
                 host.Scope, env.CorrelationId, env.EnvelopeId, env.Target, env.MsgType);

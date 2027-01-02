@@ -462,7 +462,7 @@ public sealed class DeferredRoleTaskInbox : IRoleTaskHandler
         {
             pending = await _store.FindAsync(_scope, taskId, ct).ConfigureAwait(false);
         }
-        catch (Exception ex) when (StoreErrorHttp.IsTransientStoreError(ex, out var retryAfter))
+        catch (Exception ex) when (StoreErrorHttp.IsTransientStoreError(ctx, ex, out var retryAfter))
         {
             return TransientUnavailable(retryAfter);
         }
@@ -481,7 +481,7 @@ public sealed class DeferredRoleTaskInbox : IRoleTaskHandler
                 if (pending is null || !pending.Resolving)
                     return Results.NotFound(new { resolved = false, applied = false, error = "Pending role task has expired." });
             }
-            catch (Exception ex) when (StoreErrorHttp.IsTransientStoreError(ex, out var retryAfter))
+            catch (Exception ex) when (StoreErrorHttp.IsTransientStoreError(ctx, ex, out var retryAfter))
             {
                 return TransientUnavailable(retryAfter);
             }
@@ -513,7 +513,7 @@ public sealed class DeferredRoleTaskInbox : IRoleTaskHandler
             bool consumed;
             string? usedErr;
             try { consumed = verifier.TryConsume(signedResponse, out usedErr); }
-            catch (Exception ex) when (StoreErrorHttp.IsTransientStoreError(ex, out var retryAfter)) { return TransientUnavailable(retryAfter); }
+            catch (Exception ex) when (StoreErrorHttp.IsTransientStoreError(ctx, ex, out var retryAfter)) { return TransientUnavailable(retryAfter); }
             if (!consumed)
                 return Results.Json(new { resolved = false, applied = false, error = usedErr }, statusCode: 409);
         }
@@ -535,7 +535,7 @@ public sealed class DeferredRoleTaskInbox : IRoleTaskHandler
                     : Results.Json(new { resolved = false, applied = false, error = "Pending role task is already being resolved with a different response." }, statusCode: 409);
             }
         }
-        catch (Exception ex) when (StoreErrorHttp.IsTransientStoreError(ex, out var retryAfter))
+        catch (Exception ex) when (StoreErrorHttp.IsTransientStoreError(ctx, ex, out var retryAfter))
         {
             return TransientUnavailable(retryAfter);
         }
@@ -558,7 +558,7 @@ public sealed class DeferredRoleTaskInbox : IRoleTaskHandler
                 try { await _store.ReleaseClaimAsync(_scope, taskId, CancellationToken.None).ConfigureAwait(false); } catch { }
             throw;
         }
-        catch (Exception ex) when (StoreErrorHttp.IsTransientStoreError(ex, out var retryAfter))
+        catch (Exception ex) when (StoreErrorHttp.IsTransientStoreError(ctx, ex, out var retryAfter))
         {
             if (!_store.CommitsDecisionBeforeDelivery)
                 try { await _store.ReleaseClaimAsync(_scope, taskId, CancellationToken.None).ConfigureAwait(false); } catch { }

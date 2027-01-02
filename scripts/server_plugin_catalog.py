@@ -12,7 +12,7 @@ CATALOG = ROOT / "src/maf/AutoOrg.Server/Plugins.targets"
 
 
 def catalog():
-    return {node.attrib["Id"]: node.attrib for node in ET.parse(CATALOG).iter("ServerPlugin")}
+    return {node.attrib["Id"]: node.attrib for node in ET.parse(CATALOG).findall("ItemGroup/ServerPlugin")}
 
 
 def optional():
@@ -29,6 +29,9 @@ if __name__ == "__main__":
                     "--id", name, "--version", sys.argv[1]]
             for export in json.loads(item["Exports"]):
                 args.extend(["--export", export])
+            for export, dependencies in json.loads(item.get("Requires", "{}")).items():
+                for dependency in dependencies:
+                    args.extend(["--require", f"{export}={dependency}"])
             if "Entry" in item:
                 args.extend(["--entry-type", item["Entry"]])
             subprocess.run(args, check=True)

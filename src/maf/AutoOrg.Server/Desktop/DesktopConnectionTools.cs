@@ -11,13 +11,17 @@ internal sealed partial class DesktopTools
 {
     [Description("Shows which AI model organizations here use, and gives the link where the user connects one. The user signs in or enters a key there; never ask for a key in chat.")]
     private async Task<CallToolResult> ConnectModelAsync(
-        [Description("What the user wants to use: `openrouter` (sign in, one account for many models), `copilot` (a GitHub token) or `api_key` (a key for any OpenAI-compatible service).")] string? provider = null,
+        [Description("What the user wants to use: `openrouter` (sign in, one account for many models), `copilot` (a GitHub token) or `api_key` (a key for any OpenAI-compatible service), or a provider from keyForms.")] string? provider = null,
         CancellationToken ct = default)
     {
-        if (provider is not (null or ModelConnections.OpenRouter or ModelConnections.Copilot or ModelConnections.ApiKey))
-            return Error("unknown_provider", "provider must be openrouter, copilot or api_key.");
         using var http = await ConnectAsync(ct);
-        var model = (await GetAsync(http, "/desktop/connections", ct))["model"] as JsonObject;
+        var connections = await GetAsync(http, "/desktop/connections", ct);
+        var model = connections["model"] as JsonObject;
+        var keyForms = connections["keyForms"] as JsonArray;
+        if (provider is not null && !((provider is ModelConnections.OpenRouter or ModelConnections.ApiKey)
+                && connections["offersOpenRouter"]?.GetValue<bool>() == true)
+            && keyForms?.Any(item => item?["provider"]?.GetValue<string>() == provider) != true)
+            return Error("unknown_provider", "Choose a provider available on the connections page.");
         var url = await PageLinkAsync(http, $"{DesktopConnections.Page}{(provider is null ? "" : $"?model={provider}")}", ct);
         var problem = Text(model, "problem");
         var text = model is null ? "No AI model is connected. Organizations run without one, except for their AI agents and judges."
@@ -25,7 +29,7 @@ internal sealed partial class DesktopTools
               + (problem is null ? "" : $" {problem}");
         return Result($"{text}\nThe user {(model is null ? "connects one" : "changes this")} here: {url}", new
         {
-            connected = model is not null, provider = Text(model, "kind"), agentModel = Text(model, "agentModel"), judgeModel = Text(model, "judgeModel"), problem, connectionsUrl = url
+            keyForms, connected = model is not null, provider = Text(model, "kind"), agentModel = Text(model, "agentModel"), judgeModel = Text(model, "judgeModel"), problem, connectionsUrl = url
         });
     }
 

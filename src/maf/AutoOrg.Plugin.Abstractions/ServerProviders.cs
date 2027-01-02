@@ -10,7 +10,15 @@ public interface IAutoOrgPlugin
     void Register(ServerProviders providers);
 }
 
-public sealed class ServerProviders : RuntimeProviders, IModelProviderSource
+/// <summary>Additional capabilities available in a server with model and control-plane support.</summary>
+public interface IServerRegistrar : IRuntimeRegistrar
+{
+    void RegisterStorage(IControlPlaneStorage provider);
+    void RegisterModel(IOrgModelDriverFactory factory);
+    void RegisterMessaging(IMessagingProviderFactory factory);
+}
+
+public sealed class ServerProviders : RuntimeProviders, IModelProviderSource, IServerRegistrar
 {
     private readonly Dictionary<string, IControlPlaneStorage> _storage = new(StringComparer.OrdinalIgnoreCase);
     public IReadOnlyDictionary<string, IControlPlaneStorage> Storage => _storage;

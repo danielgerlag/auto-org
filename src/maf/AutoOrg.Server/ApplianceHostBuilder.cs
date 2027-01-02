@@ -49,8 +49,11 @@ public sealed class BuiltApplianceServer : IAsyncDisposable
         return Consumer?.Failed == true ? 1 : 0;
     }
 
+    internal PluginLifetime? Plugins { get; set; }
+
     public async ValueTask DisposeAsync()
     {
+        await using var plugins = Plugins;
         // A grain can flush its outbox until the silo stops. Keep every delivery subscriber attached.
         if (SiloLifetime is { ApplicationStarted.IsCancellationRequested: true, ApplicationStopped.IsCancellationRequested: false })
             await App.StopAsync().ConfigureAwait(false);
@@ -79,12 +82,32 @@ public static class ApplianceHostBuilder
 {
     public static async Task<BuiltApplianceServer> BuildAsync(AutoOrgServerOptions options, CancellationToken ct = default)
     {
+        var lifetime = new PluginLifetime();
+        try
+        {
+            var server = await BuildCoreAsync(options, lifetime, ct).ConfigureAwait(false);
+            server.Plugins = lifetime;
+            return server;
+        }
+        catch (Exception startup)
+        {
+            try { await lifetime.DisposeAsync().ConfigureAwait(false); }
+            catch (Exception cleanup) { throw new AggregateException(startup, cleanup); }
+            throw;
+        }
+    }
+
+    private static async Task<BuiltApplianceServer> BuildCoreAsync(AutoOrgServerOptions options, PluginLifetime lifetime, CancellationToken ct)
+    {
         if (string.Equals(options.ClusterMode, "orleans", StringComparison.OrdinalIgnoreCase))
             _ = options.EffectiveOrleansProvider;
         if (string.Equals(options.Mode, "api", StringComparison.OrdinalIgnoreCase))
         {
             var providers = options.Desktop?.Plugins ?? ServerPlugins.Load(options.PluginDirectory);
             options.ConfigurePlugins?.Invoke(providers);
+            // HostedHost owns the lifetime of the account store and its dependencies.
+            if (options.Desktop?.Hosted?.PluginsStarted != true)
+                await lifetime.StartAsync(providers, ct).ConfigureAwait(false);
             foreach (var auth in providers.Models.OfType<ISandboxCredentialProvider>()) auth.RegisterSandboxAuthentication();
             options = options with { Plugins = providers };
             return await ControlPlaneHostBuilder.BuildAsync(options, ct).ConfigureAwait(false);
@@ -106,6 +129,8 @@ public static class ApplianceHostBuilder
 
         var plugins = ServerPlugins.Load(options.PluginDirectory, config, orleansStorage: options.ClusterMode.Equals("orleans", StringComparison.OrdinalIgnoreCase) ? options.EffectiveOrleansProvider : null);
         options.ConfigurePlugins?.Invoke(plugins);
+        options = options with { Plugins = plugins };
+        await lifetime.StartAsync(plugins, ct).ConfigureAwait(false);
         foreach (var auth in plugins.Models.OfType<ISandboxCredentialProvider>()) auth.RegisterSandboxAuthentication();
         config = config with { Plugins = plugins, IngressBinding = options.ApplyIngressOverrides(config.IngressBinding) };
 
