@@ -153,6 +153,26 @@ Put the effect class before `tool`. Each operation starts with its name and a pa
 
 For pre-generated MCP/CLI tool libraries and generating tool blocks from live MCP servers, see [Tool Libraries & MCP Import](/tool-libraries).
 
+### Checked results
+
+When an actor binds a result with `let x = call T.op(...)` or `let x = extern f(...)`, both runtimes check that it holds a value of the declared return type before the turn reads it. A result that doesn't fit rolls the turn back with a `RETURN_TYPE_VIOLATION` contract violation, so the assumptions of `aorg verify` and `aorg prove` hold at runtime.
+
+| Declared type | Accepted result |
+| :--- | :--- |
+| `Int`, `Int64` | A whole number in range. `7.0` is accepted as `7`; `1.5` and `"7"` are rejected. |
+| `Float`, `Double`, `Decimal` | A finite number. |
+| `Bool` | `true` or `false`. |
+| `enum` | The name of a declared member. A host enum value is read as its name. |
+| `Str`, `Id`, `Hash`, `Role` | Text. A number or boolean becomes its invariant text, and an object or list becomes compact JSON. |
+| `List<T>`, `Set<T>` | A collection whose elements each fit `T`. A JSON array written as text is also accepted. |
+| `T?`, `Option<T>` | Null, or a value that fits `T`. Null is rejected for every other type above. |
+
+Results of other types pass through unchanged, and `aorg prove` reports obligations that read them as `UNSUPPORTED`.
+
+`cli` and `mcp` bindings return text, so the runtime first reads that text as the declared type: `false` becomes a boolean, `42` a number, and `[1, 2]` a list. Text that doesn't spell such a value is rejected. A custom adapter whose results are always text opts in with `IOrgToolAdapter.ReturnsText` (.NET) or a `returns_text = True` attribute (Python).
+
+A `call` without `let` discards its result, which is then checked only for `Int` and `File`. Results of tools that agents call go to the model and are not checked this way.
+
 ---
 
 ## Extern functions (`extern`)
@@ -173,7 +193,7 @@ let refund = extern calc_prorated_refund(req.captured_usd, req.days_used)
 ### Verification and runtime semantics
 
 - **Verification time (`aorg verify`).** The model checker never runs your C# or Python code. Instead, it explores candidate return values that satisfy `ensures` (where `result` binds the return value and all parameters are in scope), proving invariants for any conforming host implementation.
-- **Runtime (`OrgStepKernel`).** The kernel suspends the turn with a pre-commit `InvokeExternFnEffect`, calls your host dispatcher, and evaluates `ensures` on the returned value before resuming. If `ensures` fails, the kernel discards the copy-on-write state draft and returns `ContractViolation("ENSURES_VIOLATION")` with zero state mutated and zero outbox side effects fired.
+- **Runtime (`OrgStepKernel`).** The kernel suspends the turn with a pre-commit `InvokeExternFnEffect`, calls your host dispatcher, [checks the returned value](#checked-results) against the declared type, and evaluates `ensures` on it before resuming. If `ensures` fails, the kernel discards the copy-on-write state draft and returns `ContractViolation("ENSURES_VIOLATION")` with zero state mutated and zero outbox side effects fired.
 - **Bundle hashes.** The signature (name, parameters, return type) is hashed into `contract_sha256`; the `ensures` expression is hashed into `law_sha256`.
 
 ### Async I/O and pre-commit rules

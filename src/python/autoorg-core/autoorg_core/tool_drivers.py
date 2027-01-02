@@ -125,6 +125,8 @@ class _SandboxMcpSession:
 class McpToolDriver:
     """Persistent JSON-RPC 2.0 MCP client supporting `stdio` (host or sandboxed) and Streamable `http` transports."""
 
+    returns_text = True
+
     def __init__(
         self,
         tool_name: str,
@@ -445,6 +447,8 @@ class McpToolDriver:
 
 class CliToolDriver:
     """Safe-argv CLI tool adapter (`backend = "cli"`). Never uses `shell=True` on host; supports optional sandbox execution."""
+
+    returns_text = True
 
     def __init__(
         self,

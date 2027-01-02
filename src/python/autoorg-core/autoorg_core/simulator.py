@@ -177,7 +177,7 @@ def simulate_world(
                     step = sess.resume(step["continuation_id"], jval)
                 else:
                     corr_lat += 25.0
-                    step = sess.resume(step["continuation_id"], 0)
+                    step = sess.resume(step["continuation_id"], sess.sample_pending_result(0))
 
             corr_lat += 5.0
             if step["outcome"] == "committed":

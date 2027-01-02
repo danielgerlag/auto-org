@@ -154,6 +154,7 @@ internal sealed class SecretRedactor
 internal sealed class RedactedTool(IOrgToolAdapter inner, SecretRedactor redactor) : ISandboxAwareToolAdapter, IDisposable
 {
     public string ToolName => inner.ToolName;
+    public bool ReturnsText => inner.ReturnsText;
 
     public void AttachSandboxManager(AgentSandboxManager manager, OrgRuntimeConfig runtimeConfig)
         => (inner as ISandboxAwareToolAdapter)?.AttachSandboxManager(manager, runtimeConfig);

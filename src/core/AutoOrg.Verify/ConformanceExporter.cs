@@ -81,7 +81,7 @@ public static class ConformanceExporter
                     }
                     else
                     {
-                        val = "Passed";
+                        val = session.SamplePendingResult("Passed");
                     }
                     step = session.Resume(need.ContinuationId, val);
                 }

@@ -123,9 +123,11 @@ def test_bad_tool_calls_return_errors_and_emit_ids_derive_from_inbound_envelope(
     assert EmitTools.envelope_id("Agent", "env-7", 1) == "agt_" + __import__("hashlib").sha256(
         b"".join(len(p).to_bytes(4, "big") + p for p in (b"autoorg.agent_emit.v1", b"Agent", b"env-7", b"1"))
     ).hexdigest()[:32]
-    assert all(f.startswith("ERROR:") for f in tool_feedback[:5]) and tool_feedback[5].startswith("Queued")
+    assert all(f.startswith("ERROR:") for f in tool_feedback[:2]) and tool_feedback[5].startswith("Queued")
     assert "unknown tool" in tool_feedback[0] and "not valid JSON" in tool_feedback[1]
-    assert "missing required" in tool_feedback[2] and "Non-finite" in tool_feedback[4]
+    assert tool_feedback[2:5] == ["Rejected: Note.score is declared Float: Missing required field.",
+                                  "Rejected: Note.n is declared Int: Invalid field value.",
+                                  "Rejected: Note.score is declared Float: Invalid field value."]
 
     tool_feedback.clear()
     redelivered, _ = run("env-7")

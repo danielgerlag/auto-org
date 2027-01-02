@@ -125,7 +125,7 @@ public sealed class WasmExternDispatcher : IOrgExternDispatcher, IDisposable
     private static object? ConvertResult(object? raw, string? returnType)
     {
         if (raw is null) return null;
-        return returnType switch
+        return OrgFile.UnwrapOptionalType(returnType) switch
         {
             "Bool" => raw is int i ? i != 0 : raw is long l ? l != 0 : Convert.ToBoolean(raw, CultureInfo.InvariantCulture),
             "Int" => Convert.ToInt32(raw, CultureInfo.InvariantCulture),

@@ -65,7 +65,7 @@ def test_shared_dotnet_golden_conformance_vectors_match_bit_for_bit():
         step = sess.advance()
         while step["outcome"] == "need_effect":
             eff = step["effect"]
-            val = vec["mockJudgeResult"] if eff["kind"] == "judge" else "Passed"
+            val = vec["mockJudgeResult"] if eff["kind"] == "judge" else sess.sample_pending_result("Passed")
             step = sess.resume(step["continuation_id"], val)
 
         assert step["outcome"] == vec["expectedOutcome"], f"Mismatch on {vec['name']}"

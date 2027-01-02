@@ -607,6 +607,9 @@ internal sealed class TranslationValidator
         return state;
     }
 
+    private object? GenResult(string typeName, Random rng)
+        => _spec.Enums.FirstOrDefault(e => e.Name == typeName.Trim()) is { Values.Count: > 0 } en ? Pick(en.Values, rng) : Gen(typeName, rng);
+
     private object? Gen(string typeName, Random rng)
     {
         var type = typeName.Trim();
@@ -672,10 +675,10 @@ internal sealed class TranslationValidator
                     };
                 return record;
             case InvokeExternFnEffect ee:
-                return Gen(ee.ExternDecl.ReturnType, rng);
+                return GenResult(ee.ExternDecl.ReturnType, rng);
             case InvokePreCommitToolEffect te:
                 var op = _spec.Tools.FirstOrDefault(t => t.Name == te.ToolName)?.OpDecls.FirstOrDefault(o => o.Name == te.OpName);
-                return op is null ? null : Gen(op.ReturnType, rng);
+                return op is null ? null : GenResult(op.ReturnType, rng);
             default:
                 return null;
         }

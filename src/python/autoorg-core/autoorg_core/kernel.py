@@ -484,6 +484,7 @@ class PythonOrgStepKernel:
         self.messages = {m["name"]: m for m in self.ir["messages"]}
         self.role_tasks = {rt["name"]: rt for rt in (self.ir.get("roleTasks") or [])}
         self.externs = {f["name"]: f for f in (self.ir.get("externFns") or [])}
+        self.enums = {e["name"]: list(e.get("values") or []) for e in self.ir.get("enums") or []}
         self.effects = EffectContracts(self.ir)
 
     def create_initial_state(self, actor_name: str) -> ActorInstanceState:
@@ -806,6 +807,13 @@ class TurnSession:
         }
         return self.terminal
 
+    def sample_pending_result(self, fallback: Any) -> Any:
+        """A stand-in result of the pending call's declared type."""
+        from .value_types import sample_result
+        decl = self.pending_extern[0] if self.pending_extern is not None else (
+            self.pending_tool[1] if self.pending_tool is not None else {})
+        return sample_result(str(decl.get("returnType") or ""), self.kernel.enums, fallback)
+
     def resume(self, continuation_id: int, value: Any) -> dict[str, Any]:
         if self.pending_cont_id != continuation_id:
             raise ValueError(f"Continuation mismatch: expected {self.pending_cont_id}, got {continuation_id}")
@@ -815,9 +823,10 @@ class TurnSession:
         if self.pending_extern is not None:
             ext, args = self.pending_extern
             self.pending_extern = None
-            from .value_types import OrgValueTypeError, coerce_return_value
+            from .value_types import OrgValueTypeError, validate_return_value
             try:
-                value = coerce_return_value(f"extern fn '{ext['name']}'", str(ext.get("returnType") or ""), value)
+                value = validate_return_value(f"extern fn '{ext['name']}'", str(ext.get("returnType") or ""), value,
+                                              self.kernel.enums)
             except OrgValueTypeError as exc:
                 self.pending_var = None
                 self.terminal = {"outcome": "contract_violation", "code": "RETURN_TYPE_VIOLATION", "detail": str(exc)}
@@ -832,9 +841,12 @@ class TurnSession:
         elif self.pending_tool is not None:
             tool_name, op = self.pending_tool
             self.pending_tool = None
-            from .value_types import OrgValueTypeError, coerce_return_value
+            from .value_types import OrgValueTypeError, coerce_return_value, validate_return_value
+            subject, return_type = f"tool '{tool_name}.{op['name']}'", str(op.get("returnType") or "")
             try:
-                value = coerce_return_value(f"tool '{tool_name}.{op['name']}'", str(op.get("returnType") or ""), value)
+                # A discarded result is never read, so it keeps only the checks it always had.
+                value = (coerce_return_value(subject, return_type, value) if self.pending_var is None
+                         else validate_return_value(subject, return_type, value, self.kernel.enums))
             except OrgValueTypeError as exc:
                 self.pending_var = None
                 self.terminal = {"outcome": "contract_violation", "code": "RETURN_TYPE_VIOLATION", "detail": str(exc)}

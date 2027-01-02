@@ -1418,7 +1418,7 @@ internal sealed partial class ReplaySession
 
     private sealed class ScriptedToolAdapter(ReplaySession session, ToolDecl decl) : IOrgToolAdapter
     {
-        private readonly RecordingMockToolAdapter _defaults = new(decl, recordCalls: false);
+        private readonly RecordingMockToolAdapter _defaults = new(decl, recordCalls: false) { Enums = session._spec.Enums };
         public string ToolName => decl.Name;
 
         public Task<object?> InvokeAsync(string opName, OrgCallContext ctx, IReadOnlyDictionary<string, object?> args, CancellationToken ct = default)

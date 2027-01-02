@@ -106,6 +106,7 @@ public sealed class McpToolAdapter(
     : ISandboxAwareToolAdapter, IDisposable
 {
     public string ToolName => toolName;
+    public bool ReturnsText => true;
 
     private readonly record struct SandboxSessionKey(string Owner, string Key, string SandboxId);
 
@@ -885,6 +886,7 @@ public sealed class CliToolAdapter(
     OrgRuntimeConfig? config = null) : ISandboxAwareToolAdapter
 {
     public string ToolName => toolName;
+    public bool ReturnsText => true;
     private AgentSandboxManager? _sandboxes = sandboxes;
     private OrgRuntimeConfig? _config = config;
 

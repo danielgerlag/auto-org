@@ -1793,7 +1793,7 @@ public static class AorgCliRunner
         if (mockFallback)
         {
             foreach (var td in spec.Tools)
-                toolsByName.TryAdd(td.Name, new RecordingMockToolAdapter(td));
+                toolsByName.TryAdd(td.Name, new RecordingMockToolAdapter(td) { Enums = spec.Enums });
             externs ??= spec.ExternFunctions.Count > 0 ? new ContractSatisfyingMockExternDispatcher(spec) : null;
         }
 

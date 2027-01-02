@@ -162,6 +162,8 @@ Separate entries in each list with commas; omit empty lists. For example, `memor
 | `escalates Manager` | No | Fallback role notified if the agent exhausts its budget without emitting a valid message. Defaults to `Admin`. |
 | `"..."` | No | Final system instructions, in double or triple quotes. |
 
+An emit tool accepts a message only when every required field is present and each value fits its declared type. The tool's schema lists enum members and describes `Set<T>` and `List<T>` fields as arrays. Numbers and booleans written as text (`"12"`, `"true"`) are accepted, and a number or boolean given for a text field becomes text. A missing field, an object or list for a text field, an out-of-range or fractional `Int`, a non-finite `Float`, a blank `Id` or an undeclared enum member is rejected back to the model as a `Rejected: ...` tool result, so it can correct the call. The message is not sent, and the rejection is recorded as `AGENT_EMIT_REJECTED`.
+
 Each outbound `Id` field is pinned to the inbound message's same-named field when that field is present and non-empty. An omitted value is filled in; a different value is rejected back to the model as a tool result, is not sent, and is recorded as `AGENT_EMIT_REJECTED`. Disable with `OrgRuntimeConfig.PinAgentCorrelationKeys = false` (.NET) or `AutoOrgLangGraphEngine(..., pin_agent_correlation_keys=False)` (Python).
 
 ---

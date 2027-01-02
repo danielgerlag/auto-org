@@ -8,6 +8,7 @@ from typing import Any
 from autoorg_core.bindings import DecisionTierEntry, OrgBindingsConfig
 from autoorg_core.budget import model_cost_usd
 from autoorg_core.telemetry import OrgTelemetry
+from autoorg_core.value_types import decode_text_result
 
 from .._provider_utils import JudgeResult
 from ..budget_gate import BudgetGate, ToolAdapter
@@ -77,7 +78,8 @@ class PreCommitEffects:
     ) -> Any:
         tool_name, op_name = effect["tool"], effect["op"]
         started = time.monotonic()
-        result, cost = self._budget.invoke_tool(self._tools[tool_name], tool_name, op_name, {
+        adapter = self._tools[tool_name]
+        result, cost = self._budget.invoke_tool(adapter, tool_name, op_name, {
             "correlation_id": corr_id,
             "caller_principal": actor_name,
             "idempotency_key": None,
@@ -87,7 +89,10 @@ class PreCommitEffects:
         ops = (version.kernel.tools.get(tool_name) or {}).get("opDecls") or []
         op = next((op for op in ops if op["name"] == op_name), None)
         if op is not None:
-            self._files.register_returned(corr_id, str(op.get("returnType") or ""), result)
+            return_type = str(op.get("returnType") or "")
+            self._files.register_returned(corr_id, return_type, result)
+            if getattr(adapter, "returns_text", False) is True:
+                result = decode_text_result(return_type, result)
         self._record_flight(corr_id, f"Tool:{tool_name}.{op_name}", "ACTOR_TOOL_CALL", f"caller={actor_name} => {result}",
                             latency_ms=latency_ms, cost_usd=cost)
         return result
