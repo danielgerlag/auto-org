@@ -17,7 +17,9 @@ class InteropCommandTests(unittest.TestCase):
                                      "certify", "--interop", *targets, "--store", "postgres", "--report-dir", directory],
                                     capture_output=True, text=True, env=env, timeout=90)
             self.assertNotIn("sentinel-secret", result.stdout + result.stderr)
-            self.assertEqual([], list(Path(directory).iterdir()))
+            manifest, = Path(directory).glob("run-*/manifest.json")
+            self.assertNotIn("sentinel-secret", manifest.read_text())
+            self.assertIn('"certified": false', manifest.read_text())
             return result
 
     def test_requires_two_distinct_peers(self):

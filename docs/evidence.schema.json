@@ -1,0 +1,115 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "type": "object",
+  "required": [
+    "schema",
+    "toolVersion",
+    "protocol",
+    "revision",
+    "profile",
+    "targets",
+    "elapsedMs",
+    "complete",
+    "certified",
+    "status",
+    "checks",
+    "counts",
+    "files"
+  ],
+  "properties": {
+    "schema": {
+      "const": "aorg.evidence.v1"
+    },
+    "toolVersion": {
+      "type": "string"
+    },
+    "protocol": {
+      "const": "4.0"
+    },
+    "revision": {
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "profile": {
+      "type": "string"
+    },
+    "targets": {
+      "type": [
+        "array",
+        "string"
+      ]
+    },
+    "elapsedMs": {
+      "type": "integer",
+      "minimum": 0
+    },
+    "complete": {
+      "type": "boolean"
+    },
+    "certified": {
+      "type": "boolean"
+    },
+    "status": {
+      "type": "string"
+    },
+    "checks": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": [
+          "id",
+          "status"
+        ],
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "status": {
+            "enum": [
+              "passed",
+              "failed",
+              "notRun",
+              "unsupported"
+            ]
+          }
+        }
+      }
+    },
+    "counts": {
+      "type": "object",
+      "required": [
+        "passed",
+        "failed",
+        "notRun",
+        "unsupported"
+      ],
+      "properties": {
+        "passed": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "failed": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "notRun": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "unsupported": {
+          "type": "integer",
+          "minimum": 0
+        }
+      }
+    },
+    "files": {
+      "type": "array",
+      "items": {
+        "type": "string",
+        "pattern": "^(?!/)(?!.*\\.\\.)[^:]+$"
+      }
+    }
+  }
+}

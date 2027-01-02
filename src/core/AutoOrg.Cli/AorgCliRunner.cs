@@ -51,6 +51,7 @@ public static class AorgCliRunner
         ["redesign"] = RedesignCommand.Usage,
         ["shadow-report"] = "aorg shadow-report <shadow-diff.jsonl> [--json]\n  Summarize primary vs shadow turn divergences, decision deltas, and outbox intent diffs.",
         ["certify"] = "aorg certify (--builtin dotnet | --builtin orleans | --adapter \"<command>\") [--suite <number|id>] [--verbose] [--json]\n"
+            + "  --report-dir <root> saves an isolated evidence bundle.\n"
             + ProfileCommand.Usage + "\n"
             + CapabilityCommand.Usage + "\n"
             + InteropCommand.Usage + "\n"
@@ -2201,6 +2202,32 @@ public static class AorgCliRunner
 
     private static async Task<int> CmdCertifyAsync(string[] args, TextWriter stdout, TextWriter stderr, CliTheme t, CancellationToken ct)
     {
+        if (GetOptions(args, "--report-dir").Count > 1) throw new ArgumentException("Choose one --report-dir.");
+        if (GetOption(args, "--report-dir") is not { } root)
+            return await RunCertificationAsync(args, stdout, stderr, t, ct, null);
+        EvidenceRun? run = null;
+        try
+        {
+            run = new EvidenceRun(root, args);
+            int index = Array.IndexOf(args, "--report-dir");
+            args = [..args[..index], ..args[(index+2)..]];
+            if (args.Contains("--interop") || GetOption(args, "--profile") is "interoperable" or "distributed")
+                args = [..args, "--report-dir", run.ProviderDirectory];
+            int exit = await RunCertificationAsync(args, stdout, stderr, t, ct, run);
+            run.Finish(exit);
+            return exit;
+        }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested) { return 130; }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            return CertifyError(stdout, stderr, args.Contains("--json"), "report_error",
+                "Cannot write certification evidence. Choose a writable --report-dir and check available space.", 1);
+        }
+    }
+
+    private static async Task<int> RunCertificationAsync(string[] args, TextWriter stdout, TextWriter stderr, CliTheme t,
+        CancellationToken ct, EvidenceRun? run)
+    {
         bool verbose = args.Contains("--verbose");
         args = args.Where(a => a != "--verbose").ToArray();
         if (GetOption(args, "--replay") is { } path)
@@ -2220,9 +2247,17 @@ public static class AorgCliRunner
             return await CapabilityCommand.RunAsync(GetOption(args, "--builtin"), GetOption(args, "--adapter"),
                 GetOption(args, "--timeout-ms"), args.Contains("--json"), stdout, ct);
         }
-        if (args.Contains("--interop")) return await InteropCommand.RunAsync(args, stdout, stderr, ct);
-        if (args.Contains("--model") || args.Contains("--replay")) return await ModelCommand.RunAsync(args, stdout, ct, verbose);
-        if (args.Contains("--compare")) return await CompareCommand.RunAsync(args, stdout, stderr, ct, verbose);
+        if (args.Contains("--interop"))
+        {
+            if (run == null) return await InteropCommand.RunAsync(args, stdout, stderr, ct);
+            var capture = new StringWriter();
+            var exit = await InteropCommand.RunAsync(args, capture, stderr, ct);
+            stdout.Write(capture.ToString());
+            run.Interop(capture.ToString(), exit);
+            return exit;
+        }
+        if (args.Contains("--model") || args.Contains("--replay")) return await ModelCommand.RunAsync(args, stdout, ct, verbose, run);
+        if (args.Contains("--compare")) return await CompareCommand.RunAsync(args, stdout, stderr, ct, verbose, run);
         var builtin = GetOption(args, "--builtin");
         var adapterCmd = GetOption(args, "--adapter");
         var suiteFilter = GetOption(args, "--suite");
@@ -2279,12 +2314,16 @@ public static class AorgCliRunner
 
         report = CertifyDiagnostics.Clean(report);
         var summary = CertifyDiagnostics.Summary(report, builtin, adapterCmd);
-        if (asJson)
+        if (asJson || run != null)
         {
             var json = JsonSerializer.SerializeToNode(report, new JsonSerializerOptions(JsonSerializerDefaults.Web))!.AsObject();
             foreach (var field in summary) json[field.Key] = field.Value?.DeepClone();
-            stdout.WriteLine(json.ToJsonString(new JsonSerializerOptions { WriteIndented = true }));
-            return report.Passed ? 0 : 1;
+            run?.Capture(json);
+            if (asJson)
+            {
+                stdout.WriteLine(json.ToJsonString(new JsonSerializerOptions { WriteIndented = true }));
+                return report.Passed ? 0 : 1;
+            }
         }
 
         stdout.WriteLine($"{report.RuntimeName} | TCK {report.ProtocolVersion} | {summary["profile"]} | {report.Suites.Count} {(report.Suites.Count == 1 ? "suite" : "suites")}");

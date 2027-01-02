@@ -247,6 +247,23 @@ jobs:
           dotnet test tests/AutoOrg.Tests -c Release --no-build --filter "Category=OrleansCertification" -- RunConfiguration.TreatNoTestsAsError=true
           python scripts/test_orleans_certification_faults.py -v
 
+      - name: Validate certification evidence and retain a deliberate refusal
+        run: |
+          python -m pip install jsonschema
+          cli=(dotnet run --no-build -c Release --project src/core/AutoOrg.Cli -- certify)
+          "${cli[@]}" --profile durable --builtin dotnet --report-dir "$RUNNER_TEMP/tck/pass"
+          python scripts/check_evidence.py --profile durable "$RUNNER_TEMP"/tck/pass/run-*/manifest.json
+          if "${cli[@]}" --adapter "python tests/AutoOrg.Tests/tck_fault.py refuse 4.0" --suite 4 --report-dir "$RUNNER_TEMP/tck/refusal"; then
+            exit 1
+          fi
+          test -f "$RUNNER_TEMP"/tck/refusal/run-*/manifest.json
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: certification-evidence
+          path: ${{ runner.temp }}/tck
+          if-no-files-found: warn
+
       - name: Dry-run NuGet pack
         run: |
           mkdir -p dist-nuget
@@ -437,6 +454,8 @@ jobs:
           NO_PROXY=127.0.0.1,localhost no_proxy=127.0.0.1,localhost \
             dotnet run --no-build --project src/core/AutoOrg.Cli -- certify --adapter "python -m autoorg.tck_adapter"
           dotnet run --no-build --project src/core/AutoOrg.Cli -- certify --adapter "python -m autoorg.tck_adapter" --model all
+          python -m pip install jsonschema
+          python -m unittest discover -s scripts -p test_evidence.py
           python -m unittest discover -s scripts -p test_compare_runtime.py
           for seed in 42 2 2027; do
             python scripts/compare_runtime.py --seed "$seed" --count 128 --report-dir "$RUNNER_TEMP/comparison"
