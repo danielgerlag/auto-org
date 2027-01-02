@@ -28,7 +28,7 @@ public static partial class RuntimeCertificationHarness
             new ProofAttestation("dev_bfs", true, 1, 1, [], "TCK"));
         async Task Check(string id, string name, string mode, object expected)
         {
-            var response = await adapter.InvokeAsync("recovery_v1", new JsonObject
+            var response = await adapter.InvokeAsync("run_recovery", new JsonObject
                 { ["bundle"] = ParseBundleObj(bundle), ["mode"] = mode }, ct);
             var wanted = JsonSerializer.SerializeToNode(expected);
             var ok = response.Ok && JsonNode.DeepEquals(wanted, response.Result);

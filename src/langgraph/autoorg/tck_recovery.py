@@ -1,4 +1,4 @@
-"""Deterministic recovery_v1 probes. Reopen a durable store before applying operator actions."""
+"""Deterministic run_recovery probes. Reopen a durable store before applying operator actions."""
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from tempfile import TemporaryDirectory

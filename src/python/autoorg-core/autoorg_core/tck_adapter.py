@@ -1,8 +1,8 @@
 """
-Reusable Python JSON-lines stdio TCK adapter (`aorg-tck/3.0`) for `aorg certify --adapter "..."`.
+Reusable Python JSON-lines stdio TCK adapter (`aorg-tck/4.0`) for `aorg certify --adapter "..."`.
 
 Any Python runtime built on `autoorg-core` (LangGraph, Google ADK, CrewAI, custom) can certify itself
-in 3 lines of Python by calling `run_stdio_tck_adapter(runtime_name="my-runtime", engine_factory=...)`.
+by supplying its engine factory and recovery runner to `run_stdio_tck_adapter`.
 """
 from __future__ import annotations
 
@@ -166,14 +166,13 @@ def handle_tck_request(
     if op == "hello":
         return {
             "runtime": runtime_name,
-            "protocolVersion": "3.0",
+            "protocolVersion": "4.0",
             "capabilities": ["bundle", "kernel", "hot_swap", "crash_recovery", "memory", "bindings", "crypto", "shadow", "topology", "budget", "migration", "actor_features", "ingress_inbox", "internal_delivery", "sandboxes", "runtime_events"]
                             + (["run_scenario"] if engine_factory is not None else [])
-                            + (["recovery_v1"] if recovery_runner is not None else [])
                             + (["run_model"] if model_runner is not None else []),
         }
 
-    if op == "recovery_v1" and recovery_runner is not None:
+    if op == "run_recovery" and recovery_runner is not None:
         return recovery_runner(p)
 
     if op == "verify_bundle":
@@ -1402,9 +1401,10 @@ def run_stdio_tck_adapter(
     runtime_name: str = "autoorg-core/python",
     engine_factory: Callable[..., Any] | None = None,
     model_runner: Callable[[dict[str, Any]], dict[str, Any]] | None = None,
-    recovery_runner: Callable[[dict[str, Any]], dict[str, Any]] | None = None,
+    *,
+    recovery_runner: Callable[[dict[str, Any]], dict[str, Any]],
 ) -> None:
-    """Serve `aorg-tck/3.0` JSON-lines requests over stdin/stdout until EOF."""
+    """Serve `aorg-tck/4.0` JSON-lines requests over stdin/stdout until EOF."""
     for raw_line in sys.stdin:
         line = raw_line.strip()
         if not line:
@@ -1422,7 +1422,3 @@ def run_stdio_tck_adapter(
         sys.stdout.write(json.dumps(resp) + "\n")
         sys.stdout.flush()
     _close_inbox_sessions()
-
-
-if __name__ == "__main__":
-    run_stdio_tck_adapter()

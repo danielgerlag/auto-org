@@ -3,6 +3,7 @@ import sys
 
 from autoorg.engine import AutoOrgLangGraphEngine
 from autoorg_core.memory_backends import MemoryGrants, ScopedMemoryBroker
+from autoorg.tck_recovery import run_recovery
 from autoorg_core.tck_adapter import run_stdio_tck_adapter
 
 
@@ -23,4 +24,4 @@ else:
 
     ScopedMemoryBroker.read_private = ignore_caller
 
-run_stdio_tck_adapter(runtime_name="faulty-langgraph", engine_factory=AutoOrgLangGraphEngine)
+run_stdio_tck_adapter(recovery_runner=run_recovery, runtime_name="faulty-langgraph", engine_factory=AutoOrgLangGraphEngine)

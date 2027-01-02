@@ -23,7 +23,7 @@ public sealed class RuntimeCertificationFaultTests
         var output = new StringWriter();
         Assert.Equal(1, await AorgCliRunner.RunAsync(["certify", "--adapter", Peer("refuse"), "--json"], output, new StringWriter()));
         var report = JsonNode.Parse(output.ToString())!;
-        Assert.Equal(112, report["totalChecks"]!.GetValue<int>());
+        Assert.Equal(118, report["totalChecks"]!.GetValue<int>());
         Assert.Equal(0, report["passedChecks"]!.GetValue<int>());
         Assert.Equal(0, report["notRunChecks"]!.GetValue<int>());
         Assert.Contains("Expected SIGNATURE_REQUIRED, got UNSUPPORTED_OP", output.ToString());
