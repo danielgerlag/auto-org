@@ -1059,6 +1059,10 @@ public abstract class OrgActorGrainBase(
         }
         else if (next.Kind == "schedule_reminder")
         {
+            // A persisted item can predate deployment validation.
+            OrleansActorSettings.CheckDuration(actorName, next.TargetOrTool, "after", next.OpOrMsgType);
+            if (!string.IsNullOrWhiteSpace(next.IdempotencyKey))
+                OrleansActorSettings.CheckDuration(actorName, next.TargetOrTool, "every", next.IdempotencyKey);
             var due = DurationParser.Parse(next.OpOrMsgType);
             var hasEvery = !string.IsNullOrWhiteSpace(next.IdempotencyKey);
             var period = hasEvery ? DurationParser.Parse(next.IdempotencyKey) : due;
@@ -1070,8 +1074,8 @@ public abstract class OrgActorGrainBase(
             await reminderRegistry.RegisterOrUpdateReminder(
                 this.GetGrainId(),
                 reminderName: $"{remPrefix}:{next.TargetOrTool}",
-                dueTime: due < TimeSpan.FromMinutes(1) ? TimeSpan.FromMinutes(1) : due,
-                period: period < TimeSpan.FromMinutes(1) ? TimeSpan.FromMinutes(1) : period);
+                dueTime: due,
+                period: period);
         }
         else if (next.Kind == "cancel_reminder")
         {

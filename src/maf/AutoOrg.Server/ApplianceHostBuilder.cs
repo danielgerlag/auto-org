@@ -144,6 +144,8 @@ public static class ApplianceHostBuilder
         var roleTaskMode = (options.RoleTaskModeOverride
             ?? serverCfg?.RoleTaskMode
             ?? "deferred").ToLowerInvariant();
+        if (clusterMode == "orleans")
+            OrleansActorSettings.ValidateDeployment(bundle.Spec, config, options.Watch, roleTaskMode);
         var security = new ServerSecurityPolicy(serverCfg);
         security.UseListenerBind(options.BindHost);
         if (config.McpServerBinding is { Enabled: true } mcp)
@@ -523,11 +525,6 @@ public static class ApplianceHostBuilder
         List<IDisposable> disposables,
         MessagingHost? messaging)
     {
-        if (options.Watch)
-            throw new NotSupportedException("--watch is not supported with --cluster orleans (use rolling deploys or OrgActorGrain.MigrateStateAsync).");
-        if (roleTaskMode == "webhook" && HasRoleTaskAssignments(bundle.Spec))
-            throw new NotSupportedException("--role-tasks webhook is not supported with --cluster orleans; use --role-tasks deferred (GET /v1/role-tasks/pending, POST /v1/role-tasks/{taskId}/respond).");
-
         var proofTrust = options.BuildProofTrust();
         var actorSettings = new OrleansActorSettings(bundle, config, options.EffectiveProofPolicy, proofTrust);
         // Grains own the durable outbox. This engine only hosts agents and dispatches grain effects.
@@ -701,16 +698,6 @@ public static class ApplianceHostBuilder
         }
     }
 
-    private static bool HasRoleTaskAssignments(OrgSpec spec)
-    {
-        static bool Any(IEnumerable<ActorStmt> body) => body.Any(stmt => stmt switch
-        {
-            AssignRoleTaskStmt => true,
-            IfStmt branch => Any(branch.ThenBranch) || Any(branch.ElseBranch),
-            _ => false
-        });
-        return spec.Actors.Any(a => a.Handlers.Any(h => Any(h.Body)));
-    }
 
 }
 

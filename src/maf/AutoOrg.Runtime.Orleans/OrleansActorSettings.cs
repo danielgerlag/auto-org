@@ -45,6 +45,7 @@ public sealed class OrleansActorSettings
         _tools = config.ToolBindings;
         _messaging = config.Messaging;
         OrgBindingsLoader.ValidateWorkspaceLocks(_agentSandboxes, _tools, bundle.Spec);
+        ValidateQueues(config);
         Delivery = CreateDelivery(bundle.Spec.Name, config.DeliveryBinding ?? DeliveryBindingEntry.Default);
         OutboxRetry = OutboxRetryPolicy.From(config.DeliveryBinding);
         Bundle = bundle;
@@ -87,14 +88,64 @@ public sealed class OrleansActorSettings
     /// </summary>
     internal InternalDeliveryController Delivery { get; }
 
-    private static InternalDeliveryController CreateDelivery(string orgName, DeliveryBindingEntry binding)
+    /// <summary>Check appliance options and the compiled law without starting a silo or accepting work.</summary>
+    public static void ValidateDeployment(OrgSpec spec, OrgRuntimeConfig config, bool watch, string roleTaskMode)
     {
+        if (watch)
+            throw new NotSupportedException("--watch is not supported with --cluster orleans. Use rolling deploys or OrgActorGrain.MigrateStateAsync.");
+        ValidateQueues(config);
+        ValidateHandlers(spec, string.Equals(roleTaskMode, "webhook", StringComparison.OrdinalIgnoreCase));
+    }
+
+    private static void ValidateHandlers(OrgSpec spec, bool webhook)
+    {
+        foreach (var actor in spec.Actors)
+            foreach (var handler in actor.Handlers)
+                Visit(actor.Name, handler.Body);
+
+        void Visit(string actor, IEnumerable<ActorStmt> body)
+        {
+            foreach (var statement in body)
+                switch (statement)
+                {
+                    case IfStmt branch:
+                        Visit(actor, branch.ThenBranch);
+                        Visit(actor, branch.ElseBranch);
+                        break;
+                    case AssignRoleTaskStmt when webhook:
+                        throw new NotSupportedException($"--role-tasks webhook is not supported with --cluster orleans for assignments in {actor}. Use --role-tasks deferred.");
+                    case ScheduleReminderStmt reminder:
+                        CheckDuration(actor, reminder.ReminderName, "after", reminder.AfterDuration);
+                        if (reminder.EveryDuration is { } every)
+                            CheckDuration(actor, reminder.ReminderName, "every", every);
+                        break;
+                }
+        }
+    }
+
+    internal static void CheckDuration(string actor, string reminder, string clause, string value)
+    {
+        if (!DurationParser.TryParse(value, out var duration) || duration < TimeSpan.FromMinutes(1))
+            throw new OrgBindingsValidationException(
+                $"Orleans actor {actor} reminder {reminder} {clause} {value} requires at least 1m. Use a timer only if activation-local delivery is sufficient.");
+    }
+
+    private static void ValidateQueues(OrgRuntimeConfig config)
+    {
+        if (config.IngressBinding?.MaxWaitersPerKey > 0)
+            throw new OrgBindingsValidationException(
+                "[ingress] max_waiters_per_key cannot count the Orleans queue. Remove it or use max_inflight for a host-wide limit.");
+        var binding = config.DeliveryBinding ?? DeliveryBindingEntry.Default;
         if (binding.MaxWaitersPerKey > 0)
             throw new OrgBindingsValidationException(
                 "[delivery] max_waiters_per_key can't be applied on Orleans: messages for a busy grain wait in its Orleans queue, which can't be counted. Remove the setting.");
         if (binding.ReceiverWaitMs is not null && binding.Targets?.Values.Any(t => t.MaxConcurrency > 0) != true)
             throw new OrgBindingsValidationException(
                 "[delivery] receiver_wait_ms has no effect on Orleans without a [delivery.targets.<Target>] max_concurrency: a message sent to a busy grain can't be taken back from its Orleans queue. Remove the setting or add a limit.");
+    }
+
+    private static InternalDeliveryController CreateDelivery(string orgName, DeliveryBindingEntry binding)
+    {
         return new InternalDeliveryController(orgName, binding with
         {
             // An Orleans call times out, by default after 30 seconds. A sender that waited that long would count a failed attempt.
@@ -120,6 +171,7 @@ public sealed class OrleansActorSettings
     /// <summary>A kernel for a bundle a grain migrated to, whose tunables may differ.</summary>
     internal OrgStepKernel CreateKernel(OrgSpec spec)
     {
+        ValidateHandlers(spec, webhook: false);
         if (_messaging is not null) MessagingHost.Validate(spec, _messaging);
         OrgBindingsLoader.ValidateTunables(_tunables, spec);
         return new OrgStepKernel(spec, _tunables);
