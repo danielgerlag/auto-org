@@ -18,7 +18,7 @@ _CORRELATION_METADATA_KEY = "autoorg_correlation_id"
 @dataclass
 class _Threads:
     lock: LockType = field(default_factory=threading.Lock)
-    active: set[str] = field(default_factory=set)
+    active: dict[str, int] = field(default_factory=dict)
     parked: dict[str, list[str]] = field(default_factory=dict)
 
 
@@ -77,12 +77,29 @@ class ApprovalGates:
                 thread_id = f"{side}#{uuid.uuid4().hex}"
                 while thread_id in self._threads.active:
                     thread_id = f"{side}#{uuid.uuid4().hex}"
-            self._threads.active.add(thread_id)
+            self._threads.active[thread_id] = self._threads.active.get(thread_id, 0) + 1
         try:
             yield thread_id
         finally:
-            with self._threads.lock:
-                self._threads.active.remove(thread_id)
+            self._release(thread_id)
+
+    @contextmanager
+    def running(self, thread_id: str) -> Iterator[None]:
+        """Keeps an explicit graph invocation (including resume) reserved through all of its steps."""
+        with self._threads.lock:
+            self._threads.active[thread_id] = self._threads.active.get(thread_id, 0) + 1
+        try:
+            yield
+        finally:
+            self._release(thread_id)
+
+    def _release(self, thread_id: str) -> None:
+        with self._threads.lock:
+            remaining = self._threads.active[thread_id] - 1
+            if remaining:
+                self._threads.active[thread_id] = remaining
+            else:
+                del self._threads.active[thread_id]
 
     def track(self, correlation_id: str, thread_id: str, is_parked: bool) -> None:
         with self._threads.lock:

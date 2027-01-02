@@ -9,6 +9,7 @@ from types import SimpleNamespace
 import pytest
 
 from autoorg import AgentTurnResult, AutoOrgLangGraphEngine, compute_contract_sha256
+from autoorg.delivery.context import DeliverEnvelope
 from autoorg_core.bindings import CheckpointerBindingEntry
 from autoorg_core.actor_store import InMemoryActorStateStore, JsonDirActorStateStore, materialize_batch
 from autoorg_core.kernel import ActorInstanceState, OrgEnvelope
@@ -557,6 +558,50 @@ def test_a_parked_side_thread_is_checked_when_the_primary_thread_is_active(tmp_p
         for key in ("B", "C"):
             engine.resume_role_task("corr", {"response": {"approved": True}}, match={"key": key})
         assert all(store.load_one("OrderActor", key).state.fields["paid"] for key in ("A", "B", "C"))
+
+
+@pytest.mark.parametrize("recovery", [False, True], ids=["manual-resume", "parked-recovery"])
+def test_a_submission_cannot_reuse_a_thread_while_its_approval_cascade_resumes(tmp_path, monkeypatch, recovery):
+    resumed, release = threading.Event(), threading.Event()
+    store = InMemoryActorStateStore()
+    with AutoOrgLangGraphEngine(_approval_bundle(), _config(tmp_path), actor_store=store) as engine, ThreadPoolExecutor(2) as pool:
+        def submit(key):
+            return engine.submit_external("corr", "Client", "OrderActor", "PayOrder",
+                                          {"order_id": key, "amount_usd": 7}, envelope_id=key)
+
+        assert "__interrupt__" in submit("A")
+        drain = engine._deliveries._drain
+
+        def pause(cascade):
+            if cascade.queue:
+                item = cascade.queue[0]
+                if (isinstance(item, DeliverEnvelope) and item.envelope.msg_type == "ApproveOrder"
+                        and item.envelope.payload["order_id"] == "A"):
+                    resumed.set()
+                    assert release.wait(10)
+            return drain(cascade)
+
+        monkeypatch.setattr(engine._deliveries, "_drain", pause)
+        if recovery:
+            batch = store.load_one("OrderActor", "A").pending_batches[0]
+            engine._leases.release("OrderActor", "A", batch["batch_id"])
+            engine.role_task_handler = lambda _: {"response": {"approved": True}}
+            continuing = pool.submit(engine.recover_pending_outboxes)
+        else:
+            continuing = pool.submit(engine.resume_role_task, "corr", {"response": {"approved": True}})
+        try:
+            assert resumed.wait(10)
+            assert engine._deliveries.gates._find_parked("corr") is None
+            engine.role_task_handler = None
+            assert "__interrupt__" in pool.submit(submit, "B").result(timeout=10)
+        finally:
+            release.set()
+        continuing.result(timeout=10)
+        assert store.load_one("OrderActor", "A").state.fields["paid"]
+        assert sorted(r["key"] for r in engine.pending_role_task_requests("corr")) == ["B"]
+        engine.role_task_handler = None
+        engine.resume_role_task("corr", {"response": {"approved": True}}, match={"key": "B"})
+        assert store.load_one("OrderActor", "B").state.fields["paid"]
 
 
 @pytest.mark.parametrize("recovery", [False, True], ids=["side-thread", "recovery-thread"])
