@@ -35,7 +35,12 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
+          ref: ${{ github.workflow_sha }}
+
+      - uses: actions/checkout@v4
+        with:
           ref: ${{ inputs.tag || github.event.release.tag_name || github.sha }}
+          path: template-source
           fetch-depth: 0
 
       - name: Resolve template tag
@@ -44,7 +49,7 @@ jobs:
           TAG: ${{ inputs.tag || github.event.release.tag_name }}
         run: |
           if [ -z "$TAG" ]; then
-            TAG="$(git describe --tags --exact-match 2>/dev/null || true)"
+            TAG="$(git -C template-source describe --tags --exact-match 2>/dev/null || true)"
           fi
           echo "tag=$TAG" >> "$GITHUB_OUTPUT"
 
@@ -98,4 +103,5 @@ jobs:
           AWS_REGION: us-west-2
           VERSION: ${{ steps.version.outputs.tag }}
           VERSION_ONLY: ${{ github.event_name == 'workflow_dispatch' && (inputs.tag != '' || github.ref_type == 'tag') }}
+          TEMPLATE_ROOT: ${{ github.workspace }}/template-source
         run: scripts/publish-aws-templates.sh

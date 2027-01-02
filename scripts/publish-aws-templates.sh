@@ -22,6 +22,7 @@ IMAGE="${IMAGE:-ghcr.io/danielgerlag/aorg-server}"
 REGION="${AWS_REGION:-${AWS_DEFAULT_REGION:-us-west-2}}"
 VERSION_ONLY="${VERSION_ONLY:-false}"
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+TEMPLATE_ROOT="${TEMPLATE_ROOT:-$ROOT}"
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
@@ -38,7 +39,7 @@ PREFIX="${PREFIX#/}"
 PREFIX="${PREFIX%/}"
 
 if [[ -z "${VERSION:-}" ]]; then
-  VERSION="$(git -C "$ROOT" describe --tags --exact-match 2>/dev/null || true)"
+  VERSION="$(git -C "$TEMPLATE_ROOT" describe --tags --exact-match 2>/dev/null || true)"
 fi
 
 if [[ "$VERSION_ONLY" != "true" && "$VERSION_ONLY" != "false" ]]; then
@@ -65,8 +66,8 @@ upload() {
 }
 
 if [[ "$VERSION_ONLY" == "false" ]]; then
-  upload "$ROOT/infra/aws/ecs/aorg-ecs.yaml" "${PREFIX}/ecs/latest/aorg-ecs.yaml"
-  upload "$ROOT/infra/aws/ec2/aorg-ec2.yaml" "${PREFIX}/ec2/latest/aorg-ec2.yaml"
+  upload "$TEMPLATE_ROOT/infra/aws/ecs/aorg-ecs.yaml" "${PREFIX}/ecs/latest/aorg-ecs.yaml"
+  upload "$TEMPLATE_ROOT/infra/aws/ec2/aorg-ec2.yaml" "${PREFIX}/ec2/latest/aorg-ec2.yaml"
 fi
 
 upload_versioned() {
@@ -86,6 +87,6 @@ upload_versioned() {
 }
 
 if [[ -n "${VERSION:-}" ]]; then
-  upload_versioned "$ROOT/infra/aws/ecs/aorg-ecs.yaml" "${PREFIX}/ecs/${VERSION}/aorg-ecs.yaml"
-  upload_versioned "$ROOT/infra/aws/ec2/aorg-ec2.yaml" "${PREFIX}/ec2/${VERSION}/aorg-ec2.yaml"
+  upload_versioned "$TEMPLATE_ROOT/infra/aws/ecs/aorg-ecs.yaml" "${PREFIX}/ecs/${VERSION}/aorg-ecs.yaml"
+  upload_versioned "$TEMPLATE_ROOT/infra/aws/ec2/aorg-ec2.yaml" "${PREFIX}/ec2/${VERSION}/aorg-ec2.yaml"
 fi

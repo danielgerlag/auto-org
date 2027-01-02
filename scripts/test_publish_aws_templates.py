@@ -88,16 +88,19 @@ class ReleaseWiringTests(unittest.TestCase):
         self.assertEqual({"contents": "read", "id-token": "write", "packages": "read"}, self.templates["permissions"])
 
         publish = self.templates["jobs"]["publish"]
-        checkout = publish["steps"][0]
+        publisher, checkout = publish["steps"][:2]
+        self.assertEqual("${{ github.workflow_sha }}", publisher["with"]["ref"])
         self.assertEqual("${{ inputs.tag || github.event.release.tag_name || github.sha }}", checkout["with"]["ref"])
         self.assertEqual("0", checkout["with"]["fetch-depth"])
+        self.assertEqual("template-source", checkout["with"]["path"])
         resolve = step(publish, "Resolve template tag")
         self.assertEqual("${{ inputs.tag || github.event.release.tag_name }}", resolve["env"]["TAG"])
-        self.assertIn("git describe --tags --exact-match", resolve["run"])
+        self.assertIn("git -C template-source describe --tags --exact-match", resolve["run"])
         version = step(publish, "Publish templates")
         self.assertEqual("${{ steps.version.outputs.tag }}", version["env"]["VERSION"])
         self.assertEqual("${{ github.event_name == 'workflow_dispatch' && (inputs.tag != '' || github.ref_type == 'tag') }}",
                          version["env"]["VERSION_ONLY"])
+        self.assertEqual("${{ github.workspace }}/template-source", version["env"]["TEMPLATE_ROOT"])
         self.assertEqual("scripts/publish-aws-templates.sh", version["run"])
         role = step(publish, "Skip when the OIDC role is not configured")
         credentials = step(publish, "Configure AWS credentials")
@@ -204,13 +207,14 @@ set -euo pipefail
 """, encoding="utf-8")
         aws.chmod(0o755)
 
-    def run_publisher(self, version="", git_tag="", version_only="false", args=(), expected=0):
+    def run_publisher(self, version="", git_tag="", version_only="false", args=(), expected=0, template_root=""):
         bash = shutil.which("bash")
         if not bash:
             self.skipTest("bash is required to run the publisher")
         env = dict(os.environ, PATH=str(self.bin) + os.pathsep + os.environ["PATH"],
                    AWS_TEST_LOG=str(self.log), AWS_TEST_TAG=git_tag, VERSION=version,
-                   VERSION_ONLY=version_only, AWS_REGION="us-west-2", BUCKET="test-bucket", PREFIX="aws")
+                   VERSION_ONLY=version_only, TEMPLATE_ROOT=template_root,
+                   AWS_REGION="us-west-2", BUCKET="test-bucket", PREFIX="aws")
         git = 'git() { if [[ -n "${AWS_TEST_TAG:-}" ]]; then printf "%s\\n" "$AWS_TEST_TAG"; else return 1; fi; }'
         result = subprocess.run([bash, "-c", f'{git}; export -f git; bash scripts/publish-aws-templates.sh "$@"',
                                  "_", *args],
@@ -265,6 +269,23 @@ set -euo pipefail
         output = self.run_publisher(version="bad/tag", expected=1)
         self.assertIn("VERSION must be a git tag name", output)
         self.assertFalse(self.log.exists())
+
+    def test_backfill_uses_current_publisher_and_templates_from_historical_checkout(self):
+        historical = self.bin / "historical"
+        for target in ("ecs", "ec2"):
+            template = Path("infra") / "aws" / target / f"aorg-{target}.yaml"
+            destination = historical / template
+            destination.parent.mkdir(parents=True)
+            shutil.copyfile(ROOT / template, destination)
+        old_publisher = historical / "scripts" / "publish-aws-templates.sh"
+        old_publisher.parent.mkdir()
+        old_publisher.write_text('echo "historical publisher must not run" >&2\nexit 99\n', encoding="utf-8")
+        output = self.run_publisher(version=TAG, version_only="true", template_root=str(historical))
+        self.assertNotIn("/latest/", output)
+        self.assertNotIn("historical publisher must not run", output)
+        for target in ("ecs", "ec2"):
+            self.assertIn(f"s3://test-bucket/aws/{target}/{TAG}/aorg-{target}.yaml", output)
+        self.assertEqual(2, output.count(f"Default: {IMAGE}:{TAG}"))
 
 
 if __name__ == "__main__":
