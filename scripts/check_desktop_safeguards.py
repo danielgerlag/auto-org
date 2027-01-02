@@ -88,7 +88,7 @@ SAFEGUARDS = [
     ("invisible characters are marked", DESKTOP + "owner.js",
      "\\p{Default_Ignorable_Code_Point}\\u2800", "", "invisible characters are shown"),
     ("a connection of either kind counts as used", DESKTOP + "ModelConnection.cs",
-     '(string.Equals(provider.Trim(), OpenRouter, StringComparison.OrdinalIgnoreCase) || string.Equals(provider, "github_copilot", StringComparison.OrdinalIgnoreCase))',
+     '(string.Equals(provider.Trim(), OpenRouter, StringComparison.OrdinalIgnoreCase)\n                || _keyProviders.Values.Any(p => string.Equals(p.Name, provider.Trim(), StringComparison.OrdinalIgnoreCase)))',
      "string.Equals(provider, Current?.Driver, StringComparison.OrdinalIgnoreCase)", "a model connection of another kind"),
     ("live work survives a return to draft", DESKTOP + "OwnerGate.cs",
      '&& await WasLiveAsync(orgId, ctx.RequestAborted)) draft = false;', "&& false) draft = false;", "work stored while live"),

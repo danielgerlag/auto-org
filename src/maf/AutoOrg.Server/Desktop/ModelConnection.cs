@@ -14,18 +14,23 @@ namespace AutoOrg.Server;
 
 /// <summary>The AI service every organization here uses unless its own bindings say otherwise. The key itself is a secret, not part of this.</summary>
 internal sealed record ModelConnection(string Kind, string Endpoint, string AgentModel, string? JudgeModel, DateTimeOffset ConnectedAt,
-    decimal? InputUsdPer1M = null, decimal? OutputUsdPer1M = null)
+    decimal? InputUsdPer1M = null, decimal? OutputUsdPer1M = null, string? ProviderLabel = null)
 {
     /// <summary>The model driver behind it. The OpenRouter driver also speaks to any other OpenAI-compatible service.</summary>
     [JsonIgnore]
-    public string Driver => Kind == ModelConnections.Copilot ? "github_copilot" : "openrouter";
+    public string Driver => Kind switch
+    {
+        ModelConnections.Copilot => "github_copilot",
+        ModelConnections.ApiKey => "openrouter",
+        _ => Kind
+    };
 
     [JsonIgnore]
     public string Label => Kind switch
     {
         ModelConnections.OpenRouter => "OpenRouter",
         ModelConnections.Copilot => "GitHub Copilot",
-        _ => new Uri(Endpoint).Host
+        _ => ProviderLabel ?? new Uri(Endpoint).Host
     };
 
     public bool Uses(string provider, string model)
@@ -45,7 +50,6 @@ internal sealed class ModelConnections
     // OpenRouter's "latest" names follow a model family, so a default doesn't stop working when a version is retired.
     // Judges read one digit and its probability: that takes a model that answers without reasoning first.
     private const string AgentModelDefault = "~anthropic/claude-sonnet-latest", JudgeModelDefault = "openai/gpt-4o-mini";
-    private const string CopilotModelDefault = "claude-haiku-5.5";
     private static readonly TimeSpan SignInLifetime = TimeSpan.FromMinutes(10);
 
     private const string Document = "model", ProblemDocument = "model-problem";
@@ -56,8 +60,12 @@ internal sealed class ModelConnections
     private readonly IHostStore _store;
     private readonly SecretVault _secrets;
     private readonly string _origin;
-    private readonly string _openRouter;
-    private readonly string _copilot;
+    private readonly string? _openRouter;
+    private string RouterOrigin => _openRouter ?? throw new InvalidOperationException("OpenRouter is unavailable.");
+    private readonly Dictionary<string, IModelKeyConnectionProvider> _keyProviders = new(StringComparer.Ordinal);
+    private readonly string? _testCopilot;
+    public bool OffersOpenRouter => _openRouter is not null && _policy?.Models.Contains(OpenRouter) != false;
+    public IEnumerable<object> KeyForms => _keyProviders.Select(pair => new { provider = pair.Key, form = pair.Value.KeyForm });
     private readonly OutboundHttp _outbound;
     private readonly HttpClient _http;
     private readonly AutoOrg.Plugin.Abstractions.ServerProviders? _plugins;
@@ -75,9 +83,20 @@ internal sealed class ModelConnections
         _http = outbound.Create(TimeSpan.FromSeconds(30));
         // Only when testing: a stray variable must not send a real key elsewhere.
         string? TestEndpoint(string variable) => testing && Environment.GetEnvironmentVariable(variable) is { Length: > 0 } url ? url.TrimEnd('/') : null;
-        _openRouter = TestEndpoint("AORG_OPENROUTER_URL") ?? new Uri(ServerPlugins.Model<IModelConnectionProvider>(OpenRouter, _plugins).DefaultEndpoint).GetLeftPart(UriPartial.Authority);
-        _copilot = TestEndpoint("AORG_COPILOT_URL") ?? ServerPlugins.Model<IModelConnectionProvider>("github_copilot", _plugins).DefaultEndpoint;
-        Prices = new ModelPrices(() => Current, ServerPlugins.Model<IModelCatalogProvider>(OpenRouter, _plugins).CatalogUrl(_openRouter), _plugins);
+        var models = (plugins ?? ServerPlugins.ControlPlane).Models;
+        var router = models.OfType<IModelConnectionProvider>().FirstOrDefault(p => p.Name == OpenRouter);
+        if (router is not null)
+            _openRouter = TestEndpoint("AORG_OPENROUTER_URL") ?? new Uri(router.DefaultEndpoint).GetLeftPart(UriPartial.Authority);
+        _testCopilot = TestEndpoint("AORG_COPILOT_URL");
+        foreach (var factory in models.OfType<IModelKeyConnectionProvider>())
+        {
+            if (policy?.Models.Contains(factory.Name) == false) continue;
+            // Keep the original wire name and stored documents for existing Copilot connections.
+            if (factory.Name is OpenRouter or ApiKey or Copilot)
+                throw new InvalidOperationException($"Reserved model connection name '{factory.Name}'.");
+            _keyProviders.Add(factory.Name == "github_copilot" ? Copilot : factory.Name, factory);
+        }
+        Prices = new ModelPrices(() => Current, (router as IModelCatalogProvider)?.CatalogUrl(RouterOrigin), _plugins);
     }
 
     public ModelPrices Prices { get; }
@@ -96,7 +115,7 @@ internal sealed class ModelConnections
         var verifier = Random();
         _store.Keep($"model-sign-in/{state}", new SignIn(verifier, Model(request.AgentModel, AgentModelDefault), Model(request.JudgeModel, JudgeModelDefault), approved), SignInLifetime);
         var challenge = Base64Url(SHA256.HashData(Encoding.ASCII.GetBytes(verifier)));
-        return ServerPlugins.Model<IModelSignInProvider>(OpenRouter, _plugins).AuthorizationUrl(_openRouter, _origin + CallbackPath, challenge, state);
+        return ServerPlugins.Model<IModelSignInProvider>(OpenRouter, _plugins).AuthorizationUrl(RouterOrigin, _origin + CallbackPath, challenge, state);
     }
 
     /// <summary>Finishes the sign-in. Returns `connected`, or why nothing was stored: `declined`, `expired` or `failed`.</summary>
@@ -110,9 +129,9 @@ internal sealed class ModelConnections
         if (string.IsNullOrEmpty(code)) return "declined";
         try
         {
-            if (await ServerPlugins.Model<IModelSignInProvider>(OpenRouter, _plugins).ExchangeAsync(_http, _openRouter, code, known.Verifier, ct).ConfigureAwait(false) is not { Length: >= SecretVault.MinLength } key)
+            if (await ServerPlugins.Model<IModelSignInProvider>(OpenRouter, _plugins).ExchangeAsync(_http, RouterOrigin, code, known.Verifier, ct).ConfigureAwait(false) is not { Length: >= SecretVault.MinLength } key)
                 return "failed";
-            var next = new ModelConnection(OpenRouter, $"{_openRouter}/api/v1", known.AgentModel, known.JudgeModel, DateTimeOffset.UtcNow);
+            var next = new ModelConnection(OpenRouter, $"{RouterOrigin}/api/v1", known.AgentModel, known.JudgeModel, DateTimeOffset.UtcNow);
             await change(known.Approved, () => Save(next, key)).ConfigureAwait(false);
             return "connected";
         }
@@ -122,16 +141,26 @@ internal sealed class ModelConnections
     /// <summary>Connects with a key the owner typed. A key the service rejects is not stored.</summary>
     public async Task ConnectAsync(ModelConnectionRequest request, Func<Action, Task> change, CancellationToken ct)
     {
-        _policy?.RequireProvider("Model connection", request.Provider == Copilot ? "github_copilot" : OpenRouter);
+        _keyProviders.TryGetValue(request.Provider ?? "", out var factory);
+        var driver = request.Provider == ApiKey ? OpenRouter : factory?.Name ?? request.Provider;
+        _policy?.RequireProvider("Model connection", driver ?? "");
+        if (factory is null && (request.Provider != ApiKey || !OffersOpenRouter)) throw new ArgumentException("Choose an available model connection.");
         var key = request.Key?.Trim() ?? "";
         SecretVault.Validate("key", key);
         if (key.Any(char.IsWhiteSpace) || key.Any(char.IsControl)) throw new ArgumentException("That doesn't look like a key: it contains spaces.");
         ModelConnection next;
-        if (request.Provider == Copilot)
-            next = new(Copilot, _copilot, Model(request.AgentModel, CopilotModelDefault), null, DateTimeOffset.UtcNow);
-        else if (request.Provider == ApiKey)
+        if (factory is not null)
         {
-            var endpoint = string.IsNullOrWhiteSpace(request.Endpoint) ? $"{_openRouter}/api/v1" : request.Endpoint.Trim().TrimEnd('/');
+            var form = factory.KeyForm;
+            var endpoint = request.Provider == Copilot && _testCopilot is not null ? _testCopilot : factory.DefaultEndpoint;
+            _outbound.Check(new Uri(endpoint));
+            next = new(request.Provider!, endpoint, Model(request.AgentModel, form.AgentModel),
+                form.JudgeModel is null ? null : Model(request.JudgeModel, form.JudgeModel), DateTimeOffset.UtcNow,
+                ProviderLabel: form.Label);
+        }
+        else
+        {
+            var endpoint = string.IsNullOrWhiteSpace(request.Endpoint) ? $"{RouterOrigin}/api/v1" : request.Endpoint.Trim().TrimEnd('/');
             _outbound.Check(Uri.TryCreate(endpoint, UriKind.Absolute, out var uri) ? uri : throw new ArgumentException("Give the service's full web address, starting with https://."));
             var own = !IsOpenRouter(endpoint);
             if (own && string.IsNullOrWhiteSpace(request.AgentModel)) throw new ArgumentException("Name the model agents should use on that service.");
@@ -141,14 +170,13 @@ internal sealed class ModelConnections
                 string.IsNullOrWhiteSpace(request.JudgeModel) ? own ? request.AgentModel!.Trim() : JudgeModelDefault : request.JudgeModel.Trim(),
                 DateTimeOffset.UtcNow, request.InputUsdPer1M, request.OutputUsdPer1M);
         }
-        else throw new ArgumentException("Choose openrouter, copilot or api_key.");
 
-        using var probe = ServerPlugins.Model<IModelConnectionProvider>(next.Driver, _plugins).Probe(next.Endpoint, IsOpenRouter(next.Endpoint));
+        using var probe = ServerPlugins.Model<IModelConnectionProvider>(next.Driver, _plugins).Probe(next.Endpoint, factory is not null || IsOpenRouter(next.Endpoint));
         probe.Headers.Authorization = new AuthenticationHeaderValue("Bearer", key);
         try
         {
             using var reply = await _http.SendAsync(probe, ct).ConfigureAwait(false);
-            if (reply.StatusCode == HttpStatusCode.Unauthorized) throw new ArgumentException($"{next.Label} didn't accept that key. Nothing was stored.");
+            if (reply.StatusCode == HttpStatusCode.Unauthorized || (factory is not null && !reply.IsSuccessStatusCode)) throw new ArgumentException($"{next.Label} didn't accept that key. Nothing was stored.");
         }
         catch (Exception ex) when (!ct.IsCancellationRequested && ex is HttpRequestException or TaskCanceledException)
         {
@@ -157,7 +185,7 @@ internal sealed class ModelConnections
         await change(() => Save(next, key)).ConfigureAwait(false);
     }
 
-    private bool IsOpenRouter(string endpoint) => new Uri(endpoint).GetLeftPart(UriPartial.Authority) == new Uri(_openRouter).GetLeftPart(UriPartial.Authority);
+    private bool IsOpenRouter(string endpoint) => new Uri(endpoint).GetLeftPart(UriPartial.Authority) == new Uri(RouterOrigin).GetLeftPart(UriPartial.Authority);
 
     public void Disconnect()
     {
@@ -209,7 +237,9 @@ internal sealed class ModelConnections
     {
         if (spec.Agents.Count + spec.Judges.Count == 0) return config;
         var current = Current;
-        var key = current is null || _policy?.Models.Contains(current.Driver) == false ? null : _secrets.Find(SecretName);
+        var available = current?.Kind is OpenRouter or ApiKey ? OffersOpenRouter
+            : current is not null && _keyProviders.ContainsKey(current.Kind);
+        var key = available ? _secrets.Find(SecretName) : null;
         var models = new Dictionary<string, ModelTierEntry>(config.ModelTiers, StringComparer.Ordinal);
         var judges = new Dictionary<string, DecisionTierEntry>(config.DecisionTiers, StringComparer.Ordinal);
         if (!HasFallback(models, "default-llm"))
@@ -226,9 +256,10 @@ internal sealed class ModelConnections
     public bool ServesOrg(OrgSpec spec, OrgBindingsConfig? own)
     {
         if (spec.Agents.Count + spec.Judges.Count == 0) return false;
-        // Not only the service connected now: the next one can be of the other kind.
+        // Approval also covers switching to any other available provider.
         bool Mine(string? provider) => provider is null
-            || (string.Equals(provider.Trim(), OpenRouter, StringComparison.OrdinalIgnoreCase) || string.Equals(provider, "github_copilot", StringComparison.OrdinalIgnoreCase))
+            || (string.Equals(provider.Trim(), OpenRouter, StringComparison.OrdinalIgnoreCase)
+                || _keyProviders.Values.Any(p => string.Equals(p.Name, provider.Trim(), StringComparison.OrdinalIgnoreCase)))
                 && own?.Providers.ContainsKey(provider) != true;
         var summarizers = (own?.AgentCompactions?.Values ?? []).Append(own?.ThreadCompaction).Select(c => c?.SummarizerTier).Where(t => !string.IsNullOrWhiteSpace(t));
         return spec.Agents.Select(a => a.ModelTier).Concat(summarizers).Any(t => Mine(Resolve(own?.ModelTiers, t, "default-llm")?.Provider))
@@ -252,9 +283,20 @@ internal sealed class ModelConnections
         var used = spec.Agents.Select(a => config.TryResolveModelTier(a.ModelTier, out var tier) ? tier.Provider : null)
             .Concat(spec.Judges.Select(j => config.TryResolveDecisionTier(j.DecisionTier, out var tier) ? tier.Provider : null)).ToHashSet(StringComparer.OrdinalIgnoreCase);
         if (used.Contains("copilot_sdk")) return Unlimitable("copilot_sdk");
-        foreach (var driver in OrgModelDriverRegistry.CreateAll(config).Where(d => used.Contains(d.Name)))
-            try { driver.Validate(config); }
+        var plugins = _plugins ?? ServerPlugins.ControlPlane;
+        config = config with { Plugins = plugins };
+        foreach (var factory in plugins.Models.Where(f => used.Contains(f.Name)))
+        {
+            try
+            {
+                _policy?.RequireProvider("Model validation", factory.Name);
+                var driver = _policy is null ? factory.Create(config)
+                    : ServerPlugins.Model<IModelConnectionProvider>(factory.Name, plugins).Create(config, _http);
+                try { driver.Validate(config); }
+                finally { driver.DisposeAsync().AsTask().GetAwaiter().GetResult(); }
+            }
             catch (Exception ex) when (ex is OrgBindingsValidationException or InvalidOperationException) { return ex.Message; }
+        }
         return used.Contains(current?.Driver) ? Problem : null;
     }
 
