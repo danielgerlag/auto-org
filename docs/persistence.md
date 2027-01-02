@@ -143,6 +143,16 @@ If a payment times out, look it up at the provider using its idempotency key. Pa
 - If repeating is safe, `engine.requeue_dead_outbox_batch(batch_id, confirmed=True, version=version)` authorizes a retry with the same key and a new retry window.
 - If the result is uncertain, leave it parked. Discarding with `engine.discard_dead_outbox_batch(batch_id, version=version, decided_by="reviewer")` drops the remaining work too.
 
+#### Migrating an appliance to Orleans
+
+Call `OrleansActorSettings.ValidateDeployment(bundle.Spec, config, watch, roleTaskMode)` with the resolved settings during deployment validation. Appliance startup runs the same check before creating brokers. Portable runtime certification does not cover grain placement, queues, reminders or migration. Exercise the Orleans provider profile on the intended storage backend.
+
+1. Inventory actor keys, outstanding approvals, timers and pending deliveries. Quiesce writers, reconcile or drain work and back up the source. Configure durable grain storage named `AutoOrgStore` and durable reminders. Grain records include Orleans-specific outbox and activation state. Never copy portable actor-v1 files into the provider. For an existing deployment, rehearse a domain-specific import or replay into an isolated cluster with external effects disabled. Verify state and duplicate protection before switching traffic.
+2. A timer lives only for the activation. Durable reminders survive reactivation and require both `after` and any `every` to be at least one minute. Use `reminder wake after 1m` if the business deadline permits it. Keep an embedded host for durable sub-minute schedules. Reconcile old short reminder items before upgrading.
+3. Remove `max_waiters_per_key` from both `[ingress]` and `[delivery]`. Orleans owns its queue. Use `[ingress] max_inflight` for host admission or delivery target concurrency limits. Keep an embedded host if exact per-key shedding is essential.
+4. Choose `--role-tasks deferred` for assignments. List pending decisions at `GET /v1/role-tasks/pending` and respond at `POST /v1/role-tasks/{taskId}/respond`. Webhook mode requires a different host for these assignments. Replace `--watch` with a rolling deployment of compatible silos or plan explicit `OrgActorGrain.MigrateStateAsync` calls for existing grains.
+5. For a warning naming `Desk` and key `A`, inspect `GET /v1/state/Desk/A`. Match the item ID in `pendingOutbox` or `deadOutbox` and check the external result before authorizing another attempt. A later turn may already have delivered other work.
+
 #### Failed deliveries on Orleans
 
 Grains use the same settings, kinds of failures, window and warnings. These things differ:
