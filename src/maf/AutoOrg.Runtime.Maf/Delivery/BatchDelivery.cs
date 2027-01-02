@@ -118,9 +118,11 @@ internal sealed class BatchDelivery(
         // The lease is released by now. A deferred batch still passes on what its delivered effects committed.
         if (end.Deferred)
         {
-            AddToBacklog(context, below);
             if (awaitHead && end.WaitForHead is not null)
+            {
+                AddToBacklog(context, below);
                 return new(false, end.WaitForHead);
+            }
             context.Tally?.RecordLeftBatch();
             ScheduleRetry((committed.Actor, committed.Key, end.Batch), context.InboxRoot);
         }

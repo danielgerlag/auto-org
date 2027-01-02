@@ -1359,11 +1359,12 @@ public abstract class OrgActorGrainBase(
                 storage.State.HeldExternalItemId = null;
                 index = 0;
             }
+            var requeued = turn.Select(item => Requeued(item, confirmed)).ToList();
             if (index == storage.State.PendingOutbox.Count)
-                foreach (var item in turn.Where(IsExternal))
+                foreach (var item in requeued.Where(IsExternal))
                     item.ExternalOutputOrder = ++storage.State.ExternalOutputOrder;
             foreach (var item in turn) storage.State.DeadOutbox.Remove(item);
-            storage.State.PendingOutbox.InsertRange(index, turn.Select(item => Requeued(item, confirmed)));
+            storage.State.PendingOutbox.InsertRange(index, requeued);
             await PersistStateOrRestoreAsync(before);
         }
         finally { _stateLock.Release(); }

@@ -585,6 +585,38 @@ public sealed partial class OrleansOutboxParityTests
         Assert.NotNull(await silo.Host.Services.GetRequiredService<IReminderTable>().ReadRow(grain.GetGrainId(), "aorg1:alarm"));
     }
 
+    [Fact]
+    public async Task FailedTailRequeueDoesNotMutateTheDeadExternalOrder()
+    {
+        var clock = new Clock();
+        var storage = new CopyingStorage();
+        await using var silo = await FlowSilo.StartAsync(null, storage, clock);
+        var grain = silo.Grain("Desk", "K");
+        var held = new PendingOutboxItemDto
+        {
+            Kind = "emit", TargetOrTool = "External", OpOrMsgType = "Done", TurnEnvelopeId = "A", CorrelationId = "A",
+            ItemId = Guid.NewGuid(), ArgsJson = new() { ["id"] = "\"K\"" }, ExternalOutputOrder = 1
+        };
+        storage.Seed(grain.GetGrainId(), new OrleansActorRecord
+        {
+            Initialized = true, FieldsJson = new() { ["sent"] = "0", ["expired"] = "false" },
+            DeadOutbox = [held], HeldExternalItemId = held.ItemId, ExternalOutputOrder = 1
+        });
+        storage.NextWrite = () => Task.FromException(new IOException("cannot persist requeue"));
+        var failure = await Record.ExceptionAsync(() => grain.RequeueDeadOutboxAsync(held.ItemId));
+        Assert.IsType<IOException>(failure?.InnerException);
+        var failed = await grain.InspectStateAsync();
+        Assert.Equal(1, failed.ExternalOutputOrder);
+        Assert.Equal(1, Assert.Single(failed.DeadOutbox).ExternalOutputOrder);
+        Assert.Equal(held.ItemId, failed.HeldExternalItemId);
+        Assert.Empty(failed.PendingOutbox);
+        Assert.Equal(OutboxItemChange.Done, (await grain.RequeueDeadOutboxAsync(held.ItemId)).Change);
+        var requeued = await grain.InspectStateAsync();
+        Assert.Equal(2, requeued.ExternalOutputOrder);
+        Assert.Empty(requeued.DeadOutbox);
+        Assert.True(requeued.PendingOutbox.Count == 0 || requeued.PendingOutbox.Single().ExternalOutputOrder == 2);
+    }
+
     /// <summary>Receivers of outputs must recognize repeated messages anyway, so no one has to confirm a late one.</summary>
     [Theory]
     [InlineData(false)]

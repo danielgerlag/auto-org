@@ -64,6 +64,13 @@ public sealed class OrderedBrokerOutputTests : IDisposable
         public TaskCompletionSource Read { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
         public TaskCompletionSource Release { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
         private int _reads;
+        public ConcurrentDictionary<string, int> Claims { get; } = new(StringComparer.Ordinal);
+
+        public override async Task<bool> TryClaimBatchAsync(string actorName, string key, string batchId, string owner, TimeSpan lease, CancellationToken ct = default)
+        {
+            if (actorName == "Child") Claims.AddOrUpdate(batchId, 1, (_, count) => count + 1);
+            return await base.TryClaimBatchAsync(actorName, key, batchId, owner, lease, ct);
+        }
 
         public override async Task<ActorDeliveryBatch?> LoadExternalOutputBatchHeadAsync(
             string actorName, string key, ActorDecl actor, string batchId, CancellationToken ct = default)
@@ -406,6 +413,52 @@ public sealed class OrderedBrokerOutputTests : IDisposable
         Assert.True(await follower);
         Assert.Equal(2, engine.GetActorState("Child", "A")!["seen"]);
         Assert.Equal([1, 2, 2], broker.Confirmed.Select(s => s.Seq));
+        Assert.Equal([1], store.Claims.Values);
+    }
+
+    [Fact]
+    public async Task DeferralWithoutALocalHeadQueuesEachChildOnlyOnce()
+    {
+        const string source = """
+            org StressOrders version "1.0"
+            msg OrderReceived(order_id: Id, seq: Int)
+            msg OrderConfirmed(order_id: Id, seq: Int, count: Int)
+            actor OrderManager[order_id: Id] {
+              state { count = 0 }
+              on m: OrderReceived from Client {
+                count = count + 1
+                if m.seq == 2 { emit OrderConfirmed(m.order_id, m.seq, count) -> Child }
+                emit OrderConfirmed(m.order_id, m.seq, count) -> External
+              }
+            }
+            actor Child[order_id: Id] {
+              state { seen = 0 }
+              on m: OrderConfirmed from OrderManager {
+                seen = m.seq
+                emit OrderConfirmed(m.order_id, m.seq, m.count) -> External
+              }
+            }
+            """;
+        var bundle = OrgBundle.Build(AorgParser.Parse(source), source, new ProofAttestation("dev_bfs", true, 1, 1, [], "test"));
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+        var ct = timeout.Token;
+        var config = Config("kafka", bundle);
+        var broker = new Broker("kafka") { FailFirst = true };
+        var store = new PausedHeadStore(new JsonDirActorStateStore(Path.Combine(_directory.FullName, "actors")));
+        await using var host = await Open("kafka", broker, config, bundle);
+        await using var engine = Engine(host, config, bundle, store: store);
+        engine.InternalDelivery.AutomaticDeferredRetries = false;
+        var first = await engine.SubmitExternalWithHandoffAsync(Input(1), ct);
+        Assert.IsAssignableFrom<ITemporaryFailure>(await Record.ExceptionAsync(() => engine.DeliverPendingAsync(first, ct)));
+        var second = await engine.SubmitExternalWithHandoffAsync(Input(2), ct);
+        store.BatchId = Assert.Single(second.Pending).Batch.BatchId;
+        var follower = engine.DeliverPendingAsync(second, ct);
+        await store.Read.Task.WaitAsync(ct);
+        store.Release.TrySetResult();
+        Assert.False(await follower);
+        Assert.Equal(2, engine.GetActorState("Child", "A")!["seen"]);
+        Assert.Equal([1], store.Claims.Values);
+        Assert.Equal([2], broker.Confirmed.Select(s => s.Seq));
     }
 
     [Fact]
