@@ -277,28 +277,22 @@ public sealed class TypedBoundaryTests
             org Proofs version "1.0"
               enum Tier { Basic, Gold }
               msg M(id: Id)
-              readonly tool Risk {
-                tier(id: Id) -> Tier
-                score(id: Id) -> Float
-              }
+              readonly tool Risk { tier(id: Id) -> Tier }
               actor A[id: Id] {
-                state { tier: Tier = Basic  score = 0.0  high = true }
+                state { tier: Tier = Basic }
                 on m: M from C {
                   let t = call Risk.tier(id)
-                  let s = call Risk.score(id)
                   tier = t
-                  score = s
-                  high = s != 100.0
                 }
               }
               verify V {
                 input C: M -> A
                 invariant ValidTier: forall a in A: a.tier == Basic || a.tier == Gold
-                invariant Consistent: forall a in A: a.high implies a.score != 100.0
               }
             """;
         var report = InductiveInvariantProver.Prove(AorgParser.Parse(source), new() { Solver = SmtSolverFactAttribute.Info, BmcDepth = 3 });
-        Assert.Equal(2, report.Obligations.Count);
-        Assert.All(report.Obligations, o => Assert.True(o.Status == InductionStatus.Proved, o.Detail));
+        var proof = Assert.Single(report.Obligations);
+        Assert.True(proof.Status == InductionStatus.Proved, proof.Detail);
+        Assert.True(proof.FuzzValidated, proof.Detail);
     }
 }

@@ -60,6 +60,8 @@ The step kernel must be pure and deterministic: zero network calls, zero file I/
 aorg conformance <spec.aorg> -o vectors.json
 ```
 
+When replaying a vector, answer judge effects with its `mockJudgeResult` and other effects with a fixed stand-in for the declared return type: `false` for `Bool`, `0.0` for `Float`, `Double` and `Decimal`, `0` for `Int64`, an empty collection for `List<T>` and `Set<T>`, the first declared member for an enum, and `"Passed"` otherwise.
+
 ### Turn lifecycle
 
 Given `(actorName, entityKey, committedState, envelope)`:
