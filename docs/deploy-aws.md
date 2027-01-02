@@ -28,6 +28,7 @@ aorg undeploy aws --region us-west-2
 ## One-click CloudFormation Launch Stack
 
 Publish templates to S3 first if hosting your own copy (`AWS_REGION=us-west-2 scripts/publish-aws-templates.sh`).
+The `Publish AWS templates` workflow refreshes `latest` when either template changes on `main`. GitHub releases also publish versioned templates (for example `aws/ecs/v0.1.0/aorg-ecs.yaml`) pinned to that release's server image. To backfill a version, manually run the workflow with its existing Git tag.
 
 **ECS Fargate + ALB + RDS PostgreSQL 16**
 

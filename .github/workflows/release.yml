@@ -458,6 +458,8 @@ jobs:
     permissions:
       contents: write
       packages: write
+    outputs:
+      tag: ${{ steps.ver.outputs.tag }}
     steps:
       - uses: actions/checkout@v4
 
@@ -559,13 +561,50 @@ jobs:
           fi
           gh release upload "$TAG" dist-release/* --clobber
 
+      - name: Upload marketplace for publishing
+        if: ${{ github.event_name != 'workflow_dispatch' || !inputs.dry_run }}
+        continue-on-error: true
+        uses: actions/upload-artifact@v4
+        with:
+          name: agent-marketplace-${{ steps.ver.outputs.tag }}
+          path: dist-agents/marketplace/
+          include-hidden-files: true
+          if-no-files-found: error
+
+  # The default GITHUB_TOKEN suppresses release events, so call the publisher explicitly.
+  publish-aws-templates:
+    needs: publish-github-release
+    if: ${{ github.event_name != 'workflow_dispatch' || !inputs.dry_run }}
+    permissions:
+      contents: read
+      id-token: write
+    uses: ./.github/workflows/publish-aws-templates.yml
+    with:
+      tag: ${{ needs.publish-github-release.outputs.tag }}
+    secrets:
+      AWS_ROLE_ARN: ${{ secrets.AWS_ROLE_ARN }}
+
+  publish-agent-plugins:
+    needs: publish-github-release
+    if: ${{ github.event_name != 'workflow_dispatch' || !inputs.dry_run }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Download marketplace
+        uses: actions/download-artifact@v4
+        with:
+          name: agent-marketplace-${{ needs.publish-github-release.outputs.tag }}
+          path: dist-agents/marketplace
+
       # The committed marketplace files point at this branch, because the plugins embed digests that
       # exist only after the release is built.
       - name: Publish plugins to the marketplace branch
-        if: ${{ github.event_name != 'workflow_dispatch' || !inputs.dry_run }}
         env:
           GH_TOKEN: ${{ github.token }}
-          TAG: ${{ steps.ver.outputs.tag }}
+          TAG: ${{ needs.publish-github-release.outputs.tag }}
         shell: bash
         run: |
           REMOTE="https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}.git"
