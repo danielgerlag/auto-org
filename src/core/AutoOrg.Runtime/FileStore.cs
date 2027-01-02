@@ -15,9 +15,14 @@ public enum FileStoreErrorKind
     Unavailable
 }
 
-public sealed class FileStoreException(FileStoreErrorKind kind, string message, Exception? innerException = null) : Exception(message, innerException)
+public sealed class FileStoreException : Exception
 {
-    public FileStoreErrorKind Kind { get; } = kind;
+    public FileStoreException(FileStoreErrorKind kind, string message) : this(kind, message, null) { }
+
+    public FileStoreException(FileStoreErrorKind kind, string message, Exception? innerException) : base(message, innerException)
+        => Kind = kind;
+
+    public FileStoreErrorKind Kind { get; }
 }
 
 /// <summary>

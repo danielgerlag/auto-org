@@ -103,6 +103,7 @@ public class S3FileStoreTests
         public IAmazonS3 Proxy => (IAmazonS3)(object)this;
         public Exception? Failure { get; set; }
         public Exception? HeadFailure { get; set; }
+        public Func<CancellationToken, Task<HeadBucketResponse>>? HeadProbe { get; set; }
         public int HeadCalls { get; private set; }
         public List<string> Calls { get; } = [];
 
@@ -117,6 +118,7 @@ public class S3FileStoreTests
             if (name == nameof(IAmazonS3.HeadBucketAsync))
             {
                 HeadCalls++;
+                if (HeadProbe is { } probe) return probe((CancellationToken)args![1]!);
                 return HeadFailure is { } failure ? Task.FromException<HeadBucketResponse>(failure) : Task.FromResult(new HeadBucketResponse { HttpStatusCode = HttpStatusCode.OK });
             }
             if (Failure is { } failureForCall)

@@ -233,9 +233,10 @@ public static class ApplianceHostBuilder
             messaging = await MessagingHost.OpenAsync(bundle.Spec, bindings, factories).ConfigureAwait(false);
             messaging.FailurePolicies = options.InputFailures;
         }
+        BuiltApplianceServer? server = null;
         try
         {
-            var server = clusterMode == "orleans"
+            server = clusterMode == "orleans"
                 ? BuildOrleansAppliance(builder, options, bundle, config, security, tools, externs, roleTaskBroker, roleTaskMode, roleTaskVerifier, disposables, messaging)
                 : await BuildFabricApplianceAsync(
                     builder, options, bundle, rawSource, verifyReport, config, security, tools, externs,
@@ -260,7 +261,8 @@ public static class ApplianceHostBuilder
         }
         catch
         {
-            if (messaging is not null) await messaging.DisposeAsync().ConfigureAwait(false);
+            if (server is not null) await server.DisposeAsync().ConfigureAwait(false);
+            else if (messaging is not null) await messaging.DisposeAsync().ConfigureAwait(false);
             throw;
         }
     }

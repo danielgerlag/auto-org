@@ -27,6 +27,17 @@ public sealed class FileStoreFailureTests : IDisposable
 
     public void Dispose() => Directory.Delete(_dir, recursive: true);
 
+    [Fact]
+    public void FileStoreException_PreservesBinaryConstructor()
+    {
+        var ctor = typeof(FileStoreException).GetConstructor([typeof(FileStoreErrorKind), typeof(string)]);
+        Assert.NotNull(ctor);
+        var inner = new InvalidOperationException("inner");
+        var withInner = new FileStoreException(FileStoreErrorKind.Unavailable, "message", inner);
+        Assert.Same(inner, withInner.InnerException);
+        Assert.Equal(FileStoreErrorKind.Unavailable, withInner.Kind);
+    }
+
     [Theory]
     [InlineData("NoSuchBucket", HttpStatusCode.NotFound, "bucket not found")]
     [InlineData("InvalidAccessKeyId", HttpStatusCode.Forbidden, "invalid credentials")]
@@ -184,6 +195,41 @@ public sealed class FileStoreFailureTests : IDisposable
         Assert.Equal("Missing required 'bucket' option for files.s3 backend.", bucket.Message);
     }
 
+    [Fact]
+    public async Task Appliance_CanceledS3StartupProbe_DisposesTrackedResources()
+    {
+        var s3 = FakeS3Client.Create();
+        var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        s3.HeadProbe = async token =>
+        {
+            entered.TrySetResult();
+            await Task.Delay(Timeout.InfiniteTimeSpan, token);
+            return new Amazon.S3.Model.HeadBucketResponse();
+        };
+        using var store = new S3FileStore(s3.Proxy, "bucket");
+        var reminder = new TrackedReminderStore();
+        var spec = Path.Combine(_dir, "org.aorg");
+        var bindings = Path.Combine(_dir, "bindings.toml");
+        await File.WriteAllTextAsync(spec, Spec);
+        await File.WriteAllTextAsync(bindings, "[ingress]\ninbox = \"off\"\n[actors]\nbackend = \"tracked\"\n[files]\nbackend = \"s3\"\nbucket = \"bucket\"\n");
+        using var cts = new CancellationTokenSource();
+        var options = new AutoOrgServerOptions
+        {
+            SpecPath = spec, BindingsPath = bindings, Port = FreePort(), BindHost = "127.0.0.1",
+            ConfigurePlugins = providers =>
+            {
+                providers.RegisterFile("s3", (_, _) => store);
+                providers.RegisterActor("tracked", (_, _) => new InMemoryActorStateStore());
+                providers.RegisterReminder("tracked", (_, _, _) => reminder);
+            }
+        };
+        var build = ApplianceHostBuilder.BuildAsync(options, cts.Token);
+        await entered.Task.WaitAsync(TimeSpan.FromSeconds(10));
+        cts.Cancel();
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => build);
+        Assert.True(reminder.Disposed);
+    }
+
     private async Task<BuiltApplianceServer> BuildAsync(int port, string bindings, Action<AutoOrg.Plugin.Abstractions.ServerProviders>? configure = null)
     {
         var spec = Path.Combine(_dir, "org.aorg");
@@ -261,5 +307,19 @@ public sealed class FileStoreFailureTests : IDisposable
         public bool IsEnabled(LogLevel logLevel) => true;
         public void Log<TState>(LogLevel logLevel, EventId eventId, TState state, Exception? exception, Func<TState, Exception?, string> formatter)
             => Messages.Add(formatter(state, exception));
+    }
+
+    private sealed class TrackedReminderStore : IReminderStore, IDisposable
+    {
+        private readonly InMemoryReminderStore _inner = new();
+        public bool Disposed { get; private set; }
+        public void Dispose() => Disposed = true;
+        public TimeSpan LeaseDuration { get => _inner.LeaseDuration; set => _inner.LeaseDuration = value; }
+        public Task ScheduleAsync(string actor, string key, string reminder, string correlation, TimeSpan after, TimeSpan? every = null, CancellationToken ct = default)
+            => _inner.ScheduleAsync(actor, key, reminder, correlation, after, every, ct);
+        public Task CancelAsync(string actor, string key, string reminder, CancellationToken ct = default) => _inner.CancelAsync(actor, key, reminder, ct);
+        public Task<DateTimeOffset?> PeekNextDueAsync(string? prefix = null, CancellationToken ct = default) => _inner.PeekNextDueAsync(prefix, ct);
+        public Task<IReadOnlyList<DueReminderTick>> ClaimDueAsync(string? prefix = null, CancellationToken ct = default) => _inner.ClaimDueAsync(prefix, ct);
+        public Task<IReadOnlyList<ScheduledReminderInfo>> ListActiveAsync(string? prefix = null, CancellationToken ct = default) => _inner.ListActiveAsync(prefix, ct);
     }
 }
