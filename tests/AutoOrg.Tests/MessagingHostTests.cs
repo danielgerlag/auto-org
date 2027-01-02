@@ -1,3 +1,4 @@
+using System.Net.Http.Json;
 using System.Runtime.Loader;
 using System.Text;
 using AutoOrg.Core;
@@ -295,21 +296,54 @@ public sealed class MessagingHostTests : IDisposable
         Assert.Equal(0, (await restarted.RefreshOutboxStatsAsync()).PendingBatches);
     }
 
-    [Theory]
-    [InlineData(false)]
-    [InlineData(true)]
-    public async Task ApplianceLoadsOnlyExplicitPluginRootAndSharesCoreContracts(bool failConsumer)
+    private string InstallTransport()
     {
-        string PathOf(string name) => Path.Combine(_temp.FullName, name);
-        var root = PathOf("plugins");
+        var root = Path.Combine(_temp.FullName, "plugins");
         var plugin = Directory.CreateDirectory(Path.Combine(root, "fixture")).FullName;
-        Assert.Throws<OrgBindingsValidationException>(() => ServerPlugins.Load(PathOf("missing")));
+        Assert.Throws<OrgBindingsValidationException>(() => ServerPlugins.Load(Path.Combine(_temp.FullName, "missing")));
         Assert.Throws<OrgBindingsValidationException>(() => ServerPlugins.Load(root));
         File.WriteAllText(Path.Combine(plugin, "plugin.json"), """
             {"schemaVersion":2,"exports":["messaging:fixture","messaging:mapping-test"],"contractVersion":1,"id":"fixture","version":"1.0.0","entryAssembly":"AutoOrg.Tests.dll"}
             """);
         foreach (var file in new[] { "AutoOrg.Tests.dll", "AutoOrg.Tests.deps.json", "AutoOrg.Core.dll" })
             File.Copy(Path.Combine(AppContext.BaseDirectory, file), Path.Combine(plugin, file));
+        return root;
+    }
+
+    [Fact]
+    public async Task ApiMountOwnsBrokerConsumerAndStopsItWhenPaused()
+    {
+        var journal = Path.Combine(_temp.FullName, "api-journal").Replace('\\', '/');
+        var bindings = Toml.Replace("[messaging.bus]", $"[messaging.bus]\njournal = '{journal}'")
+            .Replace("[actors]", $"[actors]\npath = '{journal}-actors'");
+        await using (var server = await ApplianceHostBuilder.BuildAsync(new AutoOrgServerOptions
+        {
+            Mode = "api", ClusterMode = "none", PluginDirectory = InstallTransport(),
+            BindHost = "127.0.0.1", ProofPolicyOverride = ProofPolicy.DevBfs
+        }))
+        {
+            server.App.Urls.Clear();
+            server.App.Urls.Add("http://127.0.0.1:0");
+            await server.App.StartAsync();
+            using var client = new HttpClient { BaseAddress = new Uri(server.App.Urls.Single() + "/v1/orgs/bridge/") };
+            using var deployed = await client.PostAsJsonAsync("deploy", new { bundleJson = _bundle.ToManifestJson(), bindingsToml = bindings });
+            Assert.True(deployed.IsSuccessStatusCode, await deployed.Content.ReadAsStringAsync());
+            Assert.Equal(["started"], File.ReadAllLines(journal));
+            (await client.PostAsJsonAsync("pause", new { })).EnsureSuccessStatusCode();
+            Assert.Equal(["started", "stopped"], File.ReadAllLines(journal));
+            (await client.PostAsJsonAsync("resume", new { })).EnsureSuccessStatusCode();
+            Assert.Equal(["started", "stopped", "started"], File.ReadAllLines(journal));
+        }
+        Assert.Equal(["started", "stopped", "started", "stopped", "closed"], File.ReadAllLines(journal));
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task ApplianceLoadsOnlyExplicitPluginRootAndSharesCoreContracts(bool failConsumer)
+    {
+        string PathOf(string name) => Path.Combine(_temp.FullName, name);
+        var root = InstallTransport();
         var factory = ServerPlugins.Load(root).Messaging["fixture"];
         Assert.NotSame(AssemblyLoadContext.Default, AssemblyLoadContext.GetLoadContext(factory.GetType().Assembly));
         File.WriteAllText(PathOf("bundle.json"), _bundle.ToManifestJson());

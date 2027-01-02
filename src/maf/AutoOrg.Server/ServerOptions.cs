@@ -30,6 +30,7 @@ public sealed record AutoOrgServerOptions
     public string? BundlePath { get; init; } = Environment.GetEnvironmentVariable("AORG_BUNDLE");
     public string? BindingsPath { get; init; } = Environment.GetEnvironmentVariable("AORG_BINDINGS");
     public Dictionary<string, InputFailurePolicy> InputFailures { get; } = new(StringComparer.Ordinal);
+    internal AutoOrg.Plugin.Abstractions.ServerProviders? Plugins { get; init; }
     public string? PluginDirectory { get; init; } = Environment.GetEnvironmentVariable("AORG_PLUGIN_DIR");
     public ProofPolicy? ProofPolicyOverride { get; init; }
 
@@ -421,7 +422,7 @@ public sealed record AutoOrgServerOptions
           --bundle <path.orgir.json>            Load a sealed proof-carrying OrgBundle (appliance mode)
           --bindings <path.toml>                Declarative TOML bindings ([actors], [memories.*], [tools.*], [externs.*], [server])
           --input-failure <input>=<policy>      fail-fast (default), degraded or restart
-          --plugin-dir <dir>                    Load trusted provider plugins (appliance only; env AORG_PLUGIN_DIR)
+          --plugin-dir <dir>                    Load trusted provider plugins (env AORG_PLUGIN_DIR)
           --registry-dir <dir>                  File-backed multi-org registry directory (api mode)
           --registry-postgres <conn>            PostgreSQL multi-org registry with LISTEN/NOTIFY fan-out (api mode)
           --proof-policy dev|production|strict  Bundle proof policy (default: dev for --spec, production for --bundle)

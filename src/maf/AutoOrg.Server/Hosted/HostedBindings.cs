@@ -10,18 +10,17 @@ namespace AutoOrg.Server;
 /// </summary>
 internal static class HostedBindings
 {
-    internal static readonly string[] ModelProviders = ["openrouter", "github_copilot"];
-
-    public static void Check(OrgBindingsConfig bindings, OutboundHttp outbound)
+    public static void Check(OrgBindingsConfig bindings, OutboundHttp outbound, HostedPluginPolicy policy)
     {
         var refused = new (string Section, bool Present)[]
         {
-            ("[memories]", bindings.MemoryBindings.Count > 0), ("[skills]", bindings.SkillBindings.Count > 0), ("[copilot]", bindings.Copilot is not null),
+            ("[messaging]", bindings.Messaging.Connections.Count > 0), ("[skills]", bindings.SkillBindings.Count > 0), ("[copilot]", bindings.Copilot is not null),
             ("[telemetry]", bindings.Telemetry is not null), ("[shadow]", bindings.Shadow is not null), ("[delivery]", bindings.Delivery is not null),
             ("[sandboxes]", bindings.Sandboxes is not null), ("[agents] sandboxes", bindings.AgentSandboxBindings.Count > 0)
         }.Where(s => s.Present).Select(s => s.Section).ToList();
         if (refused.Count > 0) throw No($"{string.Join(", ", refused)} can't be set on this server.");
 
+        foreach (var memory in bindings.MemoryBindings.Values) policy.CheckMemory(memory);
         foreach (var (name, tool) in bindings.ToolBindings)
         {
             var where = $"[tools.{name}]";
@@ -46,13 +45,18 @@ internal static class HostedBindings
         }
         foreach (var (name, settings) in bindings.Providers)
         {
-            RequireProvider($"[{name}]", name);
+            policy.RequireProvider($"[{name}]", name);
             if (string.IsNullOrWhiteSpace(settings.GetValueOrDefault("api_key"))) throw No($"[{name}] needs its own api_key. Store it as a secret and use ${{secret:name}}.");
             foreach (var key in new[] { "endpoint", "base_url" })
                 if (settings.TryGetValue(key, out var address)) Address($"[{name}] {key}", address, outbound);
         }
-        foreach (var (name, tier) in bindings.ModelTiers) RequireProvider($"[models.tiers.{name}]", tier.Provider);
-        foreach (var (name, tier) in bindings.DecisionTiers) RequireProvider($"[decisions.tiers.{name}]", tier.Provider);
+        foreach (var (name, tier) in bindings.ModelTiers)
+        {
+            policy.RequireProvider($"[models.tiers.{name}]", tier.Provider);
+            if (tier.BackendProvider is not null)
+                throw No($"[models.tiers.{name}] cannot delegate to a backend provider on this server.");
+        }
+        foreach (var (name, tier) in bindings.DecisionTiers) policy.RequireProvider($"[decisions.tiers.{name}]", tier.Provider);
     }
 
     /// <summary>A tier that names a provider nobody gave a key for has no model, rather than whatever key the server's environment holds.</summary>
@@ -79,12 +83,6 @@ internal static class HostedBindings
         => config.ExternBindings is { Count: > 0 } externs ? new HttpExternDispatcher(externs, outbound.Create(TimeSpan.FromMinutes(5))) : null;
 
     private static bool Is(string? value, string expected) => string.Equals(value?.Trim(), expected, StringComparison.OrdinalIgnoreCase);
-
-    private static void RequireProvider(string where, string provider)
-    {
-        if (!ModelProviders.Contains(provider, StringComparer.OrdinalIgnoreCase))
-            throw No($"{where} uses the model provider '{provider}'. This server offers {string.Join(" and ", ModelProviders)}. Leave model settings out to use the connected model.");
-    }
 
     private static void Address(string where, string? address, OutboundHttp outbound)
     {

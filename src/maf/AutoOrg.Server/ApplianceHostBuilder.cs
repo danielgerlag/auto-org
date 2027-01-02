@@ -77,23 +77,15 @@ public sealed class BuiltApplianceServer : IAsyncDisposable
 
 public static class ApplianceHostBuilder
 {
-    // The control plane also constructs stores outside an appliance's OrgRuntimeConfig.
-    private static readonly Lazy<bool> ControlPlanePlugins = new(() =>
-    {
-        var providers = ServerPlugins.ControlPlane;
-        foreach (var model in providers.Models) OrgModelDriverRegistry.Register(model);
-        providers.RegisterGlobalBackends();
-        foreach (var auth in providers.Models.OfType<ISandboxCredentialProvider>()) auth.RegisterSandboxAuthentication();
-        return true;
-    });
-
     public static async Task<BuiltApplianceServer> BuildAsync(AutoOrgServerOptions options, CancellationToken ct = default)
     {
         if (string.Equals(options.ClusterMode, "orleans", StringComparison.OrdinalIgnoreCase))
             _ = options.EffectiveOrleansProvider;
         if (string.Equals(options.Mode, "api", StringComparison.OrdinalIgnoreCase))
         {
-            _ = ControlPlanePlugins.Value;
+            var providers = options.Desktop?.Plugins ?? ServerPlugins.Load(options.PluginDirectory);
+            foreach (var auth in providers.Models.OfType<ISandboxCredentialProvider>()) auth.RegisterSandboxAuthentication();
+            options = options with { Plugins = providers };
             return await ControlPlaneHostBuilder.BuildAsync(options, ct).ConfigureAwait(false);
         }
 
@@ -111,7 +103,7 @@ public static class ApplianceHostBuilder
                 DecisionTiers: new Dictionary<string, DecisionTierBinding>(StringComparer.Ordinal),
                 Providers: OrgRuntimeConfig.Section("foundry", ("endpoint", Environment.GetEnvironmentVariable("FOUNDRY_ENDPOINT") ?? "")));
 
-        var plugins = ServerPlugins.Load(options.PluginDirectory, config);
+        var plugins = ServerPlugins.Load(options.PluginDirectory, config, orleansStorage: options.ClusterMode.Equals("orleans", StringComparison.OrdinalIgnoreCase) ? options.EffectiveOrleansProvider : null);
         foreach (var auth in plugins.Models.OfType<ISandboxCredentialProvider>()) auth.RegisterSandboxAuthentication();
         config = config with { Plugins = plugins, IngressBinding = options.ApplyIngressOverrides(config.IngressBinding) };
 
@@ -552,7 +544,7 @@ public static class ApplianceHostBuilder
         builder.Services.AddSingleton<IOrleansEffectHost>(sp =>
             new DeclarativeOrleansEffectHost(engine, sp.GetRequiredService<IGrainFactory>(), sp.GetRequiredService<OrleansRoleTaskGateway>()));
 
-        OrleansSilo.AddTo(builder, options, bundle.Spec.Name, config.ServerBinding);
+        OrleansSilo.AddTo(builder, options, bundle.Spec.Name, config.ServerBinding, config.Plugins);
 
         var background = ServerBackgroundServices.AddTo(builder.Services);
         var app = builder.Build();

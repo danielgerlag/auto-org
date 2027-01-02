@@ -19,7 +19,7 @@ internal sealed class HostedServer
     public HostedServer(HostedOptions options)
     {
         Options = options;
-        Database = ServerPlugins.Storage("postgres").OpenHosted(options.Postgres, options.Sealer);
+        Database = ServerPlugins.Storage("postgres", options.Plugins).OpenHosted(options.Postgres, options.Sealer);
         History = new HostedHistory(Database);
         Outbound = new OutboundHttp(publicOnly: true, options.TestOutbound);
         Actors = Database.Actors;

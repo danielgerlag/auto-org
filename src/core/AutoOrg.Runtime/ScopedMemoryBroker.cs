@@ -158,7 +158,7 @@ public sealed class ScopedMemoryBroker
             if (current.TryGetValue(name, out var kept) && kept.Kind == kind) return kept;
             MemoryBindingEntry? binding = null;
             _bindings?.TryGetValue(name, out binding);
-            var instance = MemoryBackendFactory.Create(name, kind, binding, _baseDirectory, _embedder, _plugins);
+            var instance = MemoryBackendFactory.Create(binding?.StoreName ?? name, kind, binding, _baseDirectory, _embedder, _plugins);
             // A plugin may give several stores the same instance, which then closes with the last of them.
             // It may also give back one that an earlier upgrade retired and that is still busy.
             var store = new Store(active.Stores.Concat(opened).Select(s => s.Backend).Concat(_retired)

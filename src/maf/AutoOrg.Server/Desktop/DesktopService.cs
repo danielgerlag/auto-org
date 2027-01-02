@@ -49,6 +49,8 @@ internal static class DesktopService
         // A supervisor starts programs with almost no environment. Tools that organizations run on this computer need PATH.
         foreach (var name in OperatingSystem.IsWindows() ? [] : new[] { "PATH", "DOTNET_ROOT" })
             if (Environment.GetEnvironmentVariable(name) is { Length: > 0 } value) environment[name] = value;
+        if (Environment.GetEnvironmentVariable("AORG_PLUGIN_DIR") is { Length: > 0 } plugins)
+            environment["AORG_PLUGIN_DIR"] = Path.GetFullPath(plugins);
         if (DesktopFiles.IsCustomHome) environment[DesktopFiles.HomeVariable] = home;
         return new ServiceSpec(NameFor(home), DesktopHost.Version, command, prefix, home, environment);
     }
@@ -103,7 +105,7 @@ internal static class DesktopService
             var current = CurrentSpec(home);
             // An AI app has a shorter PATH than the terminal the service was installed from.
             foreach (var (name, value) in installed.Environment)
-                if (name == "PATH") ((Dictionary<string, string>)current.Environment)[name] = value;
+                if (name is "PATH" or "AORG_PLUGIN_DIR") ((Dictionary<string, string>)current.Environment)[name] = value;
             await supervisor.InstallAsync(current);
             DesktopFiles.WritePrivateJson(ServiceSpec.PathIn(home), current);
             return true;
@@ -203,6 +205,8 @@ internal static class DesktopService
         DesktopFiles.CreatePrivateDirectory(home);
         using var only = DesktopHost.TryLock(Path.Combine(home, "supervisor.lock"));
         if (only is null) return 0;
+        if (ServiceSpec.Read(home)?.Environment.GetValueOrDefault("AORG_PLUGIN_DIR") is { } plugins)
+            Environment.SetEnvironmentVariable("AORG_PLUGIN_DIR", plugins);
         DesktopHost.Detach(DesktopHost.LogPath(home));
         var delay = TimeSpan.FromSeconds(1);
         while (true)

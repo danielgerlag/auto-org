@@ -233,7 +233,23 @@ internal sealed class OrgLifecycleHttp(
         var bindings = options.Desktop?.CheckDeployedBindings(toml, spec) ?? DeploymentRequests.ParseBindings(toml);
         DeploymentRequests.ValidateBindings(bindings, baseBindingsDir);
         var authConfig = OrgRuntimeConfig.FromParsed(bindings, spec, baseBindingsDir);
-        foreach (var auth in ServerPlugins.ControlPlane.Models.OfType<AutoOrg.Runtime.Maf.IModelAuthenticationProvider>())
+        if (options.Desktop is null)
+        {
+            foreach (var store in bindings.MemoryBindings.Values)
+                if (!options.Plugins!.Memory.ContainsKey(store.Backend))
+                    throw new OrgBindingsValidationException($"Memory provider '{store.Backend}' is not installed.");
+            if (authConfig.Messaging is { } messaging)
+            {
+                MessagingHost.Validate(spec, messaging);
+                foreach (var connection in messaging.Connections.Values)
+                    if (!options.Plugins!.Messaging.ContainsKey(connection.Provider))
+                        throw new OrgBindingsValidationException($"Messaging provider '{connection.Provider}' is not installed.");
+            }
+        }
+        foreach (var auth in options.Plugins!.Models.Where(m => bindings.Providers.ContainsKey(m.Name)
+                     || bindings.ModelTiers.Values.Any(t => t.Provider.Equals(m.Name, StringComparison.OrdinalIgnoreCase))
+                     || bindings.DecisionTiers.Values.Any(t => t.Provider.Equals(m.Name, StringComparison.OrdinalIgnoreCase)))
+                     .OfType<AutoOrg.Runtime.Maf.IModelAuthenticationProvider>())
             auth.ValidateAuthentication(authConfig);
         return bindings;
     }

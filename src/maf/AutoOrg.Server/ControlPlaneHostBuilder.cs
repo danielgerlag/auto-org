@@ -42,8 +42,8 @@ public static class ControlPlaneHostBuilder
             : !string.IsNullOrWhiteSpace(options.BindingsPath)
             ? Path.GetDirectoryName(Path.GetFullPath(options.BindingsPath))
             : Directory.GetCurrentDirectory();
-        if (options.PluginDirectory is not null || options.InputFailures.Count > 0 || baseBindings?.Messaging.Connections.Count > 0)
-            throw new OrgBindingsValidationException("Server plugins and messaging inputs require --mode appliance.");
+        if (options.InputFailures.Count > 0)
+            throw new OrgBindingsValidationException("--input-failure is appliance-only. Mounted organizations retry failed inputs independently.");
         if (baseBindings?.McpServer is not null)
             throw new NotSupportedException("[mcp_server] is not supported in --mode api yet; run the org as an appliance (`--mode appliance`) to expose MCP tools.");
         if (baseBindings is { Events.Count: > 0 })
@@ -152,13 +152,13 @@ public static class ControlPlaneHostBuilder
     {
         return options.RegistryStoreOverride
             ?? (!string.IsNullOrWhiteSpace(options.RegistryPostgresConn)
-                ? ServerPlugins.Storage("postgres").Registry(options.RegistryPostgresConn)
+                ? ServerPlugins.Storage("postgres", options.Plugins).Registry(options.RegistryPostgresConn)
                 : !string.IsNullOrWhiteSpace(options.RegistryDir)
                     ? new JsonDirOrgRegistryStore(options.RegistryDir)
                     : baseBindings?.Actors is { } actorsBinding
                       && string.Equals(actorsBinding.Backend, "postgres", StringComparison.OrdinalIgnoreCase)
                         // No explicit registry: share the [actors] PostgreSQL database so every replica sees one registry.
-                        ? ServerPlugins.Storage(actorsBinding.Backend).Registry(actorsBinding.Options)
+                        ? ServerPlugins.Storage(actorsBinding.Backend, options.Plugins).Registry(actorsBinding.Options)
                         : new InMemoryOrgRegistryStore());
     }
 

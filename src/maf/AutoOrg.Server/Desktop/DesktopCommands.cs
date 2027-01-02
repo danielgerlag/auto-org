@@ -10,7 +10,7 @@ internal static class DesktopCommands
     public const string Usage = """
         Desktop (for AI apps such as Claude, ChatGPT, Antigravity and VS Code):
           aorg-server mcp                  MCP server over stdio; starts the desktop host when needed
-          aorg-server --profile desktop    Run the durable per-user desktop host in the foreground
+          aorg-server --profile desktop [--plugin-dir <path>]    Run the durable per-user desktop host in the foreground
           aorg-server open                 Open the approvals page in your browser
           aorg-server owner reset          Remove your approval passkey; every live organization returns to draft
           aorg-server connect [claude | vscode | antigravity | chatgpt | all] [--dry-run] [--undo]
@@ -21,7 +21,7 @@ internal static class DesktopCommands
                                            Tell you when something needs your decision (on by default)
 
         Hosted (the same tools for several people, on your own server; see docs/ai-apps-remote.md):
-          aorg-server --profile hosted     Run a replica. Settings come from the environment
+          aorg-server --profile hosted [--plugin-dir <path>]     Run a replica. Settings come from the environment
           aorg-server --profile hosted --routes
                                            Print every route and who may use it
           aorg-server hosted users         List the people who have signed in
@@ -34,16 +34,23 @@ internal static class DesktopCommands
         var home = DesktopFiles.ResolveHome();
         try
         {
+            string? pluginDirectory = null;
+            if (args is ["--profile", _, .., "--plugin-dir", var path])
+            {
+                if (string.IsNullOrWhiteSpace(path)) throw new InvalidOperationException("Specify a plugin directory.");
+                pluginDirectory = Path.GetFullPath(path);
+                args = args[..^2];
+            }
             switch (args)
             {
                 case ["--profile", "desktop", .. var rest] when rest is [] or [DesktopHost.DetachedFlag]:
-                    return await DesktopHost.RunAsync(home, detached: rest.Length > 0);
+                    return await DesktopHost.RunAsync(home, detached: rest.Length > 0, pluginDirectory: pluginDirectory);
                 case ["--profile", "hosted", .. var rest] when rest is [] or ["--routes"]:
-                    return await HostedHost.RunAsync(listRoutes: rest.Length > 0);
+                    return await HostedHost.RunAsync(listRoutes: rest.Length > 0, pluginDirectory: pluginDirectory);
                 case [DesktopHost.LaunchFlag, var command, .. var rest]:
                     return DesktopHost.Launch(command, rest);
                 case ["--profile", ..]:
-                    Console.Error.WriteLine("error: --profile accepts only `desktop` or `hosted`, with no other options.");
+                    Console.Error.WriteLine("error: --profile accepts only `desktop` or `hosted`, optionally followed by --plugin-dir <path>.");
                     return 1;
                 case ["mcp"]:
                     return await McpStdioServer.RunAsync(home);
@@ -73,7 +80,7 @@ internal static class DesktopCommands
                     return null;
             }
         }
-        catch (Exception ex) when (ex is InvalidOperationException or IOException or UnauthorizedAccessException)
+        catch (Exception ex) when (ex is InvalidOperationException or IOException or UnauthorizedAccessException or AutoOrg.Core.OrgBindingsValidationException)
         {
             Console.Error.WriteLine($"error: {ex.Message}");
             return 1;

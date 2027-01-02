@@ -101,15 +101,16 @@ internal static class ServerPlugins
         => ((scoped as ServerProviders) ?? Stores.Value).Storage.GetValueOrDefault(name)
            ?? throw new InvalidOperationException($"Missing storage plugin '{name}'.");
 
-    public static T Model<T>(string name) where T : class
-        => ControlPlane.Models.FirstOrDefault(m => string.Equals(m.Name, name, StringComparison.OrdinalIgnoreCase)) as T
+    public static T Model<T>(string name, ServerProviders? plugins = null) where T : class
+        => (plugins ?? ControlPlane).Models.FirstOrDefault(m => string.Equals(m.Name, name, StringComparison.OrdinalIgnoreCase)) as T
             ?? throw new InvalidOperationException($"Missing {typeof(T).Name} capability for model plugin '{name}'.");
 
     // Null config means explicit verification of the entire catalog.
-    public static ServerProviders Load(string? root, OrgRuntimeConfig? config = null, Action<string, string>? verified = null)
+    public static ServerProviders Load(string? root, OrgRuntimeConfig? config = null, Action<string, string>? verified = null, string? orleansStorage = null)
     {
         var providers = new ServerProviders();
         var requested = config is null ? null : Requested(config);
+        if (orleansStorage is not null) requested?.Add($"storage:{orleansStorage}");
         string? id = null;
         try
         {

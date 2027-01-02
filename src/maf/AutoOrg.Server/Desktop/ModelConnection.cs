@@ -60,9 +60,14 @@ internal sealed class ModelConnections
     private readonly string _copilot;
     private readonly OutboundHttp _outbound;
     private readonly HttpClient _http;
+    private readonly AutoOrg.Plugin.Abstractions.ServerProviders? _plugins;
+    private readonly HostedPluginPolicy? _policy;
 
-    public ModelConnections(IHostStore store, SecretVault secrets, string origin, OutboundHttp outbound, bool testing)
+    public ModelConnections(IHostStore store, SecretVault secrets, string origin, OutboundHttp outbound, bool testing,
+        AutoOrg.Plugin.Abstractions.ServerProviders? plugins = null, HostedPluginPolicy? policy = null)
     {
+        _plugins = plugins;
+        _policy = policy;
         _store = store;
         _secrets = secrets;
         _origin = origin;
@@ -70,9 +75,9 @@ internal sealed class ModelConnections
         _http = outbound.Create(TimeSpan.FromSeconds(30));
         // Only when testing: a stray variable must not send a real key elsewhere.
         string? TestEndpoint(string variable) => testing && Environment.GetEnvironmentVariable(variable) is { Length: > 0 } url ? url.TrimEnd('/') : null;
-        _openRouter = TestEndpoint("AORG_OPENROUTER_URL") ?? new Uri(ServerPlugins.Model<IModelConnectionProvider>(OpenRouter).DefaultEndpoint).GetLeftPart(UriPartial.Authority);
-        _copilot = TestEndpoint("AORG_COPILOT_URL") ?? ServerPlugins.Model<IModelConnectionProvider>("github_copilot").DefaultEndpoint;
-        Prices = new ModelPrices(() => Current, ServerPlugins.Model<IModelCatalogProvider>(OpenRouter).CatalogUrl(_openRouter));
+        _openRouter = TestEndpoint("AORG_OPENROUTER_URL") ?? new Uri(ServerPlugins.Model<IModelConnectionProvider>(OpenRouter, _plugins).DefaultEndpoint).GetLeftPart(UriPartial.Authority);
+        _copilot = TestEndpoint("AORG_COPILOT_URL") ?? ServerPlugins.Model<IModelConnectionProvider>("github_copilot", _plugins).DefaultEndpoint;
+        Prices = new ModelPrices(() => Current, ServerPlugins.Model<IModelCatalogProvider>(OpenRouter, _plugins).CatalogUrl(_openRouter), _plugins);
     }
 
     public ModelPrices Prices { get; }
@@ -86,24 +91,26 @@ internal sealed class ModelConnections
     /// <param name="approved">The owner signed for changing live organizations, so finishing may reach them.</param>
     public string BeginOpenRouter(ModelConnectionRequest request, bool approved)
     {
+        _policy?.RequireProvider("Sign-in", OpenRouter);
         var state = Random();
         var verifier = Random();
         _store.Keep($"model-sign-in/{state}", new SignIn(verifier, Model(request.AgentModel, AgentModelDefault), Model(request.JudgeModel, JudgeModelDefault), approved), SignInLifetime);
         var challenge = Base64Url(SHA256.HashData(Encoding.ASCII.GetBytes(verifier)));
-        return ServerPlugins.Model<IModelSignInProvider>(OpenRouter).AuthorizationUrl(_openRouter, _origin + CallbackPath, challenge, state);
+        return ServerPlugins.Model<IModelSignInProvider>(OpenRouter, _plugins).AuthorizationUrl(_openRouter, _origin + CallbackPath, challenge, state);
     }
 
     /// <summary>Finishes the sign-in. Returns `connected`, or why nothing was stored: `declined`, `expired` or `failed`.</summary>
     public async Task<string> CompleteOpenRouterAsync(string? code, string? state, string? error, Func<bool, Action, Task> change, CancellationToken ct)
     {
         // One use, whatever happens next. OpenRouter doesn't send the state back when the person declines.
+        _policy?.RequireProvider("Sign-in", OpenRouter);
         var known = string.IsNullOrEmpty(state) ? null : _store.Take<SignIn>($"model-sign-in/{state}");
         if (!string.IsNullOrEmpty(error)) return "declined";
         if (known is null) return "expired";
         if (string.IsNullOrEmpty(code)) return "declined";
         try
         {
-            if (await ServerPlugins.Model<IModelSignInProvider>(OpenRouter).ExchangeAsync(_http, _openRouter, code, known.Verifier, ct).ConfigureAwait(false) is not { Length: >= SecretVault.MinLength } key)
+            if (await ServerPlugins.Model<IModelSignInProvider>(OpenRouter, _plugins).ExchangeAsync(_http, _openRouter, code, known.Verifier, ct).ConfigureAwait(false) is not { Length: >= SecretVault.MinLength } key)
                 return "failed";
             var next = new ModelConnection(OpenRouter, $"{_openRouter}/api/v1", known.AgentModel, known.JudgeModel, DateTimeOffset.UtcNow);
             await change(known.Approved, () => Save(next, key)).ConfigureAwait(false);
@@ -115,6 +122,7 @@ internal sealed class ModelConnections
     /// <summary>Connects with a key the owner typed. A key the service rejects is not stored.</summary>
     public async Task ConnectAsync(ModelConnectionRequest request, Func<Action, Task> change, CancellationToken ct)
     {
+        _policy?.RequireProvider("Model connection", request.Provider == Copilot ? "github_copilot" : OpenRouter);
         var key = request.Key?.Trim() ?? "";
         SecretVault.Validate("key", key);
         if (key.Any(char.IsWhiteSpace) || key.Any(char.IsControl)) throw new ArgumentException("That doesn't look like a key: it contains spaces.");
@@ -135,7 +143,7 @@ internal sealed class ModelConnections
         }
         else throw new ArgumentException("Choose openrouter, copilot or api_key.");
 
-        using var probe = ServerPlugins.Model<IModelConnectionProvider>(next.Driver).Probe(next.Endpoint, IsOpenRouter(next.Endpoint));
+        using var probe = ServerPlugins.Model<IModelConnectionProvider>(next.Driver, _plugins).Probe(next.Endpoint, IsOpenRouter(next.Endpoint));
         probe.Headers.Authorization = new AuthenticationHeaderValue("Bearer", key);
         try
         {
@@ -201,7 +209,7 @@ internal sealed class ModelConnections
     {
         if (spec.Agents.Count + spec.Judges.Count == 0) return config;
         var current = Current;
-        var key = current is null ? null : _secrets.Find(SecretName);
+        var key = current is null || _policy?.Models.Contains(current.Driver) == false ? null : _secrets.Find(SecretName);
         var models = new Dictionary<string, ModelTierEntry>(config.ModelTiers, StringComparer.Ordinal);
         var judges = new Dictionary<string, DecisionTierEntry>(config.DecisionTiers, StringComparer.Ordinal);
         if (!HasFallback(models, "default-llm"))

@@ -36,11 +36,11 @@ internal static class ConservationStores
             baseDirectory ?? Directory.GetCurrentDirectory());
 
     internal static string ConservationStoreId(ActorStoreBindingEntry? binding, string? bindingsToml, string? baseDirectory,
-        bool initialize = false)
+        bool initialize = false, RuntimeProviders? plugins = null)
     {
         var backend = binding?.Backend.ToLowerInvariant() ?? "in_memory";
         if (backend == "postgres")
-            return ServerPlugins.Storage(backend).ActorStoreId(binding?.Options);
+            return ServerPlugins.Storage(backend, plugins).ActorStoreId(binding?.Options);
 
         // Every single-writer backend caches state. Even a bindings-only remount can race a final turn.
         if (backend == "in_memory") return ActorStateCodec.Digest(backend, bindingsToml ?? "");

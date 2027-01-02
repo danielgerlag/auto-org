@@ -13,6 +13,9 @@ internal sealed record HostedOptions
         ClientSecretVariable = "AORG_OIDC_CLIENT_SECRET", ScopeVariable = "AORG_OIDC_SCOPE", IntrospectionVariable = "AORG_OIDC_INTROSPECTION_URL",
         MaxTokenMinutesVariable = "AORG_OIDC_MAX_TOKEN_MINUTES", TestOutboundVariable = "AORG_TEST_OUTBOUND";
 
+    public required AutoOrg.Plugin.Abstractions.ServerProviders Plugins { get; init; }
+    public required HostedPluginPolicy Policy { get; init; }
+    public string? PluginDirectory { get; init; }
     /// <summary>Scheme, host and port that people and AI apps use, without a trailing slash.</summary>
     public required string Origin { get; init; }
     public required IReadOnlyDictionary<string, string> Postgres { get; init; }
@@ -36,7 +39,7 @@ internal sealed record HostedOptions
     private static bool IsLocalOrigin(Uri uri) => uri.Scheme == Uri.UriSchemeHttp && uri.Host == "localhost";
 
     /// <summary>Reads and checks everything, and reports all that is wrong at once.</summary>
-    public static HostedOptions Read(Func<string, string?> variable)
+    public static HostedOptions Read(Func<string, string?> variable, string? pluginDirectory = null)
     {
         var problems = new List<string>();
         string? Optional(string name)
@@ -83,9 +86,12 @@ internal sealed record HostedOptions
                 origin = uri.GetLeftPart(UriPartial.Authority);
             else problems.Add($"{PublicUrlVariable} must be https:// and a host name, with nothing after it. Only http://localhost is allowed without https, for trying it out.");
         }
+        pluginDirectory ??= Optional("AORG_PLUGIN_DIR");
+        var plugins = ServerPlugins.Load(pluginDirectory);
+        var policy = HostedPluginPolicy.Create(plugins, variable("AORG_HOSTED_PLUGIN_EXPORTS")?.Trim() ?? Optional("AORG_HOSTED_PLUGIN_EXPORTS"), Optional("AORG_HOSTED_MEMORY_ROOT"));
         var connection = Optional(PostgresVariable);
         var postgres = connection is null ? new Dictionary<string, string>() : new Dictionary<string, string> { ["connection_string"] = connection };
-        Checked(() => { ServerPlugins.Storage("postgres").ValidateHosted(postgres, variable); return true; }, false);
+        Checked(() => { ServerPlugins.Storage("postgres", plugins).ValidateHosted(postgres, variable); return true; }, false);
 
         var port = Optional("AORG_PORT") is { } text ? int.TryParse(text, out var number) && number is > 0 and < 65536 ? number : 0 : 8080;
         if (port == 0) problems.Add("AORG_PORT must be from 1 to 65535.");
@@ -97,6 +103,9 @@ internal sealed record HostedOptions
         var keys = Required(SecretKeysVariable, "one or more 32-byte keys in base64, separated by commas; the first one encrypts. Make one with `openssl rand -base64 32`");
         var options = new HostedOptions
         {
+            Plugins = plugins,
+            Policy = policy,
+            PluginDirectory = pluginDirectory,
             Origin = origin,
             Postgres = postgres,
             Sealer = keys.Length == 0 ? null! : Checked(() => new SecretSealer(keys.Split(',', StringSplitOptions.TrimEntries | StringSplitOptions.RemoveEmptyEntries)), null!),

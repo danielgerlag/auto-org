@@ -167,7 +167,7 @@ To opt in, enable `--ui`, configure administrator authentication, set `AORG_KUBE
 
 ---
 
-## Appliance plugins {#distributing-trusted-messaging-plugins}
+## Server plugins {#distributing-trusted-messaging-plugins}
 
 `aorg-server` ships nine portable ZIP packages inside the server. Run
 `aorg-server plugin list --bundled` to inspect their IDs, versions and exports.
@@ -198,11 +198,10 @@ accounts and history. Orleans obtains its ADO.NET driver from the package.
 
 To omit every embedded plugin, run
 `dotnet publish src/maf/AutoOrg.Server -p:BundleServerPlugins=false -o out/minimal`.
-A basic actor-only appliance can run with in-memory state. Install packages in
-the appliance plugin directory for additional capabilities. API and hosted
-profiles use bundled providers. Keep the default distribution for those profiles.
-Desktop sign-in supports OpenRouter and GitHub Copilot. Hosted connections use
-the server's restricted HTTP client.
+A basic actor-only appliance can run with in-memory state. Install the required
+packages in the host plugin directory for additional capabilities. Desktop and
+hosted connections use OpenRouter and GitHub Copilot. The hosted profile also
+requires PostgreSQL. Keep those packages available when customizing the bundle.
 
 ### Optional packages
 
@@ -215,9 +214,49 @@ the server's restricted HTTP client.
 | `s3`, `gcs` | Object storage for files. |
 | `daytona`, `e2b`, `kubernetes` | Sandbox providers. Use `k8s_agent_sandbox` in bindings for Kubernetes. |
 
-External plugins run in appliance mode with the server's permissions. Only
-install trusted code. Stop the server before changing its plugin directory.
-Keep the same packages on every replica. Bundled packages update with the server.
+### Choosing plugins for each host
+
+All modes load embedded and installed packages through the same loader.
+Plugins execute with the server's permissions. Only install trusted code.
+Stop the server before changing its plugin directory. Keep identical packages
+and operator settings on every replica. Bundled packages update with the server.
+
+Set `AORG_PLUGIN_DIR` or pass `--plugin-dir` at startup. Only the operator or
+desktop owner should have write access to this directory. Each host has its own
+registry. A deployment can select providers in bindings but cannot install
+packages, change registries, or select another plugin directory.
+
+| Host | Who selects capabilities |
+| --- | --- |
+| Appliance | The operator supplies one organization's bindings. The loader opens packages selected by those bindings. |
+| API | The operator installs packages. Authorized deployers select providers per organization from the startup registry. |
+| Desktop | The owner installs packages. Drafts retain local memory and simulated tools. Live bindings take effect through the existing approval flow. Set `AORG_PLUGIN_DIR` before `service install` to persist the directory. |
+| Hosted | The administrator installs packages and chooses tenant-visible exports. Host storage and infrastructure stay under administrator control. |
+
+```sh
+aorg-server --mode api --plugin-dir /srv/aorg/plugins
+aorg-server --profile desktop --plugin-dir "$HOME/.aorg/plugins"
+# With the usual hosted PostgreSQL, encryption and OIDC settings in place
+export AORG_HOSTED_PLUGIN_EXPORTS=model:openrouter,model:github_copilot,memory:board_kv
+export AORG_HOSTED_MEMORY_ROOT=/srv/aorg/tenant-memory
+aorg-server --profile hosted --plugin-dir /srv/aorg/plugins
+```
+
+`AORG_HOSTED_PLUGIN_EXPORTS` replaces the default tenant selection of
+`model:openrouter,model:github_copilot`. Use `none` to disable tenant choices.
+Unknown exports and unsupported kinds fail startup. An approved model must
+implement `IModelConnectionProvider` and use the restricted HTTP client.
+Organizations still need their own credentials. Installing a package alone
+grants tenants no additional permissions.
+
+For hosted memory, a live binding may specify only `backend` under each
+`[memories.Name]`. The host derives a store identifier from the organization
+incarnation and memory name. If configured, the absolute `AORG_HOSTED_MEMORY_ROOT`
+supplies a separate path below that root for each store. Use providers that
+honor these identifiers and support your replica topology. Tenants cannot pass
+paths, connection strings or scope overrides. Unspecified stores keep their
+host-managed PostgreSQL defaults. Hosted broker connections, sandbox settings
+and infrastructure bindings remain unavailable to tenants.
 
 ### Pull from GHCR or your own registry
 
@@ -372,7 +411,7 @@ ENV AORG_PLUGIN_DIR=/opt/auto-org/plugins
 
 ## Running broker bindings
 
-Start `aorg-server` in appliance mode. For external plugins, set
+For external plugins, set
 `AORG_PLUGIN_DIR` in the service environment. An `export` in your terminal
 only applies to processes you start from that shell.
 
@@ -389,8 +428,8 @@ You can also append `--plugin-dir <directory>` to the server or plugin
 commands. It overrides `AORG_PLUGIN_DIR`. Point it at the parent directory
 (`$HOME/.aorg/plugins`), not the `kafka` subdirectory.
 
-A missing configured directory or malformed manifest stops startup. A valid
-schema 2 package with unused exports does not need its binaries loaded.
+A missing configured directory or malformed manifest stops startup. Appliances load selected packages. API, desktop and hosted servers load the full
+operator catalog at startup so later deployments can use it.
 Restart after changing packages or routes.
 
 A failed consumer stops the appliance by default. For optional inputs,
@@ -402,8 +441,11 @@ stopped. Monitor that count separately from process liveness. Restart
 reuses the existing connection and requires a provider that can run again.
 
 Use persistent storage on Fabric (`json_dir` is single-writer) or a durable Orleans
-provider. Install the same packages and routes on every replica. API mode and in-memory
-appliances do not support broker bindings. Inputs require an enabled durable ingress inbox.
+provider. Install the same packages and routes on every replica. API and live
+desktop organizations can supply their own broker bindings. Each mount retries
+failed inputs independently, stops consumption on pause, and resumes it on
+activation. Use separate broker destinations or consumer groups for organizations
+that should receive independent copies. `--input-failure` applies to appliances. Inputs require an enabled durable ingress inbox.
 Only stateful actors can emit a bound output to `External`; agents and stateless actors
 do not have a durable outbox. They can send to a stateful actor instead.
 

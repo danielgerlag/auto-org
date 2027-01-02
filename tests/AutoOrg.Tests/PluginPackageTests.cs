@@ -1,4 +1,5 @@
 using AutoOrg.Core;
+using System.Net.Http.Json;
 using AutoOrg.Runtime.Maf;
 using System.Runtime.Loader;
 using AutoOrg.Runtime;
@@ -119,6 +120,109 @@ public sealed class PluginPackageTests : IDisposable
     {
         public void Register(ServerProviders providers)
             => providers.RegisterMemory("sample_kv", (name, kind, _, _, _) => new InMemoryStoreBackend(name, kind));
+    }
+
+    private const string MemorySource = """
+        org Boards version "1.0"
+        msg Ping(id: Id)
+        memory Board : kv Internal
+        actor Desk[id: Id] {
+          state { last = 0 }
+          on m: Ping from Client { last = 1 }
+        }
+        """;
+    private const string MemoryToml = "[memories.Board]\nbackend = \"sample_kv\"";
+
+    [Fact]
+    public async Task ApiDeploymentUsesOnlyTheOperatorsPluginDirectory()
+    {
+        PluginPackages.Install(Root, Archive, Package(export: "memory:sample_kv"));
+        var options = new AutoOrgServerOptions
+        {
+            Mode = "api", BindHost = "127.0.0.1", ClusterMode = "none", ProofPolicyOverride = ProofPolicy.DevBfs,
+            PluginDirectory = Root
+        };
+        await using var server = await ApplianceHostBuilder.BuildAsync(options);
+        server.App.Urls.Clear();
+        server.App.Urls.Add("http://127.0.0.1:0");
+        await server.App.StartAsync();
+        using var client = new HttpClient { BaseAddress = new Uri(server.App.Urls.Single()) };
+        using var response = await client.PostAsJsonAsync("/v1/orgs/boards/deploy", new { aorgSource = MemorySource, bindingsToml = MemoryToml });
+        Assert.True(response.IsSuccessStatusCode, await response.Content.ReadAsStringAsync());
+        Assert.Throws<InvalidOperationException>(() => MemoryBackendFactory.Create("Board", MemoryKind.Kv, new("sample_kv"), Root));
+        await Assert.ThrowsAsync<OrgBindingsValidationException>(() => ApplianceHostBuilder.BuildAsync(options with { PluginDirectory = Root + "-missing" }));
+    }
+
+    [Fact]
+    public async Task DesktopUsesOwnersPackageOnlyWhenLive()
+    {
+        PluginPackages.Install(Root, Archive, Package(export: "memory:sample_kv"));
+        var desktop = new DesktopProfile(Path.Combine(_temp.FullName, "home"), 47999, null, null, Root);
+        var spec = AorgParser.Parse(MemorySource);
+        var record = new OrgDeploymentRecord("boards", 1, "active", "Boards", "1", "", "", "", "", MemoryToml, DateTimeOffset.UtcNow)
+            { ToolMode = OrgDeploymentRecord.LiveMode };
+        Assert.Equal("json_kv", desktop.EffectiveBindings(record with { ToolMode = "draft" }, spec).MemoryBindings["Board"].Backend);
+        var binding = desktop.EffectiveBindings(record, spec).MemoryBindings["Board"];
+        Assert.IsType<InMemoryStoreBackend>(MemoryBackendFactory.Create("Board", MemoryKind.Kv, binding, Root, null, desktop.Plugins));
+        await using var server = await ApplianceHostBuilder.BuildAsync(desktop.ToOptions());
+        server.App.Lifetime.StopApplication();
+    }
+
+    [Fact]
+    public void HostedExportsAreExplicitAndCannotSupplyHostOptions()
+    {
+        PluginPackages.Install(Root, Archive, Package(export: "memory:sample_kv"));
+        var plugins = ServerPlugins.Load(Root);
+        var defaults = HostedPluginPolicy.Create(plugins, null);
+        var allowed = HostedPluginPolicy.Create(plugins, "memory:sample_kv,model:openrouter");
+        var database = new Dictionary<string, string> { ["connection_string"] = "host-only" };
+        Assert.False(allowed.Scope(new("sample_kv"), "scope", "board", database).Options!.ContainsKey("connection_string"));
+        var postgres = HostedPluginPolicy.Create(plugins, "memory:postgres_kv");
+        Assert.Equal("host-only", postgres.Scope(new("postgres_kv"), "scope", "board", database).Options!["connection_string"]);
+        var outbound = new OutboundHttp(publicOnly: true);
+        void Check(HostedPluginPolicy policy, string toml) => HostedBindings.Check(DesktopProfile.ParseAnywhere(toml), outbound, policy);
+        Assert.Throws<OrgBindingsValidationException>(() => Check(defaults, MemoryToml));
+        Check(allowed, MemoryToml);
+        foreach (var option in new[] { "path", "deployment", "scope", "connection_string", "plugin_dir" })
+            Assert.Throws<OrgBindingsValidationException>(() => Check(allowed, MemoryToml + $"\n{option} = \"other\""));
+        Assert.Throws<OrgBindingsValidationException>(() => Check(allowed, "[models.tiers.a]\nprovider = \"github_copilot\"\ndeployment = \"test\""));
+        Assert.Throws<InvalidOperationException>(() => HostedPluginPolicy.Create(plugins, "storage:postgres"));
+        Assert.Throws<InvalidOperationException>(() => HostedPluginPolicy.Create(plugins, "memory:missing"));
+        Assert.Throws<InvalidOperationException>(() => HostedPluginPolicy.Create(plugins, "model:copilot_sdk"));
+        Assert.Empty(HostedPluginPolicy.Create(plugins, "none").Models);
+    }
+
+    [PersistenceProviderFact]
+    public async Task HostedServerUsesAdministratorPackagesWithSeparateStoreNames()
+    {
+        PluginPackages.Install(Root, Archive, Package(export: "memory:sample_kv"));
+        var env = new Dictionary<string, string>
+        {
+            ["AORG_PLUGIN_DIR"] = Root, ["AORG_HOSTED_PLUGIN_EXPORTS"] = "memory:sample_kv",
+            ["AORG_PUBLIC_URL"] = "http://localhost:8080", ["AORG_POSTGRES"] = Environment.GetEnvironmentVariable("AUTOORG_PERSISTENCE_POSTGRES")!,
+            ["AORG_SECRET_KEYS"] = Convert.ToBase64String(RandomNumberGenerator.GetBytes(32)),
+            ["AORG_OIDC_ISSUER"] = "https://identity.example", ["AORG_OIDC_CLIENT_ID"] = "test", ["AORG_OIDC_CLIENT_SECRET"] = "test"
+        };
+        var options = HostedOptions.Read(key => env.GetValueOrDefault(key));
+        var hosted = new HostedServer(options);
+        var profile = new DesktopProfile(hosted);
+        var spec = AorgParser.Parse(MemorySource);
+        MemoryBindingEntry Binding(char owner)
+        {
+            var id = new string(owner, HostedServer.KeyLength) + "-boards";
+            var record = new OrgDeploymentRecord(id, 1, "active", "Boards", "1", "", "", "", "", MemoryToml, DateTimeOffset.UtcNow)
+                { ToolMode = OrgDeploymentRecord.LiveMode };
+            return profile.EffectiveBindings(record, spec).MemoryBindings["Board"];
+        }
+        var first = Binding('a');
+        Assert.NotNull(first.StoreName);
+        Assert.NotEqual(first.StoreName, Binding('b').StoreName);
+        Assert.IsType<InMemoryStoreBackend>(MemoryBackendFactory.Create("Board", MemoryKind.Kv, first, Root, null, profile.Plugins));
+        var hostOptions = profile.ToOptions();
+        using var registry = hostOptions.RegistryStoreOverride;
+        await using var server = await ApplianceHostBuilder.BuildAsync(hostOptions);
+        server.App.Lifetime.StopApplication();
+        (hosted.Reminders as IDisposable)?.Dispose();
     }
 
     [Fact]

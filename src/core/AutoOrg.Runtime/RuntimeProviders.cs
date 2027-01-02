@@ -14,20 +14,6 @@ public class RuntimeProviders
     /// <summary>Compatibility adapter for embedded hosts using static factories.</summary>
     public static RuntimeProviders Global { get; } = new();
 
-    // Local factories delegate to the runtime's standalone implementations, which are
-    // already available in control-plane mode. Don't register them recursively.
-    internal void RegisterGlobalBackends()
-    {
-        foreach (var (name, factory) in Actor.Where(p => p.Key != "json_dir")) Global.RegisterActor(name, factory);
-        foreach (var (name, factory) in Thread.Where(p => p.Key != "json_dir")) Global.RegisterThread(name, factory);
-        foreach (var (name, factory) in Inbox.Where(p => p.Key != "json_dir")) Global.RegisterInbox(name, (binding, root) => factory(binding, root, null));
-        foreach (var (name, factory) in Reminder.Where(p => p.Key != "json_dir")) Global.RegisterReminder(name, (binding, root) => factory(binding, root, null));
-        foreach (var (name, factory) in File.Where(p => p.Key is not ("local" or "file" or "filesystem")))
-            Global.RegisterFile(name, factory);
-        foreach (var (name, factory) in Memory) Global.RegisterMemory(name, factory);
-        foreach (var (name, factory) in Sandbox) Global.RegisterSandbox(name, factory);
-    }
-
     private readonly HashSet<string> _exports = new(StringComparer.Ordinal);
     public IEnumerable<string> Exports => _exports.Order(StringComparer.Ordinal);
 

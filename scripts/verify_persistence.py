@@ -179,6 +179,7 @@ def verify(report_dir: Path, only: str, with_cosmos: bool = False) -> None:
                 "dotnet", "test", "tests/AutoOrg.Tests/AutoOrg.Tests.csproj",
                 "--filter", "FullyQualifiedName~PersistenceProviderContractTests"
                 "|FullyQualifiedName~PluginPackageTests.PostgresPackageOwnsHostedData"
+                "|FullyQualifiedName~PluginPackageTests.HostedServerUsesAdministratorPackages"
                 "|FullyQualifiedName~PersistenceOutputFeedTests"
                 "|FullyQualifiedName~PersistenceAgentReplayTests"
                 "|FullyQualifiedName~PersistenceSharedWorkspaceTests"
