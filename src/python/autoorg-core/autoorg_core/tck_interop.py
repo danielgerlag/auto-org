@@ -169,7 +169,7 @@ def main():
     commands = json.loads(os.environ.pop("AORG_HANDOFF_COMMANDS"))
     peers = dict(zip(("left", "right"), commands["peers"], strict=True))
     for name, peer in peers.items():
-        # Discovery is read-only. A legacy stdio adapter receives EOF.
+        # Discovery is read-only. Close stdin so unsupported peers exit promptly.
         result = subprocess.run(peer + ["hello"], stdin=subprocess.DEVNULL, capture_output=True, timeout=30)
         check(result.returncode == 0 and result.stdout.strip() == b"handoff-v1/postgres",
               f"Unsupported {name} peer. Expected handoff-v1/postgres")

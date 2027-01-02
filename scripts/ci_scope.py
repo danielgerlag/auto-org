@@ -107,7 +107,7 @@ RULES = (
     (("infra/*",), {"dotnet", "binaries"}),
     (("scripts/verify_orleans.sh", "scripts/verify_orleans_failover.py", "tests/OrleansFailover/*"), {"orleans"}),
     (("scripts/*verify_persistence.py", "scripts/verify_memory_interop.*",
-      "scripts/verify_inbox_interop.*", "scripts/*verify_actor_takeover.py", "src/core/AutoOrg.Cli/*Interop*.cs",
+      "scripts/verify_inbox_interop.*", "scripts/test_verify_actor_takeover.py", "src/core/AutoOrg.Cli/*Interop*.cs",
       "src/core/AutoOrg.Cli/HandoffWorker.cs", "src/langgraph/autoorg/tck_handoff.py",
       "src/python/autoorg-core/autoorg_core/tck_interop.py"),
      {"persistence"}),
