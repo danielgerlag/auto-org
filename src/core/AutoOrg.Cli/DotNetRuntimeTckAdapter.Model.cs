@@ -12,6 +12,7 @@ public partial class DotNetRuntimeTckAdapter
     {
         if (request["protocol"]?.GetValue<string>() != RuntimeCertificationHarness.ProtocolVersion)
             throw new InvalidDataException("Invalid model protocol.");
+        if (request["model"]?.GetValue<string>() == "crash-recovery") return await RunCrashAsync(request, ct);
         var actions = request["actions"]!.AsArray().Select(a => a!.GetValue<string>()).ToArray();
         var events = new JsonArray();
         var ids = new JsonArray();
@@ -20,6 +21,18 @@ public partial class DotNetRuntimeTckAdapter
         {
             switch (request["model"]?.GetValue<string>())
             {
+                case "distributed-budget":
+                    await RunBudgetModelAsync(actions, events, ct);
+                    break;
+                case "role-decisions":
+                    await RunRoleModelAsync(actions, events, ct);
+                    break;
+                case "reminder" or "stash-replay":
+                    await RunTemporalAsync(directory.FullName, request["model"]!.GetValue<string>(), actions, events, ct);
+                    break;
+                case "concurrent-turns":
+                    await RunScheduleAsync(directory.FullName, actions, events, ct);
+                    break;
                 case "ordered-tool-delivery":
                     await RunOrderedAsync(directory.FullName, actions, events, ids, ct);
                     break;

@@ -1,172 +1,35 @@
-{
-  "digest": "2615157e3544614ea4ef1390040bd4cc59d334eeb4ab3185311cdf4bf2ec10d4",
-  "states": 23,
-  "histories": [
-    {
-      "model": "reentrant-upgrade",
-      "actions": [
-        "init",
-        "suspend",
-        "migrate",
-        "resume",
-        "replay"
-      ],
-      "events": [
-        "amount=7",
-        "suspended",
-        "pending",
-        "total=12:1",
-        "total=12:1"
-      ]
-    },
-    {
-      "model": "reentrant-upgrade",
-      "actions": [
-        "init",
-        "suspend",
-        "resume",
-        "migrate",
-        "replay"
-      ],
-      "events": [
-        "amount=7",
-        "suspended",
-        "amount=12:1",
-        "total=12:1",
-        "total=12:1"
-      ]
-    },
-    {
-      "model": "ordered-tool-delivery",
-      "actions": [
-        "lose",
-        "queue",
-        "recover",
-        "release"
-      ],
-      "events": [
-        "A",
-        "held",
-        "held",
-        "held",
-        "B",
-        "clear"
-      ]
-    },
-    {
-      "model": "ordered-tool-delivery",
-      "actions": [
-        "lose",
-        "queue",
-        "recover",
-        "retry"
-      ],
-      "events": [
-        "A",
-        "held",
-        "held",
-        "held",
-        "A",
-        "B",
-        "clear"
-      ]
-    },
-    {
-      "model": "ordered-tool-delivery",
-      "actions": [
-        "lose",
-        "queue",
-        "release"
-      ],
-      "events": [
-        "A",
-        "held",
-        "held",
-        "B",
-        "clear"
-      ]
-    },
-    {
-      "model": "ordered-tool-delivery",
-      "actions": [
-        "lose",
-        "queue",
-        "retry"
-      ],
-      "events": [
-        "A",
-        "held",
-        "held",
-        "A",
-        "B",
-        "clear"
-      ]
-    },
-    {
-      "model": "ordered-tool-delivery",
-      "actions": [
-        "park",
-        "queue",
-        "recover",
-        "release"
-      ],
-      "events": [
-        "A",
-        "held",
-        "held",
-        "held",
-        "B",
-        "clear"
-      ]
-    },
-    {
-      "model": "ordered-tool-delivery",
-      "actions": [
-        "park",
-        "queue",
-        "recover",
-        "retry"
-      ],
-      "events": [
-        "A",
-        "held",
-        "held",
-        "held",
-        "A",
-        "B",
-        "clear"
-      ]
-    },
-    {
-      "model": "ordered-tool-delivery",
-      "actions": [
-        "park",
-        "queue",
-        "release"
-      ],
-      "events": [
-        "A",
-        "held",
-        "held",
-        "B",
-        "clear"
-      ]
-    },
-    {
-      "model": "ordered-tool-delivery",
-      "actions": [
-        "park",
-        "queue",
-        "retry"
-      ],
-      "events": [
-        "A",
-        "held",
-        "held",
-        "A",
-        "B",
-        "clear"
-      ]
-    }
-  ]
-}
+{"digest": "bdd7cb89fa3831ccdc120f1ce9693d0abb3fe1f97e11e0831421d883c4df7218", "states": 103, "histories": [
+  {"model": "concurrent-turns", "actions": ["copies", "left", "right", "finishleft", "finishright"], "events": ["outputs=0", "outputs=0", "outputs=0", "hits=1:ids=1:outputs=1", "hits=1:ids=1:outputs=1"]},
+  {"model": "concurrent-turns", "actions": ["copies", "left", "right", "finishright", "finishleft"], "events": ["outputs=0", "outputs=0", "outputs=0", "hits=1:ids=1:outputs=1", "hits=1:ids=1:outputs=1"]},
+  {"model": "concurrent-turns", "actions": ["copies", "right", "left", "finishleft", "finishright"], "events": ["outputs=0", "outputs=0", "outputs=0", "hits=1:ids=1:outputs=1", "hits=1:ids=1:outputs=1"]},
+  {"model": "concurrent-turns", "actions": ["copies", "right", "left", "finishright", "finishleft"], "events": ["outputs=0", "outputs=0", "outputs=0", "hits=1:ids=1:outputs=1", "hits=1:ids=1:outputs=1"]},
+  {"model": "concurrent-turns", "actions": ["distinct", "left", "finishleft", "right", "finishright"], "events": ["outputs=0", "outputs=0", "hits=1:ids=1:outputs=1", "outputs=1", "hits=3:ids=2:outputs=2"]},
+  {"model": "concurrent-turns", "actions": ["distinct", "left", "right", "finishleft", "finishright"], "events": ["outputs=0", "outputs=0", "outputs=0", "hits=1:ids=1:outputs=1", "hits=3:ids=2:outputs=2"]},
+  {"model": "concurrent-turns", "actions": ["distinct", "left", "right", "finishright", "finishleft"], "events": ["outputs=0", "outputs=0", "outputs=0", "hits=2:ids=1:outputs=1", "hits=3:ids=2:outputs=2"]},
+  {"model": "concurrent-turns", "actions": ["distinct", "right", "finishright", "left", "finishleft"], "events": ["outputs=0", "outputs=0", "hits=2:ids=1:outputs=1", "outputs=1", "hits=3:ids=2:outputs=2"]},
+  {"model": "concurrent-turns", "actions": ["distinct", "right", "left", "finishleft", "finishright"], "events": ["outputs=0", "outputs=0", "outputs=0", "hits=1:ids=1:outputs=1", "hits=3:ids=2:outputs=2"]},
+  {"model": "concurrent-turns", "actions": ["distinct", "right", "left", "finishright", "finishleft"], "events": ["outputs=0", "outputs=0", "outputs=0", "hits=2:ids=1:outputs=1", "hits=3:ids=2:outputs=2"]},
+  {"model": "crash-recovery", "actions": ["postapply", "restart", "redeliver", "duplicate"], "events": ["A", "killed", "1:1:1:1", "A", "1:1:0:1", "1:1:0:1"]},
+  {"model": "crash-recovery", "actions": ["postcommit", "restart", "redeliver", "duplicate"], "events": ["killed", "1:1:1:0", "A", "1:1:0:1", "1:1:0:1"]},
+  {"model": "crash-recovery", "actions": ["precommit", "restart", "redeliver", "duplicate"], "events": ["killed", "0:0:0:0", "A", "1:1:0:1", "1:1:0:1"]},
+  {"model": "distributed-budget", "actions": ["reserve", "compete", "control", "settle"], "events": ["call=first", "reserved=60", "denied", "dead", "call=third", "independent=60", "spent=60", "reserved=0"]},
+  {"model": "distributed-budget", "actions": ["reserve", "control", "compete", "settle"], "events": ["call=first", "reserved=60", "call=third", "independent=60", "denied", "dead", "spent=60", "reserved=0"]},
+  {"model": "ordered-tool-delivery", "actions": ["lose", "queue", "recover", "release"], "events": ["A", "held", "held", "held", "B", "clear"]},
+  {"model": "ordered-tool-delivery", "actions": ["lose", "queue", "recover", "retry"], "events": ["A", "held", "held", "held", "A", "B", "clear"]},
+  {"model": "ordered-tool-delivery", "actions": ["lose", "queue", "release"], "events": ["A", "held", "held", "B", "clear"]},
+  {"model": "ordered-tool-delivery", "actions": ["lose", "queue", "retry"], "events": ["A", "held", "held", "A", "B", "clear"]},
+  {"model": "ordered-tool-delivery", "actions": ["park", "queue", "recover", "release"], "events": ["A", "held", "held", "held", "B", "clear"]},
+  {"model": "ordered-tool-delivery", "actions": ["park", "queue", "recover", "retry"], "events": ["A", "held", "held", "held", "A", "B", "clear"]},
+  {"model": "ordered-tool-delivery", "actions": ["park", "queue", "release"], "events": ["A", "held", "held", "B", "clear"]},
+  {"model": "ordered-tool-delivery", "actions": ["park", "queue", "retry"], "events": ["A", "held", "held", "A", "B", "clear"]},
+  {"model": "reentrant-upgrade", "actions": ["init", "suspend", "migrate", "resume", "replay"], "events": ["amount=7", "suspended", "pending", "total=12:1", "total=12:1"]},
+  {"model": "reentrant-upgrade", "actions": ["init", "suspend", "resume", "migrate", "replay"], "events": ["amount=7", "suspended", "amount=12:1", "total=12:1", "total=12:1"]},
+  {"model": "reminder", "actions": ["arm", "cancel", "restart", "tick"], "events": ["active", "idle", "idle", "idle", "ticks=0"]},
+  {"model": "reminder", "actions": ["arm", "replace", "cancel", "restart", "tick"], "events": ["active", "active", "idle", "idle", "idle", "ticks=0"]},
+  {"model": "reminder", "actions": ["arm", "replace", "restart", "tick"], "events": ["active", "active", "active", "second", "idle", "ticks=1"]},
+  {"model": "reminder", "actions": ["arm", "restart", "tick"], "events": ["active", "active", "first", "idle", "ticks=1"]},
+  {"model": "role-decisions", "actions": ["midpoint", "above", "equal"], "events": ["score=2", "waiting", "Audit", "Finance", "Legal", "score=4", "ready", "Audit", "Finance", "Legal", "score=3", "ready", "Audit", "Finance", "Legal"]},
+  {"model": "role-decisions", "actions": ["midpoint", "equal", "above"], "events": ["score=2", "waiting", "Audit", "Finance", "Legal", "score=3", "ready", "Audit", "Finance", "Legal", "score=4", "ready", "Audit", "Finance", "Legal"]},
+  {"model": "stash-replay", "actions": ["stash", "open", "recover", "replay"], "events": ["stash=1:0:0:0", "stash=0:1:0:0", "stash=0:0:1:1", "stash=0:0:1:1"]},
+  {"model": "stash-replay", "actions": ["stash", "restart", "open", "recover", "replay"], "events": ["stash=1:0:0:0", "stash=1:0:0:0", "stash=0:1:0:0", "stash=0:0:1:1", "stash=0:0:1:1"]}
+]}

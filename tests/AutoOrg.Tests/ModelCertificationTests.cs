@@ -39,6 +39,43 @@ public sealed class ModelCertificationTests
     }
 
     [Fact]
+    public async Task AllProfilesAreRequiredEvenWhenTheBoundExcludesThem()
+    {
+        var report = await Run(1, "--model", "all", "--depth", "1");
+        Assert.Equal("incomplete", report["status"]!.ToString());
+        Assert.Equal(0, report["completed"]!.GetValue<int>());
+        var profiles = report["profiles"]!.AsArray().ToDictionary(
+            p => p!["model"]!.GetValue<string>(), p => p!["required"]!.GetValue<int>());
+        Assert.Equal(8, profiles.Count);
+        Assert.Equal(8, profiles["ordered-tool-delivery"]);
+        Assert.Equal(2, profiles["reentrant-upgrade"]);
+        Assert.Equal(10, profiles["concurrent-turns"]);
+        Assert.Equal(3, profiles["crash-recovery"]);
+        Assert.Equal(4, profiles["reminder"]);
+        Assert.Equal(2, profiles["stash-replay"]);
+        Assert.Equal(2, profiles["distributed-budget"]);
+        Assert.Equal(2, profiles["role-decisions"]);
+    }
+
+    [Fact]
+    public async Task InterleavingsCoverBothWinnersAndSequentialExecution()
+    {
+        var report = await Run(0, "--model", "concurrent-turns");
+        var histories = report["evidence"]!.AsArray();
+        var schedules = histories.Select(h => string.Join(" ", h!["actions"]!.AsArray().Select(a => a!.ToString()))).ToHashSet();
+        Assert.Equal(10, schedules.Count);
+        foreach (var (first, second) in new[] { ("left", "right"), ("right", "left") })
+        {
+            Assert.Contains($"distinct {first} finish{first} {second} finish{second}", schedules);
+            foreach (var kind in new[] { "distinct", "copies" })
+            {
+                Assert.Contains($"{kind} {first} {second} finish{first} finish{second}", schedules);
+                Assert.Contains($"{kind} {first} {second} finish{second} finish{first}", schedules);
+            }
+        }
+    }
+
+    [Fact]
     public async Task DepthCutoffCannotPass()
     {
         var report = await Run(1, "--model", "ordered-tool-delivery", "--depth", "3");
