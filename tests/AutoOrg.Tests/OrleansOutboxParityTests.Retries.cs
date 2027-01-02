@@ -448,14 +448,43 @@ public sealed partial class OrleansOutboxParityTests
             PendingOutbox = [a], DeadOutbox = [tool, b], HeldToolItemId = tool.ItemId
         });
         var state = await grain.InspectStateAsync();
-        Assert.Equal(1, state.PendingOutbox[0].ExternalOutputOrder);
-        Assert.Equal(2, state.DeadOutbox[1].ExternalOutputOrder);
+        Assert.Equal(1, state.DeadOutbox[1].ExternalOutputOrder);
+        Assert.Equal(2, state.PendingOutbox[0].ExternalOutputOrder);
         Assert.Equal(OutboxItemChange.Done, (await grain.RequeueDeadOutboxAsync(tool.ItemId)).Change);
-        try { await grain.FlushPendingOutboxAsync(); } catch (OutboxWaitingException) { }
-        Assert.Empty(silo.Engine.GetExternalOutputs());
+        await Assert.ThrowsAsync<OutboxWaitingException>(() => grain.FlushPendingOutboxAsync());
+        Assert.Equal(["B"], silo.Engine.GetExternalOutputs().Select(o => o.CorrelationId));
         clock.MoveTo(a.NextAttemptAtUtc!.Value);
         await grain.FlushPendingOutboxAsync();
-        Assert.Equal(["A", "B"], silo.Engine.GetExternalOutputs().Select(o => o.CorrelationId));
+        Assert.Equal(["B", "A"], silo.Engine.GetExternalOutputs().Select(o => o.CorrelationId));
+    }
+
+    [Fact]
+    public async Task LegacyHeldToolOutputPrecedesPendingWhileReleasedDeadOutputsStayAtTail()
+    {
+        var clock = new Clock();
+        var storage = new CopyingStorage();
+        await using var silo = await FlowSilo.StartAsync(null, storage, clock);
+        var grain = silo.Grain("Desk", "K");
+        PendingOutboxItemDto Emit(string turn) => new()
+        {
+            Kind = "emit", TargetOrTool = "External", OpOrMsgType = "Done", TurnEnvelopeId = turn, CorrelationId = turn,
+            ItemId = Guid.NewGuid(), ArgsJson = new() { ["id"] = "\"K\"" }
+        };
+        var older = Emit("older"); var pending = Emit("pending"); var released = Emit("released");
+        var tool = new PendingOutboxItemDto
+        {
+            Kind = "irreversible_tool", TargetOrTool = "Ledger", OpOrMsgType = "charge", TurnEnvelopeId = "older",
+            ItemId = Guid.NewGuid(), ArgsJson = new() { ["id"] = "\"K\"", ["step"] = "\"first\"" }, TurnCallsTool = true
+        };
+        storage.Seed(grain.GetGrainId(), new OrleansActorRecord
+        {
+            Initialized = true, FieldsJson = new() { ["sent"] = "0", ["expired"] = "false" },
+            PendingOutbox = [pending], DeadOutbox = [released, tool, older], HeldToolItemId = tool.ItemId
+        });
+        var state = await grain.InspectStateAsync();
+        Assert.Equal(1, state.DeadOutbox.Single(i => i.ItemId == older.ItemId).ExternalOutputOrder);
+        Assert.Equal(2, state.PendingOutbox.Single().ExternalOutputOrder);
+        Assert.Equal(3, state.DeadOutbox.Single(i => i.ItemId == released.ItemId).ExternalOutputOrder);
     }
 
     [Fact]

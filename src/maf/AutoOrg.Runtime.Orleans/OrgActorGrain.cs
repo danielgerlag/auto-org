@@ -357,8 +357,13 @@ public abstract class OrgActorGrainBase(
     {
         var state = storage.State;
         if (state.ExternalOutputOrder != 0) return;
-        var held = state.DeadOutbox.Find(i => i.ItemId == state.HeldExternalItemId);
-        var legacy = (held is null ? [] : new[] { held })
+        var heldExternal = state.DeadOutbox.Find(i => i.ItemId == state.HeldExternalItemId);
+        var heldTool = state.DeadOutbox.Find(i => i.ItemId == state.HeldToolItemId);
+        // A held tool turn can contain an external emit that was parked behind it; it still precedes pending followers.
+        // The held external turn, when different, precedes it if that is the order recorded in the legacy dead list.
+        var held = state.DeadOutbox.Where(i => (heldTool is not null && IsSameTurn(i, heldTool))
+            || (heldExternal is not null && IsSameTurn(i, heldExternal))).ToArray();
+        var legacy = held
             .Concat(state.PendingOutbox).Concat(state.DeadOutbox)
             .Where(i => IsExternal(i) && i.ExternalOutputOrder == 0)
             .DistinctBy(i => i.ItemId).ToArray();
