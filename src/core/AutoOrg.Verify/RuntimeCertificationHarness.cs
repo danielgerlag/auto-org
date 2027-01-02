@@ -50,7 +50,7 @@ public sealed record CertificationReport(
 }
 
 /// <summary>
-/// Spawns any external runtime TCK adapter command over JSON-lines stdio (`aorg-tck/3.0`).
+/// Spawns any external runtime TCK adapter command over JSON-lines stdio (`aorg-tck/4.0`).
 /// Request line:  {"id":1,"op":"verify_bundle","params":{...}}
 /// Response line: {"id":1,"ok":true,"result":{...}} or {"id":1,"ok":false,"error":{"code":"...","message":"..."}}
 /// </summary>
@@ -466,7 +466,7 @@ public static partial class RuntimeCertificationHarness
         }
         """;
 
-    public const string ProtocolVersion = "3.0";
+    public const string ProtocolVersion = "4.0";
 
     private sealed record Suite(int Number, string Id, string Title, int Count, string? Capability = null)
     {
@@ -484,7 +484,7 @@ public static partial class RuntimeCertificationHarness
         new(1, "bundle-integrity", "Bundle Integrity & ProofPolicy", 10),
         new(2, "kernel-conformance", "Sans-I/O Step Kernel Conformance", 8),
         new(3, "hot-swap", "Zero-Downtime Law Hot-Swap", 4),
-        new(4, "crash-recovery", "Two-Phase Crash Recovery & Cross-Runtime Actor Interop", 2),
+        new(4, "crash-recovery", "Two-Phase Crash Recovery & Cross-Runtime Actor Interop", 5),
         new(5, "memory-curation", "Scoped Memory ACLs, Quarantine & Private Isolation", 5),
         new(6, "bindings-validation", "Declarative TOML Bindings & Tunables Validation", 6),
         new(7, "ingress-role-tasks", "Ingress HMAC & Signed Role-Task Cryptography", 5),
@@ -493,7 +493,7 @@ public static partial class RuntimeCertificationHarness
         new(10, "budget-migration", "Enterprise Budgets & Zero-Downtime State Migration", 3),
         new(11, "actor-features", "Actor features & runtime parity", 15),
         new(12, "ingress-inbox", "Durable Ingress Inbox", 7, "ingress_inbox"),
-        new(13, "internal-delivery", "Internal Delivery Flow Control", 16, "internal_delivery"),
+        new(13, "internal-delivery", "Internal Delivery Flow Control", 19, "internal_delivery"),
         new(14, "sandboxes", "Portable Agent Sandboxes & Zero-Secret Egress", 12, "sandboxes"),
         new(15, "runtime-events", "Model Failures & Flight Events", 13, "runtime_events"),
     ];
@@ -617,6 +617,8 @@ public static partial class RuntimeCertificationHarness
                             15 => RunSuite15RuntimeEventsAsync(adapter, checks, tmpDir, ct),
                             _ => throw new InvalidOperationException($"No runner for suite {suite.Number}")
                         }).ConfigureAwait(false);
+                        if (suite.Number is 4 or 13)
+                            await RecoveryChecksAsync(adapter, suite.Number, checks, ct).ConfigureAwait(false);
                     }
                     catch (Exception ex) when (!ct.IsCancellationRequested)
                     {

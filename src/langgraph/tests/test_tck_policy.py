@@ -7,7 +7,7 @@ from test_phase3_enterprise import _build_bundle
 def _run(tmp_path, model, actions, source):
     spec = tmp_path / "policy.aorg"
     spec.write_text(source)
-    return run_model({"protocol": "3.0", "model": model, "actions": actions,
+    return run_model({"protocol": "4.0", "model": model, "actions": actions,
                       "bundle": _build_bundle(spec, tmp_path / "policy.json")})["events"]
 
 

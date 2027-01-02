@@ -14,8 +14,8 @@ from .engine import AutoOrgLangGraphEngine
 
 
 def run_model(params: dict[str, Any]) -> dict[str, Any]:
-    if params.get("protocol") != "3.0":
-        raise ValueError("Expected model protocol 3.0")
+    if params.get("protocol") != "4.0":
+        raise ValueError("Expected model protocol 4.0")
     actions = params["actions"]
     if not isinstance(actions, list) or not all(isinstance(a, str) for a in actions):
         raise ValueError("Expected a list of model actions")

@@ -6,6 +6,7 @@ from autoorg.engine import AutoOrgLangGraphEngine
 from autoorg_core import actor_store
 from autoorg_core.internal_delivery import InternalDeliveryController
 from autoorg_core.outbox_retry import OutboxRetryPolicy
+from autoorg.tck_recovery import run_recovery
 from autoorg_core.tck_adapter import run_stdio_tck_adapter
 
 
@@ -52,4 +53,4 @@ else:
 
     actor_store._deserialize_entry = load
 
-run_stdio_tck_adapter(runtime_name="faulty-langgraph", engine_factory=AutoOrgLangGraphEngine)
+run_stdio_tck_adapter(recovery_runner=run_recovery, runtime_name="faulty-langgraph", engine_factory=AutoOrgLangGraphEngine)

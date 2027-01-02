@@ -377,7 +377,7 @@ The CLI works offline. CI uses TLC to explore the five specifications in `specs/
 
 #### Implementing the model adapter
 
-Advertise `run_model` in `hello.capabilities` for an external adapter that supports the profiles. Each request includes `protocol` equal to `3.0`, `model`, `actions` in order, a manifest object `bundle` and, for upgrades, `nextBundle`. Return string arrays `events` and `ids`. The CLI supplies no expected events. The built-in probes share the same actor sources.
+Advertise `run_model` in `hello.capabilities` for an external adapter that supports the profiles. Each request includes `protocol` equal to `4.0`, `model`, `actions` in order, a manifest object `bundle` and, for upgrades, `nextBundle`. Return string arrays `events` and `ids`. The CLI supplies no expected events. The built-in probes share the same actor sources.
 
 * For `park` or `lose`, submit Changed with label and envelope ID A and fail the first write permanently before or after recording it. For `queue`, submit B. For `recover`, reopen and recover. For `retry` or `release`, intervene on A and drain. Append each actual label on invocation and its operation ID to the parallel ID list. Append `held` or `clear` after each action according to the observed hold.
 * For `init`, `suspend`, `migrate`, `resume` and `replay`, use Desk on key K, messages Init and Work and their names as IDs. Report the field and value at initialization, `suspended` at tool entry and `pending` when migration waits. At completed barriers report the actual field, value and processed Work ID count, for example `total=12:1`. Report premature completion as `early`. The ID list is empty for this model.
@@ -442,9 +442,26 @@ PRs retain seeds 42, 2 and 2027 with 128 workflows each. The weekly job derives 
 
 The recovery suite injects failures at the batch persistence boundary. It compares the two implementations after reload for pre-dispatch refusal, lost response, repeated attempts, missing checkpoints and advancement to a new failed call. It checks operator confirmation keys, the ordered suffix, execution identity and the original retry window. These histories exercise the codecs and operator decisions. The PostgreSQL takeover suite separately tests process death and real delivery.
 
+### Required recovery evidence
+
+TCK 4.0 requires all 118 checks for full certification. Suites 4 and 13 each send three `run_recovery` requests with parameters `{bundle, mode}`. Missing or unsupported responses fail the corresponding checks. Run `aorg certify --builtin dotnet --suite 4` and `--suite 13`, or use `--adapter "python -m autoorg.tck_adapter"`.
+
+Use the supplied law and a fresh durable store per request. Seed Desk[A] at count 1 with processed ID input and pending batch b containing Bank.pay(1), Bank.pay(2), Bank.pay(3), with keys k1, k2, k3. Inject failures at the store boundary. Times below are Unix seconds and effect indexes are zero-based. Use a clock fixed at 200, a 23-hour retry window and a recording tool. Reopen the store before operator actions and sweep twice after successful actions.
+
+| Check | Mode | Required evidence |
+| --- | --- | --- |
+| 4.3 | unsent | Park effect 0 before dispatch at 90. Confirmation returns `nofailedcall`, eligible is false and pending is 1. |
+| 4.4 | late | Lose the checkpoint before failing effect 1 ambiguously at 100. Record an unsent replay failure on effect 0 at 110, checkpoint through 1, then park effect 1 before dispatch at 120. Return first 100, cutoff 82900, cursor 1, key k2 and attempts 3. |
+| 4.5 | fence | With another owner holding the lease, the previous owner’s checkpoint and acknowledged flags are false and competing confirmation returns `delivering`. After release, stale confirm and discard return `changed` and unchanged is true. |
+| 13.17 | confirm | Return keys [k3] and audit [OUTBOX_CALL_CONFIRMED]. |
+| 13.18 | retry | Authorize repeat and return keys [k2, k3] and audit [OUTBOX_BATCH_REQUEUED]. |
+| 13.19 | discard | Return empty keys and audit [OUTBOX_BATCH_DISCARDED]. |
+
+For fence and all three operator modes, record a retryable unsent failure on effect 0 at 90, advance the cursor to 1 and park effect 1 after a lost response at 100. Each operator mode must also return `eligible: true`, `change: "done"` and `pending: 0`. The harness compares the complete response with independent expectations. See `RuntimeCertificationHarness.Recovery.cs` for exact property names.
+
 ### Fault coverage and known gaps
 
-CI runs `Category=CertificationFault` with a LangGraph venv in the .NET job. Each engine case injects one fault **before or during execution** and leaves the evidence collector alone. Tests check the failed IDs and the evidence, not just a nonzero exit. One fault may affect several related checks. The separate refuse-everything stdio peer must score **0/112**, even advertising all capabilities. It tests error handling, not the semantics of each rule.
+CI runs `Category=CertificationFault` with a LangGraph venv in the .NET job. Each engine case injects one fault **before or during execution** and leaves the evidence collector alone. Tests check the failed IDs and the evidence, not just a nonzero exit. One fault may affect several related checks. The separate refuse-everything stdio peer must score **0/118**, even advertising all capabilities. It tests error handling, not the semantics of each rule.
 
 | Live runtime | Fault | Checks |
 | --- | --- | --- |
@@ -523,17 +540,18 @@ The first silo persists a payment with a lost response and a pending notificatio
 
 ### Python runtimes (3-line adapter)
 
-Any Python target implementing the `autoorg-core` engine interfaces (including scripted model drivers, stores and clock injection) can use the `aorg-tck/3.0` stdio adapter by passing its engine constructor to `run_stdio_tck_adapter`:
+Any Python target implementing the `autoorg-core` engine interfaces (including scripted model drivers, stores and clock injection) can use the `aorg-tck/4.0` stdio adapter by passing its engine constructor and recovery runner to `run_stdio_tck_adapter`:
 
 ```python
 from autoorg_core.tck_adapter import run_stdio_tck_adapter
 from autoorg_adk.engine import AutoOrgAdkEngine
+from autoorg_adk.tck_recovery import run_recovery
 
 if __name__ == "__main__":
-    run_stdio_tck_adapter(runtime_name="autoorg-adk/python", engine_factory=AutoOrgAdkEngine)
+    run_stdio_tck_adapter(runtime_name="autoorg-adk/python", engine_factory=AutoOrgAdkEngine, recovery_runner=run_recovery)
 ```
 
-### Non-Python runtimes (`aorg-tck/3.0` JSON-lines stdio protocol)
+### Non-Python runtimes (`aorg-tck/4.0` JSON-lines stdio protocol)
 
 For TypeScript, Go, Rust, or Java targets, implement a small CLI process that reads one JSON request line per call from `stdin` and writes one JSON response line to `stdout`:
 
@@ -548,7 +566,7 @@ For TypeScript, Go, Rust, or Java targets, implement a small CLI process that re
 {"id": 1, "ok": false, "error": {"code": "CONTRACT_HASH_MISMATCH", "message": "..."}}
 ```
 
-Echo the integer `id`. Supply a boolean `ok` and exactly one object: `result` on success, `error` on failure. `error.code` is a nonempty, case-sensitive string, not a language exception name. `error.message` is diagnostic text. Return `UNSUPPORTED_OP` for an unknown operation and `ADAPTER_ERROR` for unexpected failures. Neither satisfies a refusal. `hello` must report exactly the string `"3.0"`; missing and other versions fail before any suite runs.
+Echo the integer `id`. Supply a boolean `ok` and exactly one object: `result` on success, `error` on failure. `error.code` is a nonempty, case-sensitive string, not a language exception name. `error.message` is diagnostic text. Return `UNSUPPORTED_OP` for an unknown operation and `ADAPTER_ERROR` for unexpected failures. Neither satisfies a refusal. `hello` must report exactly the string `"4.0"`; missing and other versions fail before any suite runs.
 
 Version 3 replaces scenario verdicts with observations. Run each scenario on a fresh engine unless the operation explicitly resumes a session. The adapter runs on the harness machine: read `bindingsPath` there, resolve relative paths against its directory, and flush any JSONL and actor files before responding. Use the given `{envelopeId, correlationId, sender, target, msgType, payload}` unchanged. A recorded tool call is `{tool, op, args, idempotencyKey}` with named arguments and the key received by the tool (`null` if absent), not a key reconstructed by the adapter. Return empty collections as `[]`, never omit them. State snapshots are field maps with sets represented by arrays; the kernel's `step_turn` state instead uses `{fields, processedIds, stashed, effectLedger?}` with `{"__set__":[...]}` for sets so it can round-trip. For the GateActor probes use `clamp_bonus(amount) = max(0, amount)`, successful recording tools and approving role responses.
 
@@ -568,7 +586,8 @@ The 31 protocol operations include the `aorg certify` probes and the optional `r
 
 | Operation | Suite(s) | Request `params` and required `result` fields |
 | :--- | :---: | :--- |
-| `hello` | Startup | Params: `{}`. Result: `{runtime, protocolVersion: "3.0", capabilities: [...]}`. Include `ingress_inbox`, `internal_delivery`, `sandboxes`, `runtime_events` for suites 12–15 respectively. |
+| `run_recovery` | 4, 13 | See [required recovery evidence](#required-recovery-evidence). |
+| `hello` | Startup | Params: `{}`. Result: `{runtime, protocolVersion: "4.0", capabilities: [...]}`. Include `ingress_inbox`, `internal_delivery`, `sandboxes`, `runtime_events` for suites 12–15 respectively. |
 | `verify_bundle` | 1 | Params: `{bundle, proofPolicy, trustedKeys?, reverify?}` (`dev_bfs` or `strict_formal`; `trustedKeys` is a list of SubjectPublicKeyInfo PEM strings and is the only trust source for the call; `reverify` is always `false` in the TCK). Succeed with `{contractSha256, lawSha256}` or return `ok: false` on tampering, an untrusted or missing signature, or a certificate that fails binding or strict-formal rules. |
 | `step_turn` | 2 | Params: `{bundle, tunables?, actorName, key, state?, envelope, effectResults?}`. Result: `{outcome, state?, decisionsEvaluated?, outbox?, unstashed?, errorCode?, detail?}`. |
 | `hot_swap` | 3 | Params: `{baseBundle, nextBundle, bindingsPath, proofPolicy, preSwapEnvelope, postSwapEnvelope?}`. Run `preSwapEnvelope`, hot-swap to `nextBundle`, snapshot the existing actor's fields as `state`, replay the exact pre-swap envelope and capture just that submission's flight log as `replayEvents`. Then submit `postSwapEnvelope` if present. Return `{lawSha256, state, replayEvents, toolCalls}` with the active law hash and all `LedgerApi` calls, or refuse the incompatible swap. |
