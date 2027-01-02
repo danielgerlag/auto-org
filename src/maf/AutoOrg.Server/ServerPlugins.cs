@@ -68,7 +68,7 @@ internal static class ServerPlugins
                             providers.RegisterMessaging(factory);
                     }
                     var added = providers.Exports.Except(before).ToHashSet(StringComparer.Ordinal);
-                    if (added.Count == 0 || (package.Exports != null && !added.SetEquals(package.Exports)))
+                    if (!added.SetEquals(package.Exports))
                         throw new InvalidDataException($"Unexpected plugin exports [{string.Join(", ", added)}].");
                     foreach (var export in added.Order(StringComparer.Ordinal)) verified?.Invoke(id, export);
                 }

@@ -248,7 +248,7 @@ Repeat `--export kind:name` for every registration. Supported kinds are
 and `messaging`. A persistence package can supply several factories under one
 backend name. Declare each separately. Schema 2 manifests select packages
 by the configured bindings. The host compares actual registrations with the
-declared set. Legacy schema 1 messaging packages still load eagerly.
+declared set. All packages require schema 2 and explicit exports.
 
 `plugin list` checks installed package metadata without executing factories.
 `plugin verify --all` loads every installed package and checks registrations,

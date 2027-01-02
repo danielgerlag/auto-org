@@ -27,9 +27,6 @@ def main():
             raise ValueError(f"Unexpected server version: {output}")
         version = match[1]
         if assets is None:
-            if re.fullmatch(r"0\.1\.0-preview\.(?:[0-9]|1[0-2])", version):
-                print(f"::notice::{version} predates server plugins")
-                return
             assets = Path(tmp) / "release"
             subprocess.run(["gh", "release", "download", f"v{version}", "--repo", "danielgerlag/auto-org",
                             "--pattern", "SHA256SUMS.txt", "--pattern", "aorg-plugin-*.zip",
@@ -50,13 +47,10 @@ def main():
                 if not bad.returncode or "SHA-256 mismatch" not in bad.stderr or any(root.iterdir()):
                     raise RuntimeError("A bad checksum must fail without installing anything")
             print(plugin("install", archive, "--sha256", digest).stdout.strip())
-        # Published installers may predate verify. CI artifacts must always exercise it.
-        if args.artifacts is not None or "verify --all" in subprocess.check_output(
-                [args.server, "plugin", "--help"], text=True, env=env):
-            verified = plugin("verify", "--all").stdout.splitlines()
-            for provider in providers:
-                if f"Verified messaging:{provider} ({provider})" not in verified:
-                    raise RuntimeError(f"Missing messaging export: {provider}")
+        verified = plugin("verify", "--all").stdout.splitlines()
+        for provider in providers:
+            if f"Verified messaging:{provider} ({provider})" not in verified:
+                raise RuntimeError(f"Missing messaging export: {provider}")
         listed = plugin("list").stdout.splitlines()
         if sorted(line.split("\t")[:2] for line in listed) != [[name, version] for name in providers]:
             raise RuntimeError(f"Unexpected installed plugins: {listed}")

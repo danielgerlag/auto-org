@@ -28,7 +28,7 @@ class PluginPackagingTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as output, contextlib.redirect_stderr(io.StringIO()):
             for assembly in ["My Provider", "My#Provider"]:
                 with self.subTest(assembly=assembly), self.assertRaises(SystemExit):
-                    self.package(output, assembly)
+                    self.package(output, assembly, "--export", "messaging:test")
             self.assertEqual([], list(Path(output).iterdir()))
 
     def test_memory_exports_and_binding_schema(self):
@@ -46,14 +46,14 @@ class PluginPackagingTests(unittest.TestCase):
 
     def test_rejects_inconsistent_exports(self):
         with tempfile.TemporaryDirectory() as output, contextlib.redirect_stderr(io.StringIO()):
-            for args in [("--export", "memory:kv"), ("--entry-type", "Board"),
+            for args in [(), ("--export", "memory:kv"), ("--entry-type", "Board"),
                          ("--export", "messaging:a", "--export", "messaging:a")]:
                 with self.assertRaises(SystemExit):
                     self.package(output, "Board", *args)
 
     def test_preserves_native_asset_paths(self):
         with tempfile.TemporaryDirectory() as output, contextlib.redirect_stdout(io.StringIO()):
-            self.package(output, "My.Provider")
+            self.package(output, "My.Provider", "--export", "messaging:test")
             with zipfile.ZipFile(Path(output) / "aorg-plugin-sample-1.2.3.zip") as archive:
                 self.assertEqual(b"native", archive.read("runtimes/linux-x64/native/lib.so"))
                 self.assertIn("My.Provider.deps.json", archive.namelist())

@@ -8,7 +8,7 @@ using System.Text.RegularExpressions;
 namespace AutoOrg.Server;
 
 internal sealed record PluginManifest(int SchemaVersion, int ContractVersion, string Id, string Version, string EntryAssembly,
-    string[]? Exports = null, string? EntryType = null, Dictionary<string, JsonElement>? Schemas = null);
+    string[] Exports, string? EntryType = null, Dictionary<string, JsonElement>? Schemas = null);
 
 internal static class PluginPackages
 {
@@ -28,7 +28,7 @@ internal static class PluginPackages
             .Where(path => !Path.GetFileName(path).StartsWith('.'))
             .Order(StringComparer.Ordinal)
             .Select(path => Read(path, Path.GetFileName(path), requested))
-            .Where(m => requested is null || m.Exports is null || m.Exports.Any(requested.Contains)).ToArray();
+            .Where(m => requested is null || m.Exports.Any(requested.Contains)).ToArray();
     }
 
     public static PluginManifest Install(string root, string archive, string sha256, string? expectedId = null, string? expectedVersion = null)
@@ -142,19 +142,18 @@ internal static class PluginPackages
         var manifest = JsonSerializer.Deserialize<PluginManifest>(File.ReadAllBytes(file), Json)
             ?? throw new InvalidDataException("Missing plugin manifest.");
         ValidateId(manifest.Id);
-        if (manifest.ContractVersion != 1 || manifest.SchemaVersion is not (1 or 2)
-            || (manifest.SchemaVersion == 1 && (manifest.Exports != null || manifest.EntryType != null || manifest.Schemas != null))
-            || (manifest.SchemaVersion == 2 && (manifest.Exports is not { Length: > 0 } exports
-                || manifest.Schemas?.Any(pair => !exports.Contains(pair.Key) || pair.Value.ValueKind != JsonValueKind.Object) == true
-                || exports.Distinct(StringComparer.OrdinalIgnoreCase).Count() != exports.Length
-                || exports.Any(e => e is null || !Regex.IsMatch(e,
-                    @"\A(messaging|memory|model|sandbox|actor|thread|file|inbox|reminder):[a-zA-Z0-9_.-]+\z"))
-                || (manifest.EntryType is null && exports.Any(e => !e.StartsWith("messaging:", StringComparison.Ordinal)))))
+        var exports = manifest.Exports;
+        if (manifest.ContractVersion != 1 || manifest.SchemaVersion != 2 || exports.Length == 0
+            || manifest.Schemas?.Any(pair => !exports.Contains(pair.Key) || pair.Value.ValueKind != JsonValueKind.Object) == true
+            || exports.Distinct(StringComparer.OrdinalIgnoreCase).Count() != exports.Length
+            || exports.Any(e => e is null || !Regex.IsMatch(e,
+                @"\A(messaging|memory|model|sandbox|actor|thread|file|inbox|reminder):[a-zA-Z0-9_.-]+\z"))
+            || (manifest.EntryType is null && exports.Any(e => !e.StartsWith("messaging:", StringComparison.Ordinal)))
             || (expectedId != null && manifest.Id != expectedId)
             || !Regex.IsMatch(manifest.Version, @"\A[0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z.-]+)?\z")
             || !SafeName(manifest.EntryAssembly) || !manifest.EntryAssembly.EndsWith(".dll", StringComparison.Ordinal))
             throw new InvalidDataException("Invalid or incompatible plugin manifest.");
-        if (requested != null && manifest.Exports != null && !manifest.Exports.Any(requested.Contains))
+        if (requested != null && !manifest.Exports.Any(requested.Contains))
             return manifest;
         var assembly = Path.Combine(path, manifest.EntryAssembly);
         RejectLink(assembly);

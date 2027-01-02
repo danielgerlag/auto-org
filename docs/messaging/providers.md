@@ -147,7 +147,7 @@ The ZIP contains `plugin.json` at its root. For an assembly named `Parcel`:
 ```
 
 Use 1 to 64 lowercase letters, digits, or hyphens for the ID. Start with a
-letter or digit. The server accepts manifest schemas 1 and 2 with contract 1.
+letter or digit. The server accepts manifest schema 2 with contract 1.
 Each plugin has a separate .NET load context but shares the host's `AutoOrg.Core`.
 
 Keep the portable publish output together: the entry DLL, its `.deps.json`,

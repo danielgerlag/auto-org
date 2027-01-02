@@ -17,15 +17,15 @@ public sealed class PluginPackageTests : IDisposable
     public void Dispose() => _temp.Delete(true);
 
     private string Package(string id = "sample", int contract = 1, string entry = "AutoOrg.Tests.dll",
-        bool deps = true, string? extra = null, string? export = null)
+        bool deps = true, string? extra = null, string? export = null, int schema = 2)
     {
         using (var zip = ZipFile.Open(Archive, ZipArchiveMode.Create))
         {
             using (var stream = zip.CreateEntry("plugin.json").Open())
                 JsonSerializer.Serialize(stream, new
                 {
-                    schemaVersion = export is null ? 1 : 2,
-                    exports = export is null ? null : new[] { export },
+                    schemaVersion = schema,
+                    exports = export is null ? new[] { "messaging:fixture", "messaging:mapping-test" } : new[] { export },
                     entryType = export is null ? null : typeof(CustomMemory).FullName,
                     contractVersion = contract, id, version = "1.0.0", entryAssembly = entry
                 });
@@ -71,6 +71,14 @@ public sealed class PluginPackageTests : IDisposable
         Assert.DoesNotContain("memory:sample_kv", ServerPlugins.Load(Root, config).Exports);
         Assert.Throws<OrgBindingsValidationException>(() => ServerPlugins.Load(Root, selected));
         Assert.Equal(1, PluginCommands.Run(["verify", "--all", "--plugin-dir", Root], writer, writer));
+    }
+
+    [Fact]
+    public void RejectsOldSchemaEvenWhenExportsArePresent()
+    {
+        var hash = Package(schema: 1);
+        Assert.Throws<InvalidDataException>(() => PluginPackages.Install(Root, Archive, hash));
+        Assert.Empty(Directory.EnumerateFileSystemEntries(Root));
     }
 
     [Fact]

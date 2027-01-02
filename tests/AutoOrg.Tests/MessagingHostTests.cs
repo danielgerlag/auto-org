@@ -306,7 +306,7 @@ public sealed class MessagingHostTests : IDisposable
         Assert.Throws<OrgBindingsValidationException>(() => ServerPlugins.Load(PathOf("missing")));
         Assert.Throws<OrgBindingsValidationException>(() => ServerPlugins.Load(root));
         File.WriteAllText(Path.Combine(plugin, "plugin.json"), """
-            {"schemaVersion":1,"contractVersion":1,"id":"fixture","version":"1.0.0","entryAssembly":"AutoOrg.Tests.dll"}
+            {"schemaVersion":2,"exports":["messaging:fixture","messaging:mapping-test"],"contractVersion":1,"id":"fixture","version":"1.0.0","entryAssembly":"AutoOrg.Tests.dll"}
             """);
         foreach (var file in new[] { "AutoOrg.Tests.dll", "AutoOrg.Tests.deps.json", "AutoOrg.Core.dll" })
             File.Copy(Path.Combine(AppContext.BaseDirectory, file), Path.Combine(plugin, file));
