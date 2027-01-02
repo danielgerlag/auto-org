@@ -383,6 +383,7 @@ class AutoOrgLangGraphEngine:
             role_task_handler=role_task_handler,
             checkpointer=checkpointer,
         )
+        self._closing = False
         self._closed = False
         self._close_lock = threading.Lock()
         self.messaging = MessagingHost(self) if self.bindings.messaging.connections else None
@@ -401,6 +402,8 @@ class AutoOrgLangGraphEngine:
 
     def start_reminder_scheduler(self) -> None:
         with self._reminder_sched_lock:
+            if self._closing:
+                return
             if self.reminder_dispatcher is None:
                 self.reminder_dispatcher = ReminderScheduler(
                     self.reminders, self._dispatch_reminder_tick, clock=self._clock
@@ -417,9 +420,16 @@ class AutoOrgLangGraphEngine:
 
     def close(self) -> None:
         with self._close_lock:
-            if self._closed:
+            if self._closing:
                 return
-            self._closed = True
+            self._closing = True
+        # Keep turn dependencies available while the scheduler drains in-flight work.
+        with self._reminder_sched_lock:
+            disp = self.reminder_dispatcher
+            self.reminder_dispatcher = None
+        if disp is not None:
+            disp.close()
+        self._closed = True
         if self.messaging is not None:
             try:
                 self.messaging.close()
@@ -428,11 +438,6 @@ class AutoOrgLangGraphEngine:
         self.internal_delivery.close()
         self._leases.close()
         self.timers.close()
-        with self._reminder_sched_lock:
-            disp = self.reminder_dispatcher
-            self.reminder_dispatcher = None
-        if disp is not None:
-            disp.close()
         if self._owns_reminder_store:
             try:
                 self.reminders.close()

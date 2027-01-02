@@ -220,3 +220,86 @@ org PyRestartRem version "1.0.0"
     assert started.wait(timeout=2.0)
     dsched.close()
     assert len(dispatched) == 3
+
+
+def test_sqlite_shutdown_after_claim(tmp_path, monkeypatch):
+    import threading
+    from autoorg_core.schedulers import SqliteReminderStore
+
+    root = Path(__file__).resolve().parents[3]
+    spec = tmp_path / "watch.aorg"
+    spec.write_text(SPEC)
+    output = tmp_path / "watch.orgir.json"
+    subprocess.run(["dotnet", "run", "--project", str(root / "src/core/AutoOrg.Cli"),
+                    "--", "build", str(spec), "-o", str(output)], check=True)
+    bundle = json.loads(output.read_text())
+    now = 1000.0
+
+    def clock():
+        return now
+
+    for clean in (True, False):
+        config = tmp_path / f"{clean}.toml"
+        config.write_text(f'[actors]\nbackend = "sqlite"\npath = "{clean}.db"\n')
+        held = []
+        with monkeypatch.context() as patch:
+            if clean:
+                claimed = threading.Event()
+                stopping = threading.Event()
+                original = SqliteReminderStore.claim_due
+
+                def barrier(store):
+                    due = original(store)
+                    if due:
+                        held.extend(due)
+                        claimed.set()
+                        stopping.wait(10)
+                    return due
+
+                patch.setattr(SqliteReminderStore, "claim_due", barrier)
+            else:
+                patch.setattr(AutoOrgLangGraphEngine, "start_reminder_scheduler", lambda self: None)
+            with AutoOrgLangGraphEngine(bundle, config, clock=clock) as first:
+                if clean:
+                    scheduler = first.reminder_dispatcher
+                    unsubscribe = scheduler._unsub
+
+                    def on_stop():
+                        unsubscribe()
+                        stopping.set()
+
+                    patch.setattr(scheduler, "_unsub", on_stop)
+                first.submit_external("W1", "Gateway", "Watch", "Open", {"tid": "W1"}, "open")
+                now += 1
+                if clean:
+                    scheduler.signal_wakeup()
+                    assert claimed.wait(10)
+                else:
+                    # Simulate a worker disappearing with its lease, without dispatch.
+                    held.extend(first.reminders.claim_due())
+        tick, = held
+        with monkeypatch.context() as patch:
+            patch.setattr(AutoOrgLangGraphEngine, "start_reminder_scheduler", lambda self: None)
+            with AutoOrgLangGraphEngine(bundle, config, clock=clock) as second:
+                store = second.reminders
+                if not clean:
+                    now += 59.999
+                    assert second.poll_due_reminders() == 0
+                    now = tick.claimed_at + 60
+                seen = []
+                dispatch = second._dispatch_reminder_tick
+
+                def record(retry):
+                    seen.append((retry.schedule_id, retry.tick_seq))
+                    dispatch(retry)
+
+                patch.setattr(second, "_dispatch_reminder_tick", record)
+                assert second.poll_due_reminders() == 1
+                assert seen == [(tick.schedule_id, tick.tick_seq)]
+                now += 120
+                assert second.poll_due_reminders() == 0
+                assert second.actor_states["Watch"]["W1"].fields["reminder_hits"] == 1
+                store.schedule("Watch", "W1", tick.reminder_name, "new", 10)
+                store.complete(tick)
+                store.release_undispatched(tick)
+                assert store.peek_next_due() == now + 10
