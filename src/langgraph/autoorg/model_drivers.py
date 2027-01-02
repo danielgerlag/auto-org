@@ -191,7 +191,7 @@ class ModelDrivers:
         driver = self._drivers.get(provider)
         if driver is None:
             raise OrgBindingsValidationError(
-                f"No model driver is registered for provider '{provider}'{used_by}. "
+                f"LangGraph: No model driver is registered for provider '{provider}'{used_by}. "
                 f"Registered: {', '.join(sorted(self._drivers))}. "
                 "Call autoorg.register_model_driver(name, factory) before creating the engine."
             )

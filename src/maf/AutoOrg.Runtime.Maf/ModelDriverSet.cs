@@ -23,7 +23,7 @@ internal sealed class ModelDriverSet(IReadOnlyList<IOrgModelDriver> drivers)
         => string.IsNullOrWhiteSpace(provider) ? "foundry" : provider;
 
     private static string MissingDriverMessage(string what) =>
-        $"No model driver is registered for {what}. " +
+        $"MAF: No model driver is registered for {what}. " +
         "Reference the provider package and call its Register() before starting the host " +
         "(FoundryModelDriver.Register(), BedrockModelDriver.Register(), OpenRouterModelDriver.Register(), VertexModelDriver.Register(), or GitHubCopilotModelDriver.Register()).";
 
