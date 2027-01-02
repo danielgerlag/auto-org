@@ -156,13 +156,26 @@ class OutboxDispatcher:
             "org.tool": f"{tool_name}.{op_name}",
             "org.idempotency_key": idempotency_key,
         }):
-            args = coerce_tool_args(version.kernel.tools, tool_name, op_name, deepcopy(effect["args"]))
-            result, cost = self._budget.invoke_tool(self._tools[tool_name], tool_name, op_name, {
-                "correlation_id": corr_id,
-                "caller_principal": actor_name,
-                "idempotency_key": idempotency_key,
-                "caller_key": key if version.actors[actor_name].get("keyBy") else None,
-            }, args)
+            sent = False
+
+            def dispatch(op, ctx, arguments):
+                nonlocal sent
+                sent = True
+                return adapter(op, ctx, arguments)
+
+            try:
+                adapter = self._tools[tool_name]
+                args = coerce_tool_args(version.kernel.tools, tool_name, op_name, deepcopy(effect["args"]))
+                result, cost = self._budget.invoke_tool(dispatch, tool_name, op_name, {
+                    "correlation_id": corr_id,
+                    "caller_principal": actor_name,
+                    "idempotency_key": idempotency_key,
+                    "caller_key": key if version.actors[actor_name].get("keyBy") else None,
+                }, args)
+            except Exception as exc:
+                # Budget admission and argument preparation can fail before the adapter runs.
+                exc._autoorg_unsent_key = None if sent else idempotency_key
+                raise
             self._record_flight(corr_id, f"Tool:{tool_name}.{op_name}", "OUTBOX_IRREVERSIBLE_CALL",
                                 f"idem={idempotency_key} => {result}", latency_ms=elapsed_ms(started), cost_usd=cost)
 

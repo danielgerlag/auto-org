@@ -783,7 +783,7 @@ class AutoOrgLangGraphEngine:
         """Stops retrying a batch and parks it as dead, so it can be requeued or discarded."""
         def change(actor: str, key: str, batch: dict[str, Any], owner: str) -> BatchChange:
             stopped = self.actor_store.record_batch_failure(actor, key, batch_id, BatchFailure(
-                f"Stopped by an operator. Last error: {batch.get('last_error')}", self._utc_now(), None), owner=owner)
+                f"Stopped by an operator. Last error: {batch.get('last_error')}", self._utc_now(), None, not_sent=True), owner=owner)
             if stopped is None:
                 return BatchChange.DELIVERING
             self._batches.record_stopped(actor, key, stopped)

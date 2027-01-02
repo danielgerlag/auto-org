@@ -16,7 +16,7 @@ _WARNING_INTERVAL = 12
 _MAX_ERROR_LENGTH = 1024
 
 FAILURE_FIELDS = ("attempts", "limited_attempts", "last_error", "first_failed_at_utc", "next_attempt_at_utc",
-                  "failed_effect")
+                  "failed_effect", "never_sent")
 
 
 class FailureKind(Enum):
@@ -74,6 +74,7 @@ class BatchFailure:
     limited: bool = False
     effect: int = 0
     """The index of the effect that failed, counting the replays after the effects."""
+    not_sent: bool = False
 
 
 @dataclass(frozen=True)
@@ -147,6 +148,15 @@ def is_failed(batch: dict[str, Any], dead: bool) -> bool:
 
 
 def apply_failure(batch: dict[str, Any], failure: BatchFailure) -> None:
+    # Match ActorDeliveryBatch.Failed. Replaying an earlier effect after a lost
+    # checkpoint cannot change dispatch knowledge about the later failure.
+    current = failed_effect(batch)
+    if failure.effect >= current:
+        fresh = failure.effect > current or not batch.get("first_failed_at_utc")
+        if failure.not_sent and (fresh or batch.get("never_sent")):
+            batch["never_sent"] = True
+        else:
+            batch.pop("never_sent", None)
     batch["attempts"] = int(batch.get("attempts", 0)) + 1
     if failure.limited:
         batch["limited_attempts"] = int(batch.get("limited_attempts", 0)) + 1
@@ -163,7 +173,7 @@ def apply_failure(batch: dict[str, Any], failure: BatchFailure) -> None:
 
 def clear_failure(batch: dict[str, Any], keep_first: bool = False) -> None:
     for name in FAILURE_FIELDS:
-        if not (keep_first and name in ("first_failed_at_utc", "failed_effect")):
+        if not (keep_first and name in ("first_failed_at_utc", "failed_effect", "never_sent")):
             batch.pop(name, None)
 
 

@@ -951,3 +951,48 @@ def test_table_threads_continue_long_documents_in_the_properties_dotnet_uses():
     # A shorter document leaves nothing of the longer one behind.
     store.save("Agent", "k", [])
     assert store.load("Agent", "k") == [] and "SessionJson__1" not in store._table.entity
+
+
+def test_dotnet_unsent_flag_does_not_follow_a_second_tool_across_handoff():
+    from autoorg_core.actor_store import PersistedActorEntry
+    from autoorg_core.outbox_retry import advance, apply_failure
+
+    now = datetime.now(timezone.utc)
+    batch = batch_for()
+    batch["effects"] = [
+        dict(kind="invoke_tool", tool_name="Pay", op_name="send", args={}, effect_id=k, idempotency_key=k)
+        for k in ("first", "second")
+    ]
+    batch.update(never_sent=True, first_failed_at_utc=format_utc(now), attempts=1)
+    state = ActorInstanceState({}, effect_ledger={"once:Pay.send"})
+    original = serialize_actor_entry(PersistedActorEntry("Worker", "key", state, [batch]))
+    entry = _deserialize_entry(original)
+    pending = entry.pending_batches[0]
+    advance(pending, 1)
+    apply_failure(pending, BatchFailure("timeout after dispatch", now, None, effect=1))
+    wire = serialize_actor_entry(entry)
+    assert wire["state"] == original["state"]
+    dead = wire["pending_batches"][0]
+    assert dead["dead"] and dead["delivered_through"] == 1
+    assert dead["effects"] == batch["effects"]
+    assert "never_sent" not in dead  # ActorDeliveryBatch.FailedCall must expose the second call.
+
+
+def test_dispatch_certainty_after_lost_checkpoint_and_requeue():
+    from autoorg_core.outbox_retry import advance, apply_failure, clear_failure
+
+    now = datetime.now(timezone.utc)
+    batch = {}
+    unsent = BatchFailure("before dispatch", now, now, effect=2, not_sent=True)
+    apply_failure(batch, unsent)
+    apply_failure(batch, BatchFailure("earlier replay", now, now, effect=1))
+    advance(batch, 2)
+    clear_failure(batch, keep_first=True)
+    assert batch["never_sent"] and batch["first_failed_at_utc"] == format_utc(now)
+    apply_failure(batch, BatchFailure("lost response", now, now, effect=2))
+    apply_failure(batch, unsent)
+    assert "never_sent" not in batch
+    apply_failure(batch, BatchFailure("new effect", now, now, effect=3, not_sent=True))
+    assert batch["never_sent"]
+    clear_failure(batch)
+    assert "never_sent" not in batch

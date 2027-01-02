@@ -572,3 +572,15 @@ def test_settings(tmp_path):
         path.write_text(f"[delivery]\n{bad}\n")
         with pytest.raises(ValueError, match=bad.split(" ")[0]):
             load_bindings(path)
+
+
+def test_dispatch_flag_tracks_the_adapter_boundary(desk, monkeypatch):
+    from autoorg.delivery import outbox_dispatcher
+
+    with monkeypatch.context() as patch:
+        patch.setattr(outbox_dispatcher, "coerce_tool_args", lambda *args: _raise(TimeoutError("preparation")))
+        desk.pay()
+    assert not desk.calls and desk.batch["never_sent"]
+    desk.answer = lambda: _raise(TimeoutError("response lost"))
+    desk.run_until(5)
+    assert desk.calls and "never_sent" not in desk.batch
