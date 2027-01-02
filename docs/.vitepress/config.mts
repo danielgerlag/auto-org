@@ -289,6 +289,11 @@ export default defineConfig({
               { text: 'Hosting, Orleans & Mission Control', link: '/sdk/dotnet-hosting' },
               { text: 'Sandboxes & Custom Plugins', link: '/sdk/dotnet-extensibility' },
               { text: 'Server Plugin SDK', link: '/sdk/server-plugins' },
+              { text: 'Plugin Testing and Compatibility', link: '/sdk/plugin-testing' },
+              { text: 'Storage Capabilities', link: '/sdk/storage-plugins' },
+              { text: 'Model Connections', link: '/sdk/plugin-model-auth' },
+              { text: 'Plugin Lockfiles', link: '/sdk/plugin-lockfiles' },
+              { text: 'Testing & Compatibility', link: '/sdk/plugin-testing' },
               {
                 text: 'API Reference',
                 collapsed: true,

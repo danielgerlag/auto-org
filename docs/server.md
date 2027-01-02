@@ -196,6 +196,30 @@ installation to check for missing dependencies and cycles before startup.
 
 See [plugin troubleshooting](#troubleshoot-a-server-plugin) if installation, verification or startup fails.
 
+### Check a deployment before startup
+
+Use the same server build, plugin directory and environment variables as the target deployment.
+For a reproducible plugin directory, [restore a reviewed lockfile](/sdk/plugin-lockfiles) first.
+
+```bash
+aorg-server plugin inspect local
+aorg-server plugin dependencies
+aorg-server plugin verify --bindings aorg.prod.toml
+aorg-server plugin doctor
+```
+
+- `inspect <id>` prints the manifest as JSON. `dependencies` prints the catalog in load order, with each dependency and its owner. Both read metadata without running plugin code.
+- `verify --bindings` resolves providers from one bindings file. It lists required exports, built-in fallbacks, optional capabilities, default memory and transitive dependencies. For example, `memory:foundry_embeddings` also selects `model:foundry`. An explicit `ingress.inbox = "on"` requires the configured actor backend's inbox. Missing requirements fail together. The command runs registration for the selected packages. It does not validate a spec, open stores or test credentials.
+- `doctor` checks the entire catalog, runs registration and reports registration times. Like `verify`, it executes trusted code and exits without starting lifecycle resources. Run it on the deployment host to catch packaging or compatibility failures.
+
+### Monitor server plugins
+
+In Mission Control, open **Cluster** to see the local server's packages, versions, sources, declared exports and dependencies. Discovery includes this report for callers with admin write access on UI-enabled API, appliance and control hosts. Hosted and desktop profiles omit it. An inactive package is present in the catalog but was not selected. Startup time sums the package's lifecycle start calls. Registration time includes loading the assembly and checking its registered exports.
+
+A plugin can implement `IPluginHealth` on a registered lifecycle resource. Return a cached `PluginHealth` value without doing I/O. Mission Control shows the worst reported status, treats a throwing probe as unhealthy and displays **Unreported** when no status is known. This signal does not gate readiness.
+
+Subscribe to the `AutoOrg.Server.Plugins` .NET meter for `autoorg.plugin.duration` (milliseconds for registration and startup) and `autoorg.plugin.failures` (count). Use the `plugin` and `phase` tags to locate problems. The report excludes settings, paths and exception text.
+
 ### Building a minimal server
 
 Provider projects are build inputs for the bundled ZIPs. The server loads their
@@ -207,8 +231,9 @@ To omit every embedded plugin, run
 `dotnet publish src/maf/AutoOrg.Server -p:BundleServerPlugins=false -o out/minimal`.
 A basic actor-only appliance can run with in-memory state. Install the required
 packages in the host plugin directory for additional capabilities. The default hosted allowlist
-uses OpenRouter and GitHub Copilot. The hosted profile also
-requires PostgreSQL. Keep those packages available when customizing the bundle.
+uses OpenRouter and GitHub Copilot. The hosted profile uses PostgreSQL by default. An administrator can
+select another [hosted storage provider](/sdk/storage-plugins) with
+`AORG_HOSTED_STORAGE`. Keep the selected packages available when customizing the bundle.
 
 ### Optional packages
 
@@ -262,7 +287,7 @@ incarnation and memory name. If configured, the absolute `AORG_HOSTED_MEMORY_ROO
 supplies a separate path below that root for each store. Use providers that
 honor these identifiers and support your replica topology. Tenants cannot pass
 paths, connection strings or scope overrides. Unspecified stores keep their
-host-managed PostgreSQL defaults. Hosted broker connections, sandbox settings
+host-managed storage defaults. Hosted broker connections, sandbox settings
 and infrastructure bindings remain unavailable to tenants.
 
 ### Pull from GHCR or your own registry
@@ -374,6 +399,8 @@ support metered chat without built-in tools. Hosted forms are filtered by
 Control-plane packages implement `IAutoOrgPlugin` and call
 `ServerProviders.RegisterStorage` with an `IControlPlaneStorage` implementation.
 The store and hosted contracts live in `AutoOrg.Plugin.Abstractions`.
+Implement `IStorageCapabilities` to advertise [registry, task, ledger and hosted
+storage operations](/sdk/storage-plugins).
 Storage and sandbox packages can implement `IRuntimePlugin` from `AutoOrg.Runtime`.
 Repeat `--export kind:name` for every registration. Supported kinds are
 `memory`, `model`, `sandbox`, `actor`, `inbox`, `reminder`, `thread`, `file`, `storage`

@@ -24,6 +24,10 @@ aorg-server --mode api \
   --port 8080 --admin-port 8081 --ui
 ```
 
+A [storage plugin](/sdk/storage-plugins) that declares `SharedRegistry` can
+supply the registry through the host actor binding or an explicit pair of
+`--registry-provider` and `--registry-connection` options.
+
 ## Control-plane & data-plane endpoints
 
 | Endpoint | Plane (with `--admin-port`) | Description |
