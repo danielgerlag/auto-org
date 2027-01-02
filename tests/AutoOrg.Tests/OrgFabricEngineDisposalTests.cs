@@ -173,6 +173,42 @@ public sealed class OrgFabricEngineDisposalTests
         Assert.Single(engine.FlightLog, e => e.CorrelationId == "K" && e.EventKind == "EXTERNAL_IN");
     }
 
+    [Fact]
+    public async Task ScheduledSubmission_ShutdownDuringInputRecordingDoesNotRejectAnAdmittedTurn()
+    {
+        const string source = """
+            org Disposal
+              extern wait(n: Int) -> Int
+              actor Worker[id: Id] {
+                state { last: Int = 0 }
+                on reminder nudge {
+                  let result = extern wait(1)
+                  last = result
+                }
+              }
+            """;
+        var externs = new BlockingExtern();
+        var gate = externs.Gates[1] = new Gate(1);
+        await using var engine = Engine(externs, source);
+        await engine.ReminderDispatcher!.DisposeAsync();
+        Task? stopping = null;
+        engine.OnSignal += signal =>
+        {
+            if (signal.CorrelationId == "K" && signal.Type == "node_status")
+                stopping ??= engine.DisposeAsync().AsTask();
+        };
+        var dispatch = typeof(OrgFabricEngine).GetMethod("DispatchReminderTickAsync", BindingFlags.Instance | BindingFlags.NonPublic)!;
+        var turn = Assert.IsAssignableFrom<Task>(dispatch.Invoke(engine,
+            [new DueReminderTick("Worker", "K", "nudge", "K", 1), CancellationToken.None]));
+        await gate.Entered.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.NotNull(stopping);
+        Assert.False(stopping.IsCompleted);
+        gate.Release.TrySetResult();
+        await Task.WhenAll(turn, stopping).WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.Equal(1, engine.GetActorState("Worker", "K")!["last"]);
+        Assert.Single(engine.FlightLog, e => e.CorrelationId == "K" && e.EventKind == "EXTERNAL_IN");
+    }
+
     [Theory]
     [InlineData(false)]
     [InlineData(true)]

@@ -1057,11 +1057,20 @@ public sealed class OrgFabricEngine : IOrgIngressEngine, IOutboxStatsSource, IAs
     private Task SubmitScheduledAsync(string correlationId, string sender, string target, string msgType,
         Dictionary<string, object?> payload, string envelopeId, CancellationToken ct)
     {
-        ValidateSubmission(correlationId, msgType, payload, allowClosing: true);
-        var context = _enclosing.Begin();
-        var env = new OrgEnvelope(envelopeId, correlationId, sender, target, msgType, payload, context.InboxRoot ?? envelopeId);
-        RecordExternalInput(env);
-        return TrackDeliveryAsync(token => RouteAsync(env, context, token), ct, allowClosing: true);
+        var delivery = EnterDelivery(ct, allowClosing: true);
+        try
+        {
+            ValidateSubmission(correlationId, msgType, payload, allowClosing: true);
+            var context = _enclosing.Begin();
+            var env = new OrgEnvelope(envelopeId, correlationId, sender, target, msgType, payload, context.InboxRoot ?? envelopeId);
+            RecordExternalInput(env);
+            return RunTrackedAsync(delivery, token => RouteAsync(env, context, token));
+        }
+        catch
+        {
+            delivery.Dispose();
+            throw;
+        }
     }
 
     /// <summary>
