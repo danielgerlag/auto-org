@@ -1,3 +1,6 @@
+import json
+import subprocess
+import sys
 from copy import deepcopy
 from pathlib import Path
 import tempfile
@@ -57,13 +60,78 @@ class RecoveryTests(unittest.TestCase):
                 with patch.object(comparison.subprocess, "run", fake_cli):
                     return comparison.workflows(42, 2, root, report)
 
-            self.assertFalse(run("Agree: 2 workflows (1 ms/workflow).", 0))
+            data = dict(schema="aorg.compare.v1", seed=42, status="agreement", completed=2, coverage={})
+            self.assertFalse(run(json.dumps(data), 0))
             self.assertEqual(report["status"], "incomplete")
-            self.assertTrue(run('Agree: 2 workflows (1 ms/workflow).\nCoverage: {"Actor":2}', 0))
+            data["coverage"] = {"Actor": 2}
+            self.assertTrue(run(json.dumps(data), 0))
             source = root / "fixture"
             (source / "reduced").mkdir(parents=True)
             (source / "reduced/inputs.json").write_text("{}")
-            self.assertFalse(run(f"Difference in case 1, step 1, keys: left a, right b.\nSaved: {source}", 1))
+            data.update(status="mismatch", case=1, replayArgs=["certify", "--compare", "--case", "1"],
+                        originalPath=str(source), difference={"field": "keys"}, coverage={"Actor": 1})
+            self.assertFalse(run(json.dumps(data), 1))
             self.assertEqual(report["status"], "mismatch")
+            self.assertEqual(report["workflows"], {"Actor": 1})
+            self.assertIn("-- certify --compare", report["replay"])
             self.assertIn("--case 1", report["replay"])
             self.assertTrue((root / "mismatch/reduced/inputs.json").exists())
+
+
+class CompareJsonTests(unittest.TestCase):
+    def invoke(self, args, code):
+        proc = subprocess.run(["dotnet", "run", "--no-build", "--project", "src/core/AutoOrg.Cli", "--",
+                               *args, "--json"], text=True, capture_output=True, timeout=120)
+        self.assertEqual(proc.returncode, code, (proc.stdout, proc.stderr))
+        data = json.loads(proc.stdout)
+        self.assertFalse(data["certified"])
+        return data
+
+    def test_limits_and_usage(self):
+        base = ["certify", "--compare", "--builtin", "dotnet", "--builtin", "dotnet", "--seed", "42"]
+        for flag, n in [("--count", 2), ("--case", 0), ("--seconds", 1)]:
+            with self.subTest(flag=flag):
+                data = self.invoke(base + [flag, str(n)], 0)
+                self.assertEqual(data["status"], "agreement")
+                self.assertEqual(len(data["runtimes"]), 2)
+                self.assertEqual(data["requested"], n)
+                self.assertGreater(data["completed"], 0)
+                self.assertEqual(data["completed"], sum(data["coverage"].values()))
+        self.assertEqual(self.invoke(base + ["--count", "0"], 2)["kind"], "usage_error")
+
+    def test_adapter_failures_and_replay(self):
+        base = ["certify", "--compare", "--builtin", "dotnet", "--seed", "42", "--case", "0", "--adapter"]
+        peer = "python scripts/test_compare_runtime.py "
+        for fault in ("malformed", "timeout"):
+            options = ["--timeout-ms", "100"] if fault == "timeout" else []
+            data = self.invoke(base + [peer + fault, *options], 1)
+            self.assertEqual((data["status"], data["completed"]), ("incomplete", 0))
+            self.assertTrue(data["error"])
+        data = self.invoke(base + [peer + "mutate"], 1)
+        self.assertEqual(data["status"], "mismatch", data)
+        self.assertIn("callerPrincipal", data["difference"]["field"])
+        for key in ("originalPath", "reducedPath"):
+            self.assertTrue((Path(data[key]) / "inputs.json").is_file())
+        self.assertEqual(data["difference"], self.invoke(data["replayArgs"], 1)["difference"])
+
+
+if __name__ == "__main__":
+    # A real LangGraph peer that returns one controlled evidence defect.
+    from autoorg.engine import AutoOrgLangGraphEngine
+    from autoorg_core.tck_adapter import handle_tck_request
+    for line in sys.stdin:
+        request = json.loads(line)
+        if sys.argv[1] == "timeout":
+            import time
+            time.sleep(10)
+        result = handle_tck_request(request["op"], request["params"], runtime_name="autoorg-langgraph/python",
+                                    engine_factory=AutoOrgLangGraphEngine)
+        if request["op"] == "run_scenario":
+            if sys.argv[1] == "malformed":
+                result = {"steps": []}
+            else:
+                for step in result["steps"]:
+                    for row in step["observations"]:
+                        if row["kind"] == "tool":
+                            row["callerPrincipal"] = "changed"
+        print(json.dumps(dict(id=request["id"], ok=True, result=result)), flush=True)
