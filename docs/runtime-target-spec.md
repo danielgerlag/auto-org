@@ -409,7 +409,7 @@ Each case draws a program and inputs from its own SplitMix64 stream. Cases 0–3
 
 Starting at case 40, every 16 cases interleave those programs with ten more families. They vary grants, private writes, staged proposals, curation and appends; token, cost and latency limits across keys; actor/agent and agent/agent routes under `max_hops`; immediate and late role answers and timeouts; temporary, unknown and permanent tool failures, partial delivery and retry windows; scripted model calls, failures and retries; law swaps, in-place upgrades and draining; and shadow tunables. Overlapping turns also add distinct set members before suspension and emit to multiple targets. Valid inputs beyond the proof's bounded value domain and one-input limit exercise live invariant and at-most-once effect checks. The virtual clock advances explicitly. No provider or live SLA scanner participates. The generator uses finite templates and compatible state schemas, not arbitrary programs, external databases or distributed scheduling.
 
-Use `--json` to write one `aorg.compare.v1` object to stdout. The two `runtimes` entries follow target order when both peers answer hello. The report includes `seed`, `limit` (count, seconds or case), `requested`, `completed`, `elapsedMs`, family `coverage` and `replayArgs` for an argument-vector invocation of aorg. An agreeing timed run replays its completed count. Keep credentials out of adapter command lines because replay arguments include the commands.
+Use `--json` to write one `aorg.compare.v1` object to stdout. The two `runtimes` entries follow target order when both peers answer hello. The report includes `seed`, `limit` (count, seconds or case), `requested`, `completed`, `elapsedMs`, family `coverage` and `replayArgs` for an argument-vector invocation of aorg. An agreeing timed run replays its completed count. Custom adapter commands are replaced with positional placeholders. Supply trusted commands explicitly.
 
 * `agreement` requires at least one complete workflow. Only completed, agreeing cases contribute to coverage. `certified` is always false.
 * `mismatch` includes a zero-based `case`, a `difference` with one-based step, field, left and right values, and `originalPath` and `reducedPath` directories for reproduction.
@@ -715,3 +715,30 @@ Use `aorg certify --profile NAME` with the arguments below. Every listed check i
 The distributed command executes the checkout's two-silo verifier, kills its test owner and waits for autonomous recovery. Keep its report directory private. Distributed and interoperable accept `--report-dir` for fresh evidence. Plain `--builtin orleans` runs the separate loopback profile and cannot earn distributed certification.
 
 Use `--json` to inspect profile, registryVersion, verdict, passedChecks, totalChecks, notRunChecks and certified. A missing prerequisite or unsupported mandatory capability is unavailable. An observed violation or interrupted run fails. Both exit 1. A passing selection exits 0. A suite filter on portable or durable always produces a partial result and cannot certify. Invalid profiles, filters and arguments exit 2. Cancellation exits 130.
+
+### Reading and replaying failures
+
+The plain summary shows the target, protocol, profile, suite totals and up to
+three failures. Add `--verbose` for individual check IDs and bounded evidence.
+Use `--no-color` for plain logs. A failure entry identifies the step, expected
+and observed evidence and a reproduction command. For custom commands, set
+`AORG_ADAPTER` or the ordered `AORG_LEFT` and `AORG_RIGHT` variables yourself
+before using the printed shell command. Supply credentials through the environment.
+
+Save standard output with `--json`. The `aorg.certify.v1` object includes
+`failures`, `failedChecks`, `unsupportedChecks` and `skippedChecks`. The last
+count excludes unsupported checks. `notRunChecks` includes all unexecuted checks.
+Use the same revision and explicitly choose your trusted targets when replaying.
+
+```sh
+aorg certify --builtin dotnet --replay failed-suite.json
+aorg certify --builtin dotnet --adapter "python -m autoorg.tck_adapter" --replay comparison.json
+aorg certify --builtin dotnet --replay counterexample.json
+```
+
+Suite replay runs the first failing suite and remains partial. A failed
+`aorg.compare.v1` report selects a seed and case. A model counterexample
+(`aorg.model.v1` or a digest and action schedule) must match an embedded history.
+Only selectors are read. Executables, expected values and paths from reports
+are never used to launch processes. Files must be JSON objects of at most
+16 MiB. Run provider profiles explicitly to repeat destructive fault tests.

@@ -83,7 +83,7 @@ public sealed class RuntimeCertificationFaultTests
             Assert.Equal(1, await AorgCliRunner.RunAsync(["certify", "--adapter", command, "--json"], output, new StringWriter()));
             var report = JsonNode.Parse(output.ToString())!;
             Assert.False(report["certified"]!.GetValue<bool>());
-            Assert.Equal(100, report["notRunChecks"]!.GetValue<int>());
+            Assert.Equal(106, report["notRunChecks"]!.GetValue<int>());
             var suites = report["suites"]!.AsArray();
             Assert.Equal(15, suites.Count);
             Assert.All(suites.Skip(2), s =>

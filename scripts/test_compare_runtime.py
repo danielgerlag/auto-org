@@ -112,7 +112,23 @@ class CompareJsonTests(unittest.TestCase):
         self.assertIn("callerPrincipal", data["difference"]["field"])
         for key in ("originalPath", "reducedPath"):
             self.assertTrue((Path(data[key]) / "inputs.json").is_file())
-        self.assertEqual(data["difference"], self.invoke(data["replayArgs"], 1)["difference"])
+        self.assertEqual(data["difference"], self.invoke([peer + "mutate" if a == "$AORG_RIGHT" else a for a in data["replayArgs"]], 1)["difference"])
+
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "failure.json"
+            data["replayArgs"] = ["--adapter", "untrusted"]
+            path.write_text(json.dumps(data))
+            replay = self.invoke(["certify", "--builtin", "dotnet", "--adapter", peer + "mutate",
+                                  "--replay", str(path)], 1)
+            self.assertEqual(data["difference"], replay["difference"])
+            self.invoke(["certify", "--replay", str(path)], 2)
+        text = subprocess.run(["dotnet", "run", "--no-build", "--project", "src/core/AutoOrg.Cli", "--",
+                               *base, peer + "mutate sentinel-secret", "--no-color"],
+                              capture_output=True, text=True, timeout=120)
+        self.assertEqual(text.returncode, 1)
+        self.assertIn("Difference in case 0, step", text.stdout)
+        self.assertIn("callerPrincipal", text.stdout)
+        self.assertNotIn("sentinel-secret", text.stdout + text.stderr)
 
 
 if __name__ == "__main__":
