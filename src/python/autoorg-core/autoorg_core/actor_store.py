@@ -156,6 +156,8 @@ def _normalize_batch(batch: dict[str, Any]) -> dict[str, Any]:
         out.pop("attempts", None)
     if out.get("last_error") is None:
         out.pop("last_error", None)
+    if out.get("never_sent") is not True:
+        out.pop("never_sent", None)
     if not out.get("dead", False):
         out.pop("dead", None)
     if out.get("limited_attempts", 0) == 0:

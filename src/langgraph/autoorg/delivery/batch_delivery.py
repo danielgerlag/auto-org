@@ -261,9 +261,15 @@ class BatchDelivery:
         if batch is None:
             return
         now = self._now()
+        index = failed_index or 0
+        effect = batch["effects"][index] if index < len(batch["effects"]) else {}
+        not_sent = isinstance(exc, OutboxRetryWindowError) or (
+            effect.get("kind") == "invoke_tool"
+            and getattr(exc, "_autoorg_unsent_key", None) == effect["idempotency_key"]
+        )
         failed = self._leases.record_failure(lease.actor, lease.key, lease.batch_id, BatchFailure(
             str(exc) or type(exc).__name__, now, self._retry_policy().next_attempt(kind, batch, now),
-            limited=kind is FailureKind.LIMITED, effect=failed_index or 0), expected=lease)
+            limited=kind is FailureKind.LIMITED, effect=index, not_sent=not_sent), expected=lease)
         if failed is None:
             return
         self._report(lease.actor, lease.key, failed, summarize_error(exc), kind is FailureKind.PERMANENT)
