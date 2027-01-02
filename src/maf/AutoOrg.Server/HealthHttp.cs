@@ -38,7 +38,7 @@ internal static class HealthHttp
             ok = true,
             mode = "api",
             cluster = options.ClusterMode,
-            registry = registry.BackendDescription,
+            registry = registry.BackendDescription.Split(' ', 2)[0],
             mountedOrgs = mounts.All.Count,
             podIp = options.PodIp,
             podName = options.PodName,

@@ -52,13 +52,14 @@ test('visualizer uses bootstrap and the singular memory and respond endpoints', 
 test('embedded appliance uses bootstrap for state but REST for deferred role tasks and curation', async t => {
     host(t, 'appliance', ['bootstrap', 'roleTasks', 'memories', 'state'], {
         'GET /api/bootstrap': { actorStates: { Buyer: {} }, pendingRoleTasks: [] },
-        'GET /v1/role-tasks/pending': { mode: 'deferred', pending: [{ taskId: 'deferred' }] },
+        'GET /v1/role-tasks/pending': { mode: 'deferred', total: 2, pending: [{ taskId: 'deferred' }] },
+        'GET /v1/role-tasks/pending?limit=500&offset=1': { pending: [{ taskId: 'second' }] },
         'POST /v1/memories/Notes/curate': { promoted: 1 },
     });
     const api = await connect();
     const data = await api.snapshot('local');
     assert.deepEqual(data.actorStates, { Buyer: {} });
-    assert.deepEqual(data.pendingRoleTasks, [{ taskId: 'deferred' }]);
+    assert.deepEqual(data.pendingRoleTasks, [{ taskId: 'deferred' }, { taskId: 'second' }]);
     assert.equal((await api.curate('local', 'Notes', 0, 'promote', { proposedBy: 'A', entry: 'note' })).promoted, 1);
 });
 

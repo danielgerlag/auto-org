@@ -7,15 +7,37 @@ namespace AutoOrg.Core;
 /// <summary>Lexical token. <see cref="Col"/> is 1-based; <see cref="EndLine"/>/<see cref="EndCol"/> point just past the token.</summary>
 public sealed record Token(string Kind, string Text, int Line, int Col = 1, int EndLine = 0, int EndCol = 0);
 
+public sealed class AorgNestingException(string message) : FormatException(message);
+
 public sealed partial class AorgParser
 {
     private readonly List<Token> _tokens;
     private readonly string? _baseDirectory;
     private bool _selfContained;
+    private bool _syntaxOnly;
     private readonly string? _rootDirectory;
     private readonly HashSet<string> _importStack;
     private readonly string? _sourceFile;
     private int _pos;
+    private int _syntaxDepth;
+    private int _branchDepth;
+    private const int MaxBranchDepth = 24;
+    private static int ExpressionDepthBudget(int branches) => 52 - 2 * branches;
+
+    private T Nested<T>(Func<T> parse)
+    {
+        if (++_syntaxDepth > 200)
+            throw new AorgNestingException($"Line {Peek().Line}: Syntax nesting exceeds 200 levels.");
+        try { return parse(); }
+        finally { _syntaxDepth--; }
+    }
+
+    private void EnterBranch()
+    {
+        // Each if adds both an object and a branch array to the serialized IR.
+        if (++_branchDepth > MaxBranchDepth)
+            throw new AorgNestingException($"Line {Peek().Line}: Actor branch nesting exceeds {MaxBranchDepth} levels.");
+    }
 
     private AorgParser(List<Token> tokens, string? baseDirectory, string? rootDirectory = null, HashSet<string>? importStack = null, string? sourceFile = null)
     {
@@ -24,6 +46,8 @@ public sealed partial class AorgParser
         _rootDirectory = rootDirectory ?? baseDirectory;
         _importStack = importStack ?? new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         _sourceFile = sourceFile;
+        if (_importStack.Count > 200)
+            throw new AorgNestingException("Import nesting exceeds 200 levels.");
     }
 
     /// <summary>Records the span from <paramref name="start"/> to the last consumed token in <see cref="AorgSourceMap"/>.</summary>
@@ -54,6 +78,17 @@ public sealed partial class AorgParser
         if (parser.Peek().Kind != "EOF")
             throw new FormatException($"Unexpected trailing input '{parser.Peek().Text}' in expression.");
         return expr;
+    }
+
+    /// <summary>Check an organization or library without loading files referenced by the source.</summary>
+    public static void ValidateSyntax(string source)
+    {
+        var parser = new AorgParser(Tokenize(source), null) { _syntaxOnly = true };
+        parser.ParseImports();
+        var library = parser.Peek().Text == "lib";
+        parser._pos = 0;
+        if (library) parser.ParseLib();
+        else parser.ParseOrg();
     }
 
     public static OrgSpec ParseFile(string filePath)
@@ -218,7 +253,7 @@ public sealed partial class AorgParser
                     throw new FormatException($"Line {Peek().Line}: Unexpected keyword '{Peek().Text}' inside lib '{name}'");
             }
         }
-        ValidateDecisions(decisions, enums);
+        if (!_syntaxOnly) ValidateDecisions(decisions, enums);
         return new ParsedLib(name, version, enums, msgs, tools, externs, judges, decisions, roles, roleTasks, policies, skills);
     }
 
@@ -235,6 +270,7 @@ public sealed partial class AorgParser
         List<PolicyDecl> policies,
         List<SkillDecl> skills)
     {
+        if (_syntaxOnly) return;
         foreach (var imp in imports)
         {
             string libSrc;
@@ -429,6 +465,7 @@ public sealed partial class AorgParser
         if (string.IsNullOrWhiteSpace(sourcePath))
             throw new FormatException($"Skill '{name}' must declare a 'source' path to a SKILL.md file.");
 
+        if (_syntaxOnly) return new SkillDecl(name, sourcePath, description, null, null);
         string? resolvedContent = null;
         string? contentHash = null;
         if (RemoteSourceResolver.IsRemoteUri(sourcePath))
@@ -538,22 +575,25 @@ public sealed partial class AorgParser
         CheckNoDuplicates("extern", externs.Select(e => (e.Name, AorgSourceMap.Get(e))));
         CheckNoDuplicates("policy", policies.Select(p => (p.Name, AorgSourceMap.Get(p))));
         CheckNoDuplicates("budget", budgets.Select(b => (b.Name, AorgSourceMap.Get(b))));
-        ValidateDecisions(decisions, enums);
-        foreach (var agent in agents)
-            foreach (var decision in agent.Decisions)
-                if (!decisions.Any(d => d.Name == decision))
-                    throw new FormatException($"Line {AorgSourceMap.Get(agent)?.Line}: Agent '{agent.Name}' references unknown decision '{decision}'.");
-        foreach (var expr in actors.SelectMany(a => a.StateFields).Select(f => f.DefaultValue)
-                     .Concat(roleTasks.SelectMany(t => t.ResponseFields).Select(f => f.DefaultValue).OfType<Expr>())
-                     .Concat(migrations.SelectMany(m => m.ActorRules).SelectMany(a => a.Ops).Select(o => o.InitExpr).OfType<Expr>()))
-            ValidatePureExpression(expr, decisions);
+        if (!_syntaxOnly)
+        {
+            ValidateDecisions(decisions, enums);
+            foreach (var agent in agents)
+                foreach (var decision in agent.Decisions)
+                    if (!decisions.Any(d => d.Name == decision))
+                        throw new FormatException($"Line {AorgSourceMap.Get(agent)?.Line}: Agent '{agent.Name}' references unknown decision '{decision}'.");
+            foreach (var expr in actors.SelectMany(a => a.StateFields).Select(f => f.DefaultValue)
+                         .Concat(roleTasks.SelectMany(t => t.ResponseFields).Select(f => f.DefaultValue).OfType<Expr>())
+                         .Concat(migrations.SelectMany(m => m.ActorRules).SelectMany(a => a.Ops).Select(o => o.InitExpr).OfType<Expr>()))
+                ValidatePureExpression(expr, decisions);
+        }
         foreach (var start in verifyStarts)
         {
             _pos = start;
             verifies.Add(ParseVerify(tools, actors));
         }
         _pos = _tokens.Count;
-        ResolveAgentTools(agents, tools);
+        if (!_syntaxOnly) ResolveAgentTools(agents, tools);
 
         var spec = new OrgSpec(
             name, version, enums, msgs, tools, memories, groups, judges, decisions, roles, actors, agents, policies, verifies,
@@ -564,7 +604,7 @@ public sealed partial class AorgParser
             worlds.Count > 0 ? worlds : null,
             migrations.Count > 0 ? migrations : null,
             roleTasks.Count > 0 ? roleTasks : null) { Assurance = assurance };
-        LowerActors(spec, actors);
+        if (!_syntaxOnly) LowerActors(spec, actors);
         return spec;
     }
 
@@ -659,7 +699,7 @@ public sealed partial class AorgParser
         string type = baseName;
         if (Match("<"))
         {
-            var inner = ParseTypeName();
+            var inner = Nested(ParseTypeName);
             Expect(">");
             type = $"{baseName}<{inner}>";
         }
@@ -1338,6 +1378,8 @@ public sealed partial class AorgParser
                 var arms = new List<ActorArm>();
                 while (Peek().Text != "}")
                 {
+                    // Each match arm lowers to another nested if.
+                    EnterBranch();
                     var start = Peek();
                     var label = ExpectIdent();
                     Expect("=>");
@@ -1354,6 +1396,7 @@ public sealed partial class AorgParser
                     Match(",");
                 }
                 Expect("}");
+                _branchDepth -= arms.Count;
                 list.Add(new ActorMatch(value, arms));
             }
             else if (Match("call"))
@@ -1456,10 +1499,12 @@ public sealed partial class AorgParser
 
     private IfStmt ParseActorIf()
     {
+        EnterBranch();
         var ifStart = Expect("if");
         var cond = ParseExpr();
         var thenB = ParseActorBlock();
         List<ActorStmt> elseB = !Match("else") ? [] : Peek().Text == "if" ? [ParseActorIf()] : ParseActorBlock();
+        _branchDepth--;
         return Mark(new IfStmt(cond, thenB, elseB), ifStart);
     }
 
@@ -1819,9 +1864,9 @@ public sealed partial class AorgParser
         var guarantees = new List<string>();
         var contracts = new List<DomainContract>();
 
-        if (Match("from"))
+        if (Match("from")) sourcePath = ExpectString();
+        if (sourcePath is not null && !_syntaxOnly)
         {
-            sourcePath = ExpectString();
             if (_selfContained)
                 throw new FormatException($"Domain '{name}' is loaded from a file ('{sourcePath}'). Source sent to a server must be complete; write the domain here instead.");
             var resolved = Path.IsPathRooted(sourcePath)
@@ -1886,14 +1931,11 @@ public sealed partial class AorgParser
                 guarantees.AddRange(subDom.Guarantees);
                 contracts.AddRange(subDom.ContractList);
             }
-            if (!Match("{"))
-                return new DomainDecl(name, exportsMsgs, importsMsgs, exportsMems, domActors, domAgents, assumes, guarantees, sourcePath,
-                    contracts.Count > 0 ? contracts : null);
         }
-        else
-        {
-            Expect("{");
-        }
+        if (sourcePath is not null && Peek().Text != "{")
+            return new DomainDecl(name, exportsMsgs, importsMsgs, exportsMems, domActors, domAgents, assumes, guarantees, sourcePath,
+                contracts.Count > 0 ? contracts : null);
+        Expect("{");
 
         List<string> ParseListOfIdOrStr()
         {
@@ -2250,12 +2292,41 @@ public sealed partial class AorgParser
     }
 
     // --- Precedence-Climbing Expression Parser ---
-    private Expr ParseExpr() => ParseImplies();
+    private Expr ParseExpr()
+    {
+        var start = Peek();
+        var expr = ParseImplies();
+        // Infix and member chains are parsed iteratively but walked recursively later.
+        // Leave room for the enclosing declarations in the 64-level JSON manifest.
+        if (_syntaxDepth == 0) CheckExpressionDepth(expr, ExpressionDepthBudget(_branchDepth), start.Line);
+        return expr;
+    }
+
+    private static void CheckExpressionDepth(Expr expr, int remaining, int line)
+    {
+        if (remaining < 1)
+            throw new AorgNestingException($"Line {line}: Expression nesting exceeds the IR depth limit.");
+        switch (expr)
+        {
+            case UnaryExpr unary: CheckExpressionDepth(unary.Operand, remaining - 1, line); break;
+            case MemberExpr member: CheckExpressionDepth(member.Target, remaining - 1, line); break;
+            case BinaryExpr binary:
+                CheckExpressionDepth(binary.Left, remaining - 1, line);
+                CheckExpressionDepth(binary.Right, remaining - 1, line);
+                break;
+            case CallExpr call:
+                foreach (var arg in call.Args) CheckExpressionDepth(arg, remaining - 2, line);
+                break;
+            case SetLiteralExpr set:
+                foreach (var item in set.Elements) CheckExpressionDepth(item, remaining - 2, line);
+                break;
+        }
+    }
 
     private Expr ParseImplies()
     {
         var left = ParseOr();
-        if (Match("implies")) return new BinaryExpr("implies", left, ParseImplies());
+        if (Match("implies")) return new BinaryExpr("implies", left, Nested(ParseImplies));
         return left;
     }
 
@@ -2301,8 +2372,8 @@ public sealed partial class AorgParser
 
     private Expr ParseUnary()
     {
-        if (Match("!")) return new UnaryExpr("!", ParseUnary());
-        if (Match("-")) return new UnaryExpr("-", ParseUnary());
+        if (Match("!")) return new UnaryExpr("!", Nested(ParseUnary));
+        if (Match("-")) return new UnaryExpr("-", Nested(ParseUnary));
         return ParsePostfix();
     }
 
@@ -2319,11 +2390,11 @@ public sealed partial class AorgParser
 
     private Expr ParsePrimary()
     {
-        if (Match("(")) { var inner = ParseExpr(); Expect(")"); return inner; }
+        if (Match("(")) { var inner = Nested(ParseExpr); Expect(")"); return inner; }
         if (Match("{"))
         {
             var els = new List<Expr>();
-            while (Peek().Text != "}") { els.Add(ParseExpr()); Match(","); }
+            while (Peek().Text != "}") { els.Add(Nested(ParseExpr)); Match(","); }
             Expect("}");
             return new SetLiteralExpr(els);
         }
@@ -2361,7 +2432,7 @@ public sealed partial class AorgParser
                     Expect(".");
                     name += "." + ExpectQualifiedIdent();
                 }
-                return Mark(new CallExpr(name, ParseArgExprList()), t);
+                return Mark(new CallExpr(name, Nested(ParseArgExprList)), t);
             }
             return Mark(new IdentExpr(t.Text), t);
         }

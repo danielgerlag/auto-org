@@ -1,0 +1,25 @@
+﻿<Project Sdk="Microsoft.NET.Sdk">
+
+  <ItemGroup>
+    <ProjectReference Include="..\..\core\AutoOrg.Core\AutoOrg.Core.csproj" />
+    <ProjectReference Include="..\..\core\AutoOrg.Runtime\AutoOrg.Runtime.csproj" />
+    <ProjectReference Include="..\AutoOrg.Runtime.Maf\AutoOrg.Runtime.Maf.csproj" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <!-- Share endpoint/key validation for Foundry BYOK without loading the Foundry driver. -->
+    <Compile Include="../AutoOrg.Runtime.Foundry/FoundryAuthentication.cs" Link="FoundryAuthentication.cs" />
+    <PackageReference Include="Azure.Identity" Version="1.21.0" />
+    <PackageReference Include="GitHub.Copilot.SDK" Version="1.0.34" />
+    <PackageReference Include="Microsoft.Agents.AI" Version="1.28.0" />
+    <PackageReference Include="Microsoft.Agents.AI.GitHub.Copilot" Version="1.28.0" />
+  </ItemGroup>
+
+  <PropertyGroup>
+    <TargetFramework>net10.0</TargetFramework>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+    <Description>GitHub Copilot SDK agent harness and judge driver for auto-org.</Description>
+  </PropertyGroup>
+
+</Project>

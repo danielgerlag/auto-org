@@ -2,6 +2,7 @@ using System.Text.Json;
 using AutoOrg.Core;
 using AutoOrg.Runtime;
 using AutoOrg.Runtime.Foundry;
+using AutoOrg.Runtime.Maf;
 using Xunit;
 
 namespace AutoOrg.Tests;
@@ -9,14 +10,72 @@ namespace AutoOrg.Tests;
 public sealed class PersistenceContractTests : IDisposable
 {
     private readonly string _directory = Path.Combine(Directory.GetCurrentDirectory(), ".test-output", Guid.NewGuid().ToString("N"));
-    internal static readonly ActorDecl Actor = AorgParser.Parse("""
+    private const string Source = """
         org PersistenceContracts version "1.0"
           msg Increment(id: Id)
           actor Counter[id: Id] {
             state { count: Int = 0 }
             on m: Increment from Caller { count = count + 1 }
           }
-        """).Actors[0];
+        """;
+    internal static readonly ActorDecl Actor = AorgParser.Parse(Source).Actors[0];
+
+    [Fact]
+    public async Task OutputIndexDropsOnlyEvictedEvents()
+    {
+        var bundle = OrgBundle.Build(AorgParser.Parse(Source), Source, new ProofAttestation("dev_bfs", true, 1, 0, [], "test"));
+        var config = new OrgRuntimeConfig(new Dictionary<string, ModelTierBinding>(), new Dictionary<string, DecisionTierBinding>());
+        await using var engine = new OrgFabricEngine(bundle, ProofPolicy.DevBfs, config, [], new AutoRespondRoleTaskHandler());
+        for (int i = 0; i < 10_002; i++)
+            engine.RecordExternalOutput(new ExternalOutputEvent(DateTimeOffset.UtcNow, i.ToString(),
+                i == 0 ? "old" : i is 1 or 2 ? "partial" : "other", "Counter", "Done", new Dictionary<string, object?>()));
+        Assert.Empty(engine.GetExternalOutputs("old"));
+        Assert.Equal("2", Assert.Single(engine.GetExternalOutputs("partial")).EnvelopeId);
+        Assert.Equal(10_000, engine.GetExternalOutputs().Count);
+        Assert.Equal(10_000, engine.FlightLog.Count);
+    }
+
+    [Fact]
+    public async Task EvictedJsonStateRemainsQueryableAndCanResume()
+    {
+        var store = new JsonDirActorStateStore(_directory) { CachedActorLimit = 1 };
+        var spec = AorgParser.Parse(Source);
+        var bundle = OrgBundle.Build(spec, Source, new ProofAttestation("dev_bfs", true, 1, 0, [], "test"));
+        var config = new OrgRuntimeConfig(new Dictionary<string, ModelTierBinding>(), new Dictionary<string, DecisionTierBinding>());
+        await using var engine = new OrgFabricEngine(bundle, ProofPolicy.DevBfs, config, [], new AutoRespondRoleTaskHandler(), actorStateStore: store);
+        async Task Increment(string key, string id) =>
+            await engine.SubmitExternalAsync(key, "Caller", "Counter", "Increment", new Dictionary<string, object?> { ["id"] = key }, id);
+
+        await Increment("a", "1");
+        await Increment("b", "2");
+        Assert.Equal(1, Convert.ToInt32(engine.GetActorState("Counter", "a")!["count"]));
+        Assert.Equal(2, engine.GetAllActorStates()["Counter"].Count);
+        await Increment("a", "3");
+        Assert.Equal(2, Convert.ToInt32(engine.GetActorState("Counter", "a")!["count"]));
+
+        var retired = Source[..Source.IndexOf("actor Counter", StringComparison.Ordinal)];
+        engine.HotSwapBundle(OrgBundle.Build(AorgParser.Parse(retired), retired, new ProofAttestation("dev_bfs", true, 1, 0, [], "test")));
+        Assert.Equal(1, Convert.ToInt32(engine.GetAllActorStates()["Counter"]["b"]["count"]));
+    }
+
+    [Fact]
+    public async Task InvalidJsonNamesActorFileAndDoesNotBlockHealthyReminders()
+    {
+        var actors = new JsonDirActorStateStore(_directory);
+        var file = Path.Combine(_directory, "bad.actor.json");
+        await File.WriteAllTextAsync(file, "{");
+        var error = await Assert.ThrowsAsync<InvalidDataException>(() =>
+            actors.LoadAllAsync(new Dictionary<string, ActorDecl> { [Actor.Name] = Actor }));
+        Assert.Contains(file, error.Message);
+
+        var reminders = new JsonDirReminderStore(_directory);
+        await File.WriteAllTextAsync(Path.Combine(_directory, "bad.reminder.json"), "{");
+        await File.WriteAllTextAsync(Path.Combine(_directory, "good.reminder.json"),
+            """{"actor_name":"Counter","key":"k","reminder_name":"tick","correlation_id":"c","next_due_at":1}""");
+        Assert.Equal(DateTimeOffset.FromUnixTimeSeconds(1), await reminders.PeekNextDueAsync());
+        Assert.Single(await reminders.ClaimDueAsync());
+    }
+
     internal static ActorInstanceState State(int value) => new(new() { ["count"] = value });
     internal static ActorDeliveryBatch Batch(string input, int value = 1)
         => ActorStateCodec.Materialize("PersistenceContracts", Actor, "k",

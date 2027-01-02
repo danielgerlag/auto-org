@@ -352,6 +352,48 @@ public sealed class RuntimeValueTypeFidelityTests
     }
 
     [Fact]
+    public async Task InvalidArgumentsAndScalarFieldsNeverReachExterns()
+    {
+        const string src = """
+            org CheckedInputs
+              enum Priority { Low, High }
+              msg Work(id: Id, score: Float, flag: Bool, priority: Priority, note: Str, opt: Priority?)
+              extern calc(x: Int) -> Int
+              actor Worker[id: Id] {
+                state { last: Int = 0 }
+                on m: Work from Client { let r = extern calc(1) last = r }
+              }
+            """;
+        var calls = 0;
+        var cfg = new OrgRuntimeConfig(new Dictionary<string, ModelTierBinding>(), new Dictionary<string, DecisionTierBinding>());
+        await using var engine = new OrgFabricEngine(OrgBundle.Build(AorgParser.Parse(src), src), ProofPolicy.UnsafeUnverified,
+            cfg, [], new AutoRespondRoleTaskHandler(), externDispatcher: new DelegateExternDispatcher(_ => ++calls));
+        var payload = new Dictionary<string, object?> { ["id"] = "K", ["score"] = 2, ["flag"] = true,
+            ["priority"] = "Low", ["note"] = "ok", ["opt"] = null };
+        Task Submit(string correlationId, Dictionary<string, object?> data) =>
+            engine.SubmitExternalAsync(correlationId, "Client", "Worker", "Work", data);
+        await Assert.ThrowsAsync<ArgumentNullException>("payload", () => Submit("c", null!));
+        await Assert.ThrowsAsync<ArgumentNullException>("correlationId", () => Submit(null!, payload));
+        await Assert.ThrowsAsync<ArgumentException>("correlationId", () => Submit("", payload));
+        foreach (var (field, value) in new (string, object?)[] { ("id", null), ("id", ""), ("score", true),
+            ("score", double.NaN), ("flag", 1), ("flag", "true"), ("priority", "low"), ("priority", null),
+            ("priority", "Other"), ("note", 1), ("opt", "Bad") })
+        {
+            var error = await Assert.ThrowsAsync<OrgValueTypeException>(() =>
+                Submit("c", new Dictionary<string, object?>(payload) { [field] = value }));
+            Assert.Equal(field, error.Field);
+        }
+        Assert.Equal(0, calls);
+        Assert.Null(engine.GetActorState("Worker", "K"));
+        await Submit("c", payload);
+        Assert.Equal(1, calls);
+        Assert.Null(OrgValueTypes.CoerceReturnValue("calc", "Int?", null));
+        await Task.WhenAll(engine.DisposeAsync().AsTask(), engine.DisposeAsync().AsTask());
+        var disposed = await Assert.ThrowsAsync<ObjectDisposedException>(() => Submit("c", payload));
+        Assert.Equal(nameof(OrgFabricEngine), disposed.ObjectName);
+    }
+
+    [Fact]
     public async Task Ingress_RejectsAnOutOfRangeInt_WithoutRunningTheTurn()
     {
         var spec = AorgParser.Parse(ForwarderSrc);
@@ -424,7 +466,8 @@ public sealed class RuntimeValueTypeFidelityTests
     [InlineData(1.5)]
     [InlineData("7")]
     [InlineData(true)]
-    public async Task ExternAndTool_OutOfRangeIntResults_FailTurnAsContractViolation(object badReturn)
+    [InlineData(null)]
+    public async Task ExternAndTool_OutOfRangeIntResults_FailTurnAsContractViolation(object? badReturn)
     {
         const string src = """
             org ReturnCheck version "0.1.0"

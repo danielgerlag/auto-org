@@ -136,11 +136,32 @@ public sealed partial class AorgParser
                     scope.Types[alias] = type;
                 }
             }
-            return At(handler with { ParamName = parameter, Body = Block(handler.Body, scope) }, handler);
+            var body = Block(handler.Body, scope);
+            // Action inlining and short-circuit decisions can introduce branches absent from the source.
+            CheckLoweredDepth(body, 0);
+            return At(handler with { ParamName = parameter, Body = body }, handler);
         }
 
-        private List<ActorStmt> Block(IReadOnlyList<ActorStmt> body, Scope scope)
+        private static void CheckLoweredDepth(IReadOnlyList<ActorStmt> body, int branches)
         {
+            foreach (var statement in body)
+            {
+                var line = AorgSourceMap.Get(statement)?.Line ?? 1;
+                foreach (var expression in AorgSyntax.DirectExpressions(statement))
+                    CheckExpressionDepth(expression, ExpressionDepthBudget(branches), line);
+                if (statement is not IfStmt choice) continue;
+                if (branches >= MaxBranchDepth)
+                    throw new AorgNestingException($"Line {line}: Expanded actor branch nesting exceeds {MaxBranchDepth} levels.");
+                CheckLoweredDepth(choice.ThenBranch, branches + 1);
+                CheckLoweredDepth(choice.ElseBranch, branches + 1);
+            }
+        }
+
+        private List<ActorStmt> Block(IReadOnlyList<ActorStmt> body, Scope scope, int depth = 0)
+        {
+            // Calls disappear from the lowered tree. Bound recursion independently of the final IR.
+            if (depth > 64)
+                throw new AorgNestingException($"Line {AorgSourceMap.Get(actor)?.Line}: Actor expansion nesting exceeds 64 levels.");
             var output = new List<ActorStmt>();
             foreach (var stmt in body)
             {
@@ -172,10 +193,10 @@ public sealed partial class AorgParser
                             callee.Bindings[p.Name] = new IdentExpr(local);
                             callee.Types[p.Name] = p.TypeName;
                         }
-                        Expand(action, callee, output);
+                        Expand(action, callee, output, depth + 1);
                         break;
                     case ActorMatch match:
-                        LowerMatch(match, scope, output);
+                        LowerMatch(match, scope, output, depth);
                         break;
                     case ActorLet let when let.Value is CallExpr c && Decision(c, scope) is { } decision:
                         var arguments = Sequence(c.Args, scope, output, stmt, decision.Params.Count);
@@ -215,7 +236,8 @@ public sealed partial class AorgParser
                         Add(t with { Args = toolArgs, VarName = t.VarName is null ? null : Bind(t.VarName, op?.ReturnType) });
                         break;
                     case IfStmt i:
-                        Add(new IfStmt(Value(i.Condition), Block(i.ThenBranch, scope.Branch()), Block(i.ElseBranch, scope.Branch())));
+                        Add(new IfStmt(Value(i.Condition), Block(i.ThenBranch, scope.Branch(), depth + 1),
+                            Block(i.ElseBranch, scope.Branch(), depth + 1)));
                         break;
                     case RequireStmt r: Add(r with { Condition = Value(r.Condition) }); break;
                     case StashUntilStmt s: Add(s with { Condition = Value(s.Condition) }); break;
@@ -249,15 +271,15 @@ public sealed partial class AorgParser
             return output;
         }
 
-        private void Expand(ActorAction action, Scope scope, List<ActorStmt> output)
+        private void Expand(ActorAction action, Scope scope, List<ActorStmt> output, int depth = 1)
         {
             if (!_active.Add(action.Name)) throw Error(action, $"Recursive action '{action.Name}'.");
-            output.AddRange(Block(action.Body, scope));
+            output.AddRange(Block(action.Body, scope, depth));
             _active.Remove(action.Name);
             _expanded.Add(action.Name);
         }
 
-        private void LowerMatch(ActorMatch match, Scope scope, List<ActorStmt> output)
+        private void LowerMatch(ActorMatch match, Scope scope, List<ActorStmt> output, int depth)
         {
             var type = TypeOf(match.Value, scope);
             var domain = spec.Enums.FirstOrDefault(e => e.Name == type)
@@ -277,7 +299,7 @@ public sealed partial class AorgParser
             foreach (var arm in match.Arms.AsEnumerable().Reverse())
             {
                 var condition = At(new BinaryExpr("==", subject, new LiteralExpr(arm.Label)), arm);
-                branch = [At(new IfStmt(condition, Block(arm.Body, scope.Branch()), branch), arm)];
+                branch = [At(new IfStmt(condition, Block(arm.Body, scope.Branch(), depth + 1), branch), arm)];
             }
             output.AddRange(branch);
         }

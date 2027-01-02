@@ -737,6 +737,8 @@ public sealed record OrgBundle(
                 throw new OrgBundleIntegrityException($"Unsupported OrgBundle version '{version}'.");
             if (version == CurrentBundleVersion && normalizedIr is null)
                 throw new OrgBundleIntegrityException($"OrgBundle version '{version}' requires structured IR.");
+            if (normalizedIr is null && string.IsNullOrWhiteSpace(dto.RawSource))
+                throw new OrgBundleIntegrityException("Invalid OrgBundle manifest: expected structured 'ir' or legacy 'rawSource'.");
             var spec = normalizedIr ?? AorgParser.Parse(dto.RawSource);
 
             if (dto.Ir is not null && irElement is { } ir)

@@ -51,7 +51,7 @@ See [No-Code Server](/server), [Server Tutorial](/server-tutorial), and deployme
 ### 2. `.NET 10` SDK (`AutoOrg.Runtime.Maf`)
 
 - **Core and MAF host:** Reference `AutoOrg.Core`, `AutoOrg.Runtime`, and `AutoOrg.Runtime.Maf` (`OrgFabricEngine`). Add `AutoOrg.Contracts.Generator` to generate Plane 2 C# message DTOs and typed `I*Tool` interfaces (`TypedContractBridge.AdaptTool<T>`).
-- **Model provider packages:** Add only the providers you bind: `AutoOrg.Runtime.Foundry`, `AutoOrg.Runtime.Bedrock`, `AutoOrg.Runtime.Vertex`, `AutoOrg.Runtime.OpenRouter`, or `AutoOrg.Runtime.GitHubCopilot`.
+- **Model provider packages:** Add only the providers you bind: `AutoOrg.Runtime.Foundry`, `AutoOrg.Runtime.Bedrock`, `AutoOrg.Runtime.Vertex`, `AutoOrg.Runtime.OpenRouter`, `AutoOrg.Runtime.GitHubCopilot`, or `AutoOrg.Runtime.CopilotSdk`.
 - **Optional Orleans actor hosting (`AutoOrg.Runtime.Orleans`):** Orleans is not a separate runtime. It plugs into `.NET 10` (both custom MAF hosts and `aorg-server --cluster orleans`) to host deterministic actors, role-task gates, inbox lanes, and reminders as Orleans grains while MAF still runs agents, judges, tools, and memory. One domain-agnostic grain (`OrgActorGrain : Grain, IOrgActorGrain, IRemindable`) hosts every actor keyed by `"{ActorName}::{EntityKey}"`, commits state and pending outbox together via `WriteStateAsync()`, and maps `sla` timeouts and `reminder` schedules to Orleans Reminders.
 
 See [.NET SDK (MAF)](/maf-guide), [Hosting, Orleans & Mission Control](/sdk/dotnet-hosting), [Sandboxes & Custom Plugins](/sdk/dotnet-extensibility), and [.NET API Reference](/api/).

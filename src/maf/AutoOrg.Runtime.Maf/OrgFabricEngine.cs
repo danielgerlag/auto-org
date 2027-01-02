@@ -31,8 +31,11 @@ public sealed class OrgFabricEngine : IOrgIngressEngine, IOutboxStatsSource, IAs
     private readonly BatchDelivery _batches;
     private readonly OutboxDeliveryLeases _outboxLeases;
     private readonly EnclosingDelivery _enclosing = new();
-    private readonly List<ExternalOutputEvent> _externalOutputs = [];
+    private readonly Queue<ExternalOutputEvent> _externalOutputs = new();
+    private readonly Dictionary<string, Queue<ExternalOutputEvent>> _outputsByCorrelation = new(StringComparer.Ordinal);
     private volatile bool _disposed;
+    private readonly object _disposeLock = new();
+    private Task? _disposeTask;
     private OutboxBacklogStats _cachedOutboxStats;
 
     private BundleVersion Current => _instances.Current;
@@ -212,7 +215,7 @@ public sealed class OrgFabricEngine : IOrgIngressEngine, IOutboxStatsSource, IAs
         lock (_externalOutputs)
             return correlationId is null
                 ? _externalOutputs.ToList()
-                : _externalOutputs.Where(e => string.Equals(e.CorrelationId, correlationId, StringComparison.Ordinal)).ToList();
+                : _outputsByCorrelation.TryGetValue(correlationId, out var matches) ? matches.ToList() : [];
     }
 
     public OrgFabricEngine(
@@ -354,8 +357,8 @@ public sealed class OrgFabricEngine : IOrgIngressEngine, IOutboxStatsSource, IAs
 
         foreach (var entry in ActorStore.LoadAllAsync(initial.Actors).GetAwaiter().GetResult())
         {
-            if (_instances.States.TryGetValue(entry.ActorName, out var byKey))
-                byKey[entry.Key] = entry.State;
+            if (_instances.States.ContainsKey(entry.ActorName))
+                _instances.Publish(entry.ActorName, entry.Key, entry.State);
             foreach (var batch in entry.PendingBatches)
                 foreach (var effect in batch.Effects.Take(batch.DeliveredThrough))
                     if (effect.Effect is InvokeIrreversibleToolOutbox tool)
@@ -377,7 +380,8 @@ public sealed class OrgFabricEngine : IOrgIngressEngine, IOutboxStatsSource, IAs
     private void WakeReminderScheduler()
     {
         StartReminderScheduler();
-        ReminderDispatcher?.SignalWakeup();
+        // The local directory store notifies the scheduler with the actual due time.
+        if (Reminders is not JsonDirReminderStore) ReminderDispatcher?.SignalWakeup();
     }
 
     /// <summary>
@@ -430,7 +434,13 @@ public sealed class OrgFabricEngine : IOrgIngressEngine, IOutboxStatsSource, IAs
         return recovered;
     }
 
-    public async ValueTask DisposeAsync()
+    public ValueTask DisposeAsync()
+    {
+        lock (_disposeLock)
+            return new ValueTask(_disposeTask ??= DisposeCoreAsync());
+    }
+
+    private async Task DisposeCoreAsync()
     {
         _disposed = true;
         // Deliveries that a sweep left running still use what is disposed below. One that hangs is left behind.
@@ -549,7 +559,7 @@ public sealed class OrgFabricEngine : IOrgIngressEngine, IOutboxStatsSource, IAs
 
                     var keyGate = InternalDelivery.GetKeyLock($"{actorName}:{key}");
                     using var keyLock = await keyGate.AcquireUnboundedAsync(isRetry: true, ct).ConfigureAwait(false);
-                    if (byKey.TryGetValue(key, out var oldState))
+                    if (_instances.Read(actorName, key) is { } oldState)
                     {
                         await using var turn = await ActorStore.OpenTurnAsync(actorName, key, ct).ConfigureAwait(false);
                         if (ActorStore.IsDistributed)
@@ -569,7 +579,7 @@ public sealed class OrgFabricEngine : IOrgIngressEngine, IOutboxStatsSource, IAs
                         var migrated = StateMigrator.MigrateActorState(nextDecl, oldState, mig);
                         if (ActorStore.IsDistributed) migrated.ActorVersion = nextBundle.Spec.Version;
                         await turn.CommitAsync(migrated, ct: ct).ConfigureAwait(false);
-                        byKey[key] = migrated;
+                        _instances.Publish(actorName, key, migrated);
                         affected++;
                     }
                 }
@@ -628,9 +638,7 @@ public sealed class OrgFabricEngine : IOrgIngressEngine, IOutboxStatsSource, IAs
     }
 
     public IReadOnlyDictionary<string, object?>? GetActorState(string actorName, string key)
-        => _instances.States.TryGetValue(actorName, out var byKey) && byKey.TryGetValue(key, out var st)
-            ? st.SnapshotForSerialization()
-            : null;
+        => _instances.Read(actorName, key)?.SnapshotForSerialization();
 
     public IReadOnlyDictionary<string, IReadOnlyDictionary<string, IReadOnlyDictionary<string, object?>>> GetAllActorStates()
     {
@@ -639,7 +647,7 @@ public sealed class OrgFabricEngine : IOrgIngressEngine, IOutboxStatsSource, IAs
         {
             var inner = new Dictionary<string, IReadOnlyDictionary<string, object?>>(StringComparer.Ordinal);
             foreach (var (k, st) in byKey)
-                inner[k] = st.SnapshotForSerialization();
+                inner[k] = (st ?? _instances.Read(an, k)!).SnapshotForSerialization();
             res[an] = inner;
         }
         return res;
@@ -728,6 +736,14 @@ public sealed class OrgFabricEngine : IOrgIngressEngine, IOutboxStatsSource, IAs
         _events.EmitNodeStatus(env.CorrelationId, env.Sender, "idle");
     }
 
+    private void ValidateSubmission(string correlationId, string msgType, IReadOnlyDictionary<string, object?> payload)
+    {
+        if (_disposed) throw new ObjectDisposedException(nameof(OrgFabricEngine));
+        ArgumentException.ThrowIfNullOrWhiteSpace(correlationId);
+        ArgumentNullException.ThrowIfNull(payload);
+        OrgValueTypes.ValidateIngressPayload(Current.Spec, msgType, payload);
+    }
+
     public Task SubmitExternalAsync(
         string correlationId,
         string externalSender,
@@ -755,6 +771,7 @@ public sealed class OrgFabricEngine : IOrgIngressEngine, IOutboxStatsSource, IAs
         int hopCount,
         string? rootEnvelopeId = null)
     {
+        ValidateSubmission(correlationId, msgType, payload);
         var context = _enclosing.Begin();
         context = context with
         {
@@ -823,6 +840,7 @@ public sealed class OrgFabricEngine : IOrgIngressEngine, IOutboxStatsSource, IAs
 
     public async Task<IngressHandoff> SubmitExternalWithHandoffAsync(OrgEnvelope env, CancellationToken ct, bool awaitForwardedCascade, int hopCount)
     {
+        ValidateSubmission(env.CorrelationId, env.MsgType, env.Payload);
         RecordExternalInput(env);
         var context = _enclosing.Begin();
         var root = env.RootEnvelopeId ?? context.InboxRoot ?? env.EnvelopeId;
@@ -1176,8 +1194,16 @@ public sealed class OrgFabricEngine : IOrgIngressEngine, IOutboxStatsSource, IAs
         lock (_externalOutputs)
         {
             if (_externalOutputs.Count >= OrgEventLog.MaxInMemoryEntries)
-                _externalOutputs.RemoveRange(0, _externalOutputs.Count - OrgEventLog.MaxInMemoryEntries + 1);
-            _externalOutputs.Add(output);
+            {
+                var oldest = _externalOutputs.Dequeue();
+                var bucket = _outputsByCorrelation[oldest.CorrelationId];
+                bucket.Dequeue();
+                if (bucket.Count == 0) _outputsByCorrelation.Remove(oldest.CorrelationId);
+            }
+            _externalOutputs.Enqueue(output);
+            if (!_outputsByCorrelation.TryGetValue(output.CorrelationId, out var outputs))
+                _outputsByCorrelation[output.CorrelationId] = outputs = new();
+            outputs.Enqueue(output);
         }
         try { OnExternalOutput?.Invoke(output); } catch { /* observer exceptions never disrupt runtime */ }
 

@@ -34,7 +34,7 @@ public sealed class InteractiveRoleTaskBroker : IRoleTaskHandler
     }
 
     public IReadOnlyList<PendingUiRoleTask> GetPending()
-        => _pending.Values.Select(v => v.Info).OrderBy(p => p.RequestedAt).ToList();
+        => _pending.Values.Select(v => v.Info).OrderBy(p => p.RequestedAt).ThenBy(p => p.TaskId, StringComparer.Ordinal).ToList();
 
     public async Task<RoleTaskResponse> AssignRoleTaskAsync(RoleTaskRequest request, CancellationToken ct = default)
     {

@@ -414,6 +414,44 @@ def test_wired_webhook_must_complete_before_source_ack(tmp_path, monkeypatch):
     assert engine.actor_store.load_one("OrderActor", "key").pending_batches == []
 
 
+@pytest.fixture(params=["memory", "sqlite"])
+def approval_engine(tmp_path, request):
+    bindings = _config(tmp_path)
+    if request.param == "sqlite":
+        pytest.importorskip("langgraph.checkpoint.sqlite")
+        bindings.write_text('[checkpointer]\nbackend = "sqlite"\npath = "checkpoints.db"\n')
+    with AutoOrgLangGraphEngine(_approval_bundle(), bindings) as engine:
+        engine.submit_external("corr", "Client", "OrderActor", "PayOrder", {"order_id": "key", "amount_usd": 7})
+        yield engine
+
+
+def test_invalid_resume_leaves_approval_gate_retryable(approval_engine):
+    engine = approval_engine
+    requests = engine.pending_role_task_requests("corr")
+    assert len(requests) == 1
+    with pytest.raises(ValueError, match="approved.*Bool"):
+        engine.resume_role_task("corr", {"response": {"approved": "NOT_A_BOOL"}})
+    assert engine.pending_role_task_requests("corr") == requests
+    assert not engine.get_actor_state("OrderActor", "key")["paid"]
+    engine.resume_role_task("corr", {"response": {"approved": True}})
+    assert engine.get_actor_state("OrderActor", "key")["paid"]
+    assert not engine.pending_role_task_requests("corr")
+
+
+def test_closed_engine_rejects_submit_and_resume_before_delivery(approval_engine):
+    engine = approval_engine
+    engine.close()
+    engine.close()
+    before = list(engine.flight_log)
+    with pytest.raises(RuntimeError, match="closed"):
+        engine.submit_external("new", "Client", "OrderActor", "PayOrder", {"order_id": "other", "amount_usd": 1})
+    with pytest.raises(RuntimeError, match="closed"):
+        engine.resume_role_task("corr", {"response": {"approved": True}})
+    assert engine.flight_log == before
+    assert engine.get_actor_state("OrderActor", "other") is None
+    assert not engine.get_actor_state("OrderActor", "key")["paid"]
+
+
 def test_new_input_on_parked_correlation_keeps_gate_and_unknown_gate_is_not_resumed(tmp_path):
     from autoorg.engine import RoleTaskNotFoundError
 
@@ -438,6 +476,38 @@ def test_new_input_on_parked_correlation_keeps_gate_and_unknown_gate_is_not_resu
     assert store.load_one("OrderActor", "key").pending_batches == []
     with pytest.raises(RoleTaskNotFoundError):
         engine.resume_role_task("corr", {"response": {"approved": True}})
+
+
+def test_invalid_arguments_and_scalar_fields_fail_before_delivery(tmp_path):
+    from autoorg_core.value_types import OrgValueTypeError, coerce_return_value
+
+    bundle = _make_minimal_bundle()
+    bundle["ir"]["enums"] = [{"name": "Priority", "values": ["Low", "High"]}]
+    fields = bundle["ir"]["messages"][0]["fields"]
+    fields.extend({"name": k, "type": {"name": t}} for k, t in
+                  [("priority", "Priority"), ("score", "Float"), ("flag", "Bool"),
+                   ("note", "Str"), ("opt", "Priority?")])
+    bundle["ir"]["actors"][0]["handlers"][0]["body"] = bundle["ir"]["actors"][0]["handlers"][0]["body"][:3]
+    payload = dict(order_id="K", amount_usd=1, priority="Low", score=1, flag=True, note="ok", opt=None)
+    store = InMemoryActorStateStore()
+    with AutoOrgLangGraphEngine(_seal(bundle), _config(tmp_path), actor_store=store) as engine:
+        def submit(corr, data):
+            return engine.submit_external(corr, "Client", "OrderActor", "PayOrder", data)
+
+        for corr in [None, "", " "]:
+            with pytest.raises(ValueError, match="correlation_id"):
+                submit(corr, payload)
+        with pytest.raises(TypeError, match="payload must be a mapping"):
+            submit("c", None)
+        for field, value in [("order_id", None), ("order_id", ""), ("priority", "low"), ("priority", None),
+                             ("priority", "Bogus"), ("score", True), ("score", float("inf")), ("flag", 1),
+                             ("flag", "true"), ("note", 1), ("opt", "Wrong")]:
+            with pytest.raises(OrgValueTypeError, match=field):
+                submit("c", {**payload, field: value})
+        assert store.load_one("OrderActor", "K") is None
+        submit("c", payload)
+        assert store.load_one("OrderActor", "K").state.fields["paid"] is True
+        assert coerce_return_value("calc", "Option<Int>", None) is None
 
 
 def test_external_outputs_coerce_declared_field_types(tmp_path):

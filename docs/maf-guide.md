@@ -5,7 +5,7 @@ description: Step-by-step tutorial for wiring tools, extern functions, human app
 
 # MAF (`.NET 10`) integration guide
 
-This guide walks through turning a verified `.aorg` specification into a `.NET 10` service using the provider-neutral Microsoft Agent Framework host (`AutoOrg.Runtime.Maf`), a model provider driver (such as `AutoOrg.Runtime.Foundry`, `AutoOrg.Runtime.Bedrock`, `AutoOrg.Runtime.Vertex`, `AutoOrg.Runtime.OpenRouter`, or `AutoOrg.Runtime.GitHubCopilot`), and optionally Microsoft Orleans (`AutoOrg.Runtime.Orleans`).
+This guide walks through turning a verified `.aorg` specification into a `.NET 10` service using the provider-neutral Microsoft Agent Framework host (`AutoOrg.Runtime.Maf`), a model provider driver (such as `AutoOrg.Runtime.Foundry`, `AutoOrg.Runtime.Bedrock`, `AutoOrg.Runtime.Vertex`, `AutoOrg.Runtime.OpenRouter`, `AutoOrg.Runtime.GitHubCopilot`, or `AutoOrg.Runtime.CopilotSdk`), and optionally Microsoft Orleans (`AutoOrg.Runtime.Orleans`).
 
 > **Working reference apps.** `examples/SimpleSupportDesk/maf`, `examples/SecurityScanner/maf`, `examples/MemoryCompartments/maf`, and `examples/GitHubSoftwareFactory/maf`.
 
@@ -17,7 +17,7 @@ Install the provider-neutral MAF host (`AutoOrg.Runtime.Maf`), the model provide
 
 ```bash
 dotnet add package AutoOrg.Runtime.Maf --prerelease
-dotnet add package AutoOrg.Runtime.Foundry --prerelease   # or Bedrock / Vertex / OpenRouter / GitHubCopilot
+dotnet add package AutoOrg.Runtime.Foundry --prerelease   # or Bedrock / Vertex / OpenRouter / GitHubCopilot / CopilotSdk
 dotnet add package AutoOrg.Contracts.Generator --prerelease
 # Optional: model checker and proof tools, to verify a spec inside your app
 dotnet add package AutoOrg.Verify --prerelease
@@ -221,6 +221,16 @@ app.MapPost("/api/tickets", async (CustomerTicket ticket, CancellationToken ct) 
 app.Run();
 ```
 
+Pass a nonblank correlation ID and a non-null payload dictionary to
+`SubmitExternalAsync`. The engine checks supplied fields before dispatch
+and raises `OrgValueTypeException` for invalid field values. Use the exact
+spelling of an enum member and a nonblank string for each `Id`. Only an
+optional `Int` return type allows an extern to return null.
+
+Await `DisposeAsync()` when the engine is no longer needed. Repeated calls
+share the same shutdown task. Submitting after disposal raises
+`ObjectDisposedException`.
+
 ### Customize a single agent (`RegisterExternalAgent`)
 
 If you want imperative control over one complex agent while keeping `.aorg` capability jails, `turns` ceilings, and memory scopes enforced, register an `AIAgent` factory for that agent:
@@ -240,3 +250,9 @@ engine.RegisterExternalAgent("ResearchAgent", shell =>
 - **[Hosting, Orleans & Mission Control](/sdk/dotnet-hosting):** Configure `bindings/aorg.<env>.toml`, GitHub Copilot SDK, multi-node clustering / Microsoft Orleans, and Mission Control UI.
 - **[Sandboxes & Custom Plugins](/sdk/dotnet-extensibility):** Run custom C# tools inside portable sandboxes, attach custom thread compactors, and register custom memory/storage/model plugins.
 - **[.NET SDK API Reference](/api/):** Auto-generated reference for every public class, interface, and method.
+
+### Local actor state and event retention
+
+The Fabric engine keeps the last 10,000 flight events and 10,000 external outputs in memory. With the local `json_dir` store, it keeps up to 2,048 committed actor states per engine in insertion order. Set `JsonDirActorStateStore.CachedActorLimit` when constructing a store to change that limit (minimum 1). Eviction leaves the actor key indexed for queries and upgrades. A later turn or state query reads the committed state from disk. Full state queries can therefore involve disk reads for many keys.
+
+These limits cover recent events and actor payloads. Durable inbox retention, pending approvals, active timers, and the index of known keys still depend on the workload.

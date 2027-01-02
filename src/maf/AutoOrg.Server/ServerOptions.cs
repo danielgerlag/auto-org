@@ -9,6 +9,8 @@ namespace AutoOrg.Server;
 
 public sealed record AutoOrgServerOptions
 {
+    internal Func<bool>? ReportingStartupErrors { get; init; }
+
     public static string ServerVersion
     {
         get

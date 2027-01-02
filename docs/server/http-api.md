@@ -12,6 +12,7 @@ Every `aorg-server` instance serves a live, **spec-aware OpenAPI 3.1.0** documen
 | Endpoint | Description |
 | :--- | :--- |
 | `GET /openapi.json` | Spec-aware OpenAPI 3.1.0 JSON (platform endpoints + typed schemas for every `.aorg` `msg`) |
+| `POST /v1/verify` | Verify `aorgSource`. Excessive nesting returns HTTP 400 with `ok: false`, `stage: "parse"` and an error message. |
 | `GET /docs` | Interactive API reference UI backed by `/openapi.json` (includes offline fallback renderer) |
 | `GET /healthz` | Health, active org name/version, `contractSha256`, `lawSha256`, cluster mode, pod identity, and `ingress: { inflight, maxInflight, maxWaitersPerKey, inbox: { enabled, depth, oldestAgeSec, dead, handedOff, dispatcherRunning, dispatching, cascading } }` (the inbox fields only when it is on) |
 | `GET /ring` | Live Rendezvous or Orleans silo membership ring |
@@ -22,7 +23,7 @@ Every `aorg-server` instance serves a live, **spec-aware OpenAPI 3.1.0** documen
 | `GET /v1/outbox/retrying`, `GET /v1/outbox/dead` and their operations | Failed outbox deliveries of all actors, except on Orleans (admin credential). See [Failed outbox deliveries](#failed-outbox-deliveries) |
 | `GET /v1/memories/{storeName}` | Inspect canonical and quarantined staged entries |
 | `POST /v1/memories/{storeName}/curate` | Promote or discard quarantined staged entries (`{ "action": "promote" \| "discard", "index": 0 }`). Requires the admin credential (see the [Endpoint security matrix](/server/clustering-and-security#endpoint-security-matrix)) |
-| `GET /v1/role-tasks/pending` | List parked `interactive`, `webhook`, or `deferred` role tasks (including typed `schema`, `contextArgs`, and SLA metadata) |
+| `GET /v1/role-tasks/pending` | Page through parked `interactive`, `webhook`, or `deferred` role tasks (including typed `schema`, `contextArgs`, and SLA metadata). The single-org and aggregate endpoints accept `limit` (default 100, range 1–500) and `offset` (default 0) and return both plus `total` and `pending`. The aggregate groups tasks by org ID. Refresh from offset zero after changing the inbox. |
 | `POST /v1/role-tasks/{taskId}/respond` | Submit a typed `response` object for a parked role task. Requires `signatureHex` (`autoorg.role_task.v1`) when `role_task_hmac_secret` is set, a verified JWT for the role when an OIDC issuer or `jwt_hmac_secret` is set, or `admin_api_key` when neither is set. With none of those configured, the call is accepted only when every listener is bound to localhost; otherwise it returns 401. |
 | `POST /v1/role-tasks/callback` | Webhook role task callback. Requires a valid `autoorg.role_task.v1` HMAC signature in the body. The signed name is `principal` or `principalId`, here and on `respond` |
 | `GET /v1/flights` | Flight log of recent turns, tool calls, and decisions |
@@ -175,7 +176,7 @@ A later stateful turn can commit while its tool batch waits for an earlier write
 | Finished within the wait | `200` | Today's body (`ok, correlationId, envelopeId, ingressPod, externalOutputs`) plus `receiptId`, `status`, `outcome` |
 | Admitted, not finished (async, or the wait expired) | `202` | `{ ok, accepted, receiptId, status, correlationId, envelopeId, lanePosition }` + `Location: /v1/inbox/{receiptId}` + `Retry-After` |
 | Same envelope id, same body | `200`/`202` by status | Same receipt, `X-AutoOrg-Idempotent-Replay: true` |
-| Payload its declared types can't hold (e.g. an `Int` beyond int32), refused before it is queued | `400` | `code: "invalid_payload"` |
+| Invalid supplied fields (including an unknown or incorrectly capitalized enum member, blank `Id` or out-of-range `Int`) or blank correlation ID | `400` | `code: "invalid_payload"` |
 | Same envelope id, different body | `409` | `code: "idempotency_conflict"` |
 | Lane full (`max_lane_depth`, exact) | `429` | `code: "lane_full"`, `Retry-After` |
 | Inbox full (`max_depth`, soft), store unavailable, shutting down | `503` | `code: "scope_full" \| "inbox_unavailable" \| "store_unavailable" \| "shutting_down"`, `Retry-After` |

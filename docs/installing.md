@@ -103,7 +103,7 @@ Only needed if you are embedding `auto-org` inside your own `.NET` or `Python` s
 
 ```bash
 dotnet add package AutoOrg.Runtime.Maf --prerelease
-dotnet add package AutoOrg.Runtime.Foundry --prerelease   # or Bedrock / Vertex / OpenRouter / GitHubCopilot
+dotnet add package AutoOrg.Runtime.Foundry --prerelease   # or Bedrock / Vertex / OpenRouter / GitHubCopilot / CopilotSdk
 dotnet add package AutoOrg.Contracts.Generator --prerelease
 ```
 

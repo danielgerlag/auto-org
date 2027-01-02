@@ -751,13 +751,13 @@
                    <div style="font-size:10.5px; color:var(--muted); margin-bottom:3px;">#${idx} by <strong>${escapeHtml(it.proposedBy || 'agent')}</strong></div>
                    <pre class="code-view" style="margin:0 0 6px;">${escapeHtml(it.entry || '')}</pre>
                    <div style="display:flex; gap:6px;">
-                     <button class="btn approve" style="padding:3px 8px; font-size:11px;" onclick="curateMemory('${storeName}','promote',${idx})">Promote</button>
-                     <button class="btn reject" style="padding:3px 8px; font-size:11px;" onclick="curateMemory('${storeName}','discard',${idx})">Discard</button>
+                     <button class="btn approve" style="padding:3px 8px; font-size:11px;" data-store="${escapeHtml(storeName)}" data-curate="promote" data-index="${idx}">Promote</button>
+                     <button class="btn reject" style="padding:3px 8px; font-size:11px;" data-store="${escapeHtml(storeName)}" data-curate="discard" data-index="${idx}">Discard</button>
                    </div>
                  </div>`).join('')}
                <div style="display:flex; gap:6px; margin-top:6px;">
-                 <button class="btn approve" onclick="curateMemory('${storeName}','promote')">Promote All</button>
-                 <button class="btn reject" onclick="curateMemory('${storeName}','discard')">Discard All</button>
+                 <button class="btn approve" data-store="${escapeHtml(storeName)}" data-curate="promote">Promote All</button>
+                 <button class="btn reject" data-store="${escapeHtml(storeName)}" data-curate="discard">Discard All</button>
                </div>
              </div>`
           : '';
@@ -779,6 +779,13 @@
       pane.innerHTML = html || '<div class="card-box"><p style="color:var(--muted)">No active actor instances yet. Dispatch a scenario below!</p></div>';
       if (state.selectedNodeId) renderInspector();
     }
+
+    document.getElementById('pane-states').addEventListener('click', event => {
+      const button = event.target.closest('button[data-curate]');
+      if (!button) return;
+      const { store, curate, index } = button.dataset;
+      window.curateMemory(store, curate, index === undefined ? null : Number(index));
+    });
 
     window.curateMemory = async (storeName, action, index = null) => {
       const payload = index === null ? { action } : { action, index };

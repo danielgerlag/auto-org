@@ -49,11 +49,12 @@ internal static class RoleTaskHttp
             var tasks = org.RoleTasks;
             try
             {
-                var pending = await ListAsync(org, ctx.RequestAborted);
+                var (limit, offset) = Page(ctx);
+                var (pending, total) = await ListAsync(org, offset, limit, ctx.RequestAborted);
                 if (tasks.Webhook is not null)
-                    return Results.Json(org.Body(("mode", "webhook"), ("pending", pending)));
+                    return Results.Json(org.Body(("mode", "webhook"), ("pending", pending), ("total", total), ("limit", limit), ("offset", offset)));
                 var interactive = tasks.Deferred is null && tasks.Interactive.InteractiveMode;
-                return Results.Json(org.Body(("mode", interactive ? "interactive" : "deferred"), ("interactive", interactive), ("pending", pending)));
+                return Results.Json(org.Body(("mode", interactive ? "interactive" : "deferred"), ("interactive", interactive), ("pending", pending), ("total", total), ("limit", limit), ("offset", offset)));
             }
             catch (Exception ex) when (tasks.Grains is not null && OrleansRoleTaskHttpErrors.IsTransientOrleansFailure(ex))
             {
@@ -75,15 +76,28 @@ internal static class RoleTaskHttp
     public static void MapAll(WebApplication app, ServerSecurityPolicy security, Func<IEnumerable<ServedOrg>> orgs)
         => app.MapRead(security, "/v1/role-tasks/pending", async ctx =>
         {
+            var (limit, offset) = Page(ctx);
             var pending = new List<object>();
-            foreach (var org in orgs())
-                foreach (var task in await ListAsync(org, ctx.RequestAborted))
+            var total = 0;
+            foreach (var org in orgs().OrderBy(o => o.OrgId, StringComparer.Ordinal))
+            {
+                var (rows, count) = await ListAsync(org, Math.Max(0, offset - total), limit - pending.Count, ctx.RequestAborted);
+                foreach (var task in rows)
                     pending.Add(org.Body([.. task.Select(field => (field.Key, field.Value))]));
-            return Results.Json(new { pending });
+                total += count;
+            }
+            return Results.Json(new { pending, total, limit, offset });
         });
 
-    private static async Task<List<Dictionary<string, object?>>> ListAsync(ServedOrg org, CancellationToken ct)
+    private static (int Limit, int Offset) Page(HttpContext ctx) => (
+        int.TryParse(ctx.Request.Query["limit"], out var limit) ? Math.Clamp(limit, 1, 500) : 100,
+        int.TryParse(ctx.Request.Query["offset"], out var offset) ? Math.Max(0, offset) : 0);
+
+    private static async Task<(List<Dictionary<string, object?>> Rows, int Total)> ListAsync(ServedOrg org, int offset, int limit, CancellationToken ct)
     {
+        (List<Dictionary<string, object?>>, int) Slice<T>(IReadOnlyList<T> rows, Func<T, Dictionary<string, object?>> view)
+            => (rows.Skip(offset).Take(limit).Select(view).ToList(), rows.Count);
+
         static Dictionary<string, object?> View(string taskId, string correlationId, string actorName, string? actorKey, string roleName, string taskName,
             string boundHash, object? contextArgs, object? schema, object? actorStateSnapshot, params (string Name, object? Value)[] more)
         {
@@ -97,13 +111,16 @@ internal static class RoleTaskHttp
         }
 
         if (org.RoleTasks.Webhook is { } webhook)
-            return [.. webhook.ListPending().Select(t => View(t.GateId, t.CorrelationId, t.ActorName, t.ActorKey, t.RoleName, t.TaskName, t.BoundHash,
-                t.ContextArgs, t.Schema, t.ActorStateSnapshot, ("expiresAt", t.ExpiresAt)))];
+            return Slice(webhook.ListPending().OrderBy(t => t.GateId, StringComparer.Ordinal).ToArray(), t => View(t.GateId, t.CorrelationId, t.ActorName, t.ActorKey, t.RoleName, t.TaskName, t.BoundHash,
+                t.ContextArgs, t.Schema, t.ActorStateSnapshot, ("expiresAt", t.ExpiresAt)));
         if (org.RoleTasks.Deferred is { } deferred)
-            return [.. (await deferred.ListAsync(ct)).Select(t => View(t.TaskId, t.CorrelationId, t.ActorName, t.ActorKey, t.RoleName, t.TaskName, t.BoundHash,
-                t.ContextArgs, t.Schema, t.ActorStateSnapshot, ("requestedAt", t.RequestedAt), ("expiresAt", t.ExpiresAt), ("resolving", t.Resolving)))];
-        return [.. org.RoleTasks.Interactive.GetPending().Select(t => View(t.TaskId, t.CorrelationId, t.ActorName, t.ActorKey, t.RoleName, t.TaskName, t.BoundHash,
-            t.ContextArgs, t.Schema, t.ActorStateSnapshot, ("requestedAt", t.RequestedAt), ("rootEnvelopeId", t.RootEnvelopeId)))];
+        {
+            var page = await deferred.PageAsync(offset, limit, ct);
+            return (page.Rows.Select(t => View(t.TaskId, t.CorrelationId, t.ActorName, t.ActorKey, t.RoleName, t.TaskName, t.BoundHash,
+                t.ContextArgs, t.Schema, t.ActorStateSnapshot, ("requestedAt", t.RequestedAt), ("expiresAt", t.ExpiresAt), ("resolving", t.Resolving))).ToList(), page.Total);
+        }
+        return Slice(org.RoleTasks.Interactive.GetPending(), t => View(t.TaskId, t.CorrelationId, t.ActorName, t.ActorKey, t.RoleName, t.TaskName, t.BoundHash,
+            t.ContextArgs, t.Schema, t.ActorStateSnapshot, ("requestedAt", t.RequestedAt), ("rootEnvelopeId", t.RootEnvelopeId)));
     }
 
     private sealed record Decision(JsonObject Body, string Principal, string? Reason, string Signature);
@@ -115,6 +132,9 @@ internal static class RoleTaskHttp
         if (org is null) return Unresolved(refusal!.Status, refusal.Error);
         if (!ServerJsonHelpers.TryParseJsonObject(rawBody, out var body, out var parseError))
             return Unresolved(StatusCodes.Status400BadRequest, parseError);
+        foreach (var field in new[] { "reason", "principal", "principalId", "signatureHex", "responseSha256" })
+            if (body![field] is { } node && (node is not JsonValue value || !value.TryGetValue<string>(out _)))
+                return Unresolved(StatusCodes.Status400BadRequest, $"{field} must be a string.");
         return await handle(org, new Decision(body!, Text("principal") ?? Text("principalId") ?? "operator@local", body!["reason"]?.GetValue<string>(), Text("signatureHex") ?? ""));
 
         string? Text(string name) => body![name]?.GetValue<string>() is { Length: > 0 } text ? text : null;

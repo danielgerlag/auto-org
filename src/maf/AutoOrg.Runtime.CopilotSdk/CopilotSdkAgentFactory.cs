@@ -11,8 +11,9 @@ using Microsoft.Agents.AI.GitHub.Copilot;
 using Microsoft.Extensions.AI;
 using AutoOrg.Runtime;
 using AutoOrg.Runtime.Maf;
+using AutoOrg.Runtime.Foundry;
 
-namespace AutoOrg.Runtime.Foundry;
+namespace AutoOrg.Runtime.CopilotSdk;
 
 /// <summary>
 /// Tracks live turn & token usage for a single Copilot SDK agent activation and cancels the run

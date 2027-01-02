@@ -384,8 +384,12 @@ public static class RandomRuntimeWalker
                 }
                 case InvokePreCommitToolEffect te:
                 {
-                    if (!session.PendingResultIsBound) return true;
                     var type = m.Spec.Tools.FirstOrDefault(t => t.Name == te.ToolName)?.OpDecls.FirstOrDefault(o => o.Name == te.OpName)?.ReturnType ?? "Str";
+                    if (!session.PendingResultIsBound)
+                    {
+                        if (type == "Int") value = 0;
+                        return true;
+                    }
                     if (m.UserBound(te.OpName) is { } pinned) value = pinned[rng.Next(pinned.Count)];
                     else value = type == "Str" && rng.NextDouble() < 0.6 ? (rng.NextDouble() < 0.5 ? "Passed" : "Failed") : RandomValue(type, te.OpName);
                     return true;

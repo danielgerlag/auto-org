@@ -137,7 +137,7 @@ class DeliveryGraph:
                 answer = self.role_task_handler(parked[1].interrupts[0].value)
                 if not self._leases.verify_acquisition(lease):
                     return False
-                graph_input: Any = Command(resume=answer)
+                graph_input: Any = self._resume_command(approval.request, answer)
             else:
                 graph_input = self._dispatch_recovered(committed, thread_id, lease)
         except BaseException as exc:
@@ -146,9 +146,16 @@ class DeliveryGraph:
         self._run(corr_id, thread_id, graph_input, recovery_lease=lease)
         return True
 
-    def resume(self, correlation_id: str, thread_id: str, answer: dict[str, Any]) -> dict[str, Any]:
+    def _resume_command(self, request: dict[str, Any], answer: dict[str, Any]) -> Command:
+        # LangGraph persists resume values before the interrupted node runs. Reject a bad answer
+        # here so it cannot be replayed by the checkpointer on every subsequent attempt.
+        self._dispatcher.validate_role_answer(request, answer)
+        return Command(resume=answer)
+
+    def resume(self, correlation_id: str, thread_id: str, request: dict[str, Any],
+               answer: dict[str, Any]) -> dict[str, Any]:
         """Continues a parked thread with the answer to its approval."""
-        return self._run(correlation_id, thread_id, Command(resume=answer))
+        return self._run(correlation_id, thread_id, self._resume_command(request, answer))
 
     def report_forwarded_outcome(self, envelope_id: str, outcome: str | None, executed_pod: str | None) -> None:
         if not envelope_id:
@@ -208,8 +215,9 @@ class DeliveryGraph:
                 answer = self.role_task_handler(result["__interrupt__"][0].value)
                 if lease is not None and not self._leases.verify_acquisition(lease):
                     break
+                command = self._resume_command(approval.request, answer)
                 held = approval = None  # The next graph step may acquire additional batches.
-                result = self._graph.invoke(Command(resume=answer), config=config)
+                result = self._graph.invoke(command, config=config)
         except BaseException as exc:
             # A failed handler belongs to the batch that asked. The graph's steps record their own failures.
             self._abort(exc, self._leases.thread_leases(thread_id) if held is None else held,

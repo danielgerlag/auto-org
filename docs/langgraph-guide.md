@@ -133,6 +133,13 @@ for ev in engine.get_external_outputs("T-250"):
     print(ev["msg_type"], ev["payload"])
 ```
 
+Pass a nonblank string for `correlation_id` and a mapping for `payload`.
+The engine checks supplied fields before dispatch and raises
+`OrgValueTypeError` for invalid field values. Use the exact spelling of
+an enum member and a nonblank string for each `Id`. A boolean cannot stand
+in for a number. An extern declared to return `Int` must return an integer
+value. Use an optional return type to allow `None`.
+
 ---
 
 ## 5. Async pause and resume over HTTP (FastAPI and native `interrupt()`)
@@ -184,6 +191,11 @@ def respond_role_task(ticket_id: str, approved: bool, principal: str, reason: st
     engine.resume_role_task(ticket_id, {"response": {"approved": approved, "reason": reason}, "principal": principal, "reason": reason})
     return {"status": "resumed", "outputs": engine.get_external_outputs(ticket_id)}
 ```
+
+If an answer fails schema validation, `resume_role_task()` raises `ValueError` and leaves
+the gate open. Retry with a corrected answer and the same correlation ID.
+After `engine.close()`, both `submit_external()` and `resume_role_task()` raise
+`RuntimeError`. Use a new engine for further requests.
 
 The approval endpoint above shows the resume mechanism only. Before exposing it, authenticate the caller and authorize `principal` for the pending role; never trust a public query parameter as proof of approval.
 

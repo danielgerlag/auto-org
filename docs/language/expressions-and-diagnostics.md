@@ -24,6 +24,19 @@ Listed from **lowest** precedence (binds loosest) to **highest** precedence (bin
 | 7 | `.` (member access) | Left | Record / `Judgment` / Message | Field value |
 | 8 (highest) | `( ... )`, `{ ... }`, literals, identifiers, calls, `tunable(...)` | Primary | - | Value |
 
+### Nesting limits
+
+The .NET parser accepts up to 200 levels of recursive syntax, including
+grouping parentheses. Actor branches have a separate limit of 24 levels.
+Each `else if` and each successive `match` arm adds a branch level.
+The same branch limit applies after action expansion. During expansion,
+the parser allows up to 64 nested action calls and branch blocks combined.
+
+The parser also checks the depth of the expression tree so it can fit in
+the JSON representation used for verification. A long chain of operators
+can reach this limit even without parentheses. Split the expression into
+smaller steps if the diagnostic mentions the IR depth limit.
+
 ### Equality and set operator semantics
 
 - `==` and `!=`: Compare booleans, numeric values across `Int`/`Float` numerically (`5 == 5.0` is `true`), sets by element equality, and strings/enums by ordinal equality.

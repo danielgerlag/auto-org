@@ -241,11 +241,19 @@ public sealed class IngressInbox : IAsyncDisposable
     private async Task<IngressAdmitted> AdmitCoreAsync(IngressSubmission submission, Activity? activity, CancellationToken ct)
     {
         var env = submission.Envelope;
+        if (string.IsNullOrWhiteSpace(env.CorrelationId) || env.Payload is null)
+            throw Reject(400, IngressRejectedException.InvalidPayload, null,
+                "A nonblank correlation ID and a payload are required.", activity);
         // A payload its declared types can't hold (e.g. an Int beyond int32) is the client's error: refuse it before it is queued.
-        var msgDecl = _engine.ActiveBundle.Spec.Messages.FirstOrDefault(m => m.Name == env.MsgType);
+        var spec = _engine.ActiveBundle.Spec;
+        var msgDecl = spec.Messages.FirstOrDefault(m => m.Name == env.MsgType);
         if (msgDecl is not null)
         {
-            try { env = env with { Payload = OrgValueTypes.CoercePayload(env.Payload, msgDecl) }; }
+            try
+            {
+                OrgValueTypes.ValidateIngressPayload(spec, env.MsgType, env.Payload);
+                env = env with { Payload = OrgValueTypes.CoercePayload(env.Payload, msgDecl) };
+            }
             catch (OrgValueTypeException ex)
             {
                 activity?.SetTag("org.ingress.decision", "rejected");
@@ -309,7 +317,7 @@ public sealed class IngressInbox : IAsyncDisposable
 
     private IngressRejectedException Reject(int status, string code, int? retryAfter, string message, Activity? activity, string? reason = null)
     {
-        activity?.SetTag("org.ingress.decision", status == 409 ? "conflict" : "throttled");
+        activity?.SetTag("org.ingress.decision", status == 400 ? "rejected" : status == 409 ? "conflict" : "throttled");
         OrgTelemetry.IngressRejected.Add(1, _orgTag, new("reason", reason ?? code));
         _engine.RecordIngressEvent("system", "INGRESS_REJECTED", $"{code}: {message}");
         return new IngressRejectedException(status, code, retryAfter, message);

@@ -181,29 +181,29 @@ public static class AorgSyntax
         }
     }
 
-    private static IEnumerable<Expr> StatementExpressions(IReadOnlyList<ActorStmt> stmts)
+    private static IEnumerable<Expr> StatementExpressions(IReadOnlyList<ActorStmt> stmts) =>
+        StaticAnalyzer.FlattenStmts(stmts).SelectMany(DirectExpressions);
+
+    internal static IEnumerable<Expr> DirectExpressions(ActorStmt s)
     {
-        foreach (var s in StaticAnalyzer.FlattenStmts(stmts))
+        switch (s)
         {
-            switch (s)
-            {
-                case RequireStmt r: yield return r.Condition; break;
-                case StashUntilStmt su: yield return su.Condition; break;
-                case AssignStmt a: yield return a.Value; break;
-                case LetJudgeStmt lj: foreach (var x in lj.Args) yield return x; break;
-                case LetDecideStmt ld: foreach (var x in ld.Args) yield return x; break;
-                case LetExternStmt le: foreach (var x in le.Args) yield return x; break;
-                case LetCallStmt lc: foreach (var x in lc.Args) yield return x; break;
-                case AppendMemoryStmt am: yield return am.EntryExpr; break;
-                case CurateMemoryStmt cm: yield return cm.EntryExpr; break;
-                case EmitStmt em: foreach (var x in em.Args) yield return x; break;
-                case AssignRoleTaskStmt rt:
-                    foreach (var x in rt.Args) yield return x;
-                    yield return rt.RolesExpr;
-                    if (rt.PayloadHashExpr is not null) yield return rt.PayloadHashExpr;
-                    break;
-                case IfStmt ifs: yield return ifs.Condition; break;
-            }
+            case RequireStmt r: yield return r.Condition; break;
+            case StashUntilStmt su: yield return su.Condition; break;
+            case AssignStmt a: yield return a.Value; break;
+            case LetJudgeStmt lj: foreach (var x in lj.Args) yield return x; break;
+            case LetDecideStmt ld: foreach (var x in ld.Args) yield return x; break;
+            case LetExternStmt le: foreach (var x in le.Args) yield return x; break;
+            case LetCallStmt lc: foreach (var x in lc.Args) yield return x; break;
+            case AppendMemoryStmt am: yield return am.EntryExpr; break;
+            case CurateMemoryStmt cm: yield return cm.EntryExpr; break;
+            case EmitStmt em: foreach (var x in em.Args) yield return x; break;
+            case AssignRoleTaskStmt rt:
+                foreach (var x in rt.Args) yield return x;
+                yield return rt.RolesExpr;
+                if (rt.PayloadHashExpr is not null) yield return rt.PayloadHashExpr;
+                break;
+            case IfStmt ifs: yield return ifs.Condition; break;
         }
     }
 

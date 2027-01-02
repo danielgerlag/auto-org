@@ -190,6 +190,16 @@ public sealed class DeferredRoleTaskInbox : IRoleTaskHandler
         return await _store.ListAsync(_scope, ct).ConfigureAwait(false);
     }
 
+    internal async Task<(IReadOnlyList<DeferredRoleTaskRecord> Rows, int Total)> PageAsync(int offset, int limit, CancellationToken ct)
+    {
+        await SweepExpiredAsync(ct: ct).ConfigureAwait(false);
+        if (_store is JsonFileDeferredRoleTaskStore files) return files.Page(_scope, offset, limit);
+        if (_store is PostgresDeferredRoleTaskStore postgres)
+            return await postgres.PageAsync(_scope, offset, limit, ct).ConfigureAwait(false);
+        var rows = await _store.ListAsync(_scope, ct).ConfigureAwait(false);
+        return (rows.Skip(offset).Take(limit).ToArray(), rows.Count);
+    }
+
     public async Task<IReadOnlyList<DeferredRoleTaskTimeoutEvent>> SweepExpiredAsync(
         Func<DeferredRoleTaskTimeoutEvent, Task>? onTimeout = null,
         CancellationToken ct = default)
@@ -724,7 +734,7 @@ public sealed class InMemoryDeferredRoleTaskStore : IDeferredRoleTaskStore
         IReadOnlyList<DeferredRoleTaskRecord> rows = _rows
             .Where(kv => kv.Key.StartsWith(prefix, StringComparison.Ordinal))
             .Select(kv => kv.Value)
-            .OrderBy(r => r.RequestedAt)
+            .OrderBy(r => r.RequestedAt).ThenBy(r => r.TaskId, StringComparer.Ordinal)
             .ToArray();
         return Task.FromResult(rows);
     }
@@ -857,29 +867,95 @@ public sealed class JsonFileDeferredRoleTaskStore : IDeferredRoleTaskStore
         lock (_gate) _mountedAt = _gate.Revision;
     }
 
+    // A parked task is usually appended once and read many times. Keep a bounded
+    // index over our last atomic write. Check the exact bytes under the path gate
+    // so a second mount or a file replacement can never be masked by a stale index.
+    private const int MaxSnapshotBytes = 8 * 1024 * 1024;
+    private sealed record Row(string Scope, string TaskId, DateTimeOffset RequestedAt, DateTimeOffset? ExpiresAt, int Start, int Length);
+    private sealed class Snapshot
+    {
+        public readonly MemoryStream Bytes = new();
+        public readonly List<Row> Rows = [];
+        public ReadOnlyMemory<byte> Json => Bytes.GetBuffer().AsMemory(0, (int)Bytes.Length);
+
+        public void Append(DeferredRoleTaskRecord task)
+        {
+            Bytes.Position = Math.Max(0, Bytes.Length - 1);
+            Bytes.WriteByte(Rows.Count == 0 ? (byte)'[' : (byte)',');
+            var start = (int)Bytes.Position;
+            JsonSerializer.Serialize(Bytes, task, JsonOpts);
+            Rows.Add(new(task.Scope, task.TaskId, task.RequestedAt, task.Resolving ? null : task.ExpiresAt, start, (int)Bytes.Position - start));
+            Bytes.WriteByte((byte)']');
+        }
+
+        public DeferredRoleTaskRecord Decode(Row row)
+            => JsonSerializer.Deserialize<DeferredRoleTaskRecord>(Json.Span.Slice(row.Start, row.Length), JsonOpts)!;
+    }
+
+    private Snapshot? _snapshot;
+
+    private Snapshot? CurrentSnapshot()
+    {
+        if (_snapshot is { } current && File.Exists(_path) && AtomicFileIO.Matches(_path, current.Json)) return current;
+        _snapshot = null;
+        return null;
+    }
+
     public Task UpsertAsync(DeferredRoleTaskRecord record, CancellationToken ct)
     {
         lock (_gate)
         {
-            var rows = Read();
-            if (rows.Any(r => r.Scope == record.Scope && r.TaskId == record.TaskId)) return Task.CompletedTask;
-            rows.Add(_gate.ForInsert(record, _mountedAt));
-            Write(rows);
+            var snapshot = CurrentSnapshot();
+            if (snapshot is null)
+            {
+                var rows = Read();
+                if (rows.Any(r => r.Scope == record.Scope && r.TaskId == record.TaskId)) return Task.CompletedTask;
+                snapshot = new Snapshot();
+                foreach (var row in rows) snapshot.Append(row);
+            }
+            else if (snapshot.Rows.Any(r => r.Scope == record.Scope && r.TaskId == record.TaskId)) return Task.CompletedTask;
+
+            // On a serialization or IO failure the next operation must reread disk.
+            _snapshot = null;
+            snapshot.Append(_gate.ForInsert(record, _mountedAt));
+            AtomicFileIO.WriteBytes(_path, snapshot.Json.Span);
+            if (snapshot.Json.Length <= MaxSnapshotBytes) _snapshot = snapshot;
         }
         return Task.CompletedTask;
+    }
+
+    internal (IReadOnlyList<DeferredRoleTaskRecord> Rows, int Total) Page(string scope, int offset, int limit)
+    {
+        lock (_gate)
+        {
+            if (CurrentSnapshot() is { } snapshot)
+            {
+                var rows = snapshot.Rows.Where(r => r.Scope == scope).ToArray();
+                return (rows.OrderBy(r => r.RequestedAt).ThenBy(r => r.TaskId, StringComparer.Ordinal)
+                    .Skip(offset).Take(limit).Select(snapshot.Decode).ToArray(), rows.Length);
+            }
+            var all = Read().Where(r => r.Scope == scope).ToArray();
+            return (all.OrderBy(r => r.RequestedAt).ThenBy(r => r.TaskId, StringComparer.Ordinal)
+                .Skip(offset).Take(limit).ToArray(), all.Length);
+        }
     }
 
     public Task<IReadOnlyList<DeferredRoleTaskRecord>> ListAsync(string scope, CancellationToken ct)
     {
         lock (_gate)
-            return Task.FromResult<IReadOnlyList<DeferredRoleTaskRecord>>(Read().Where(r => r.Scope == scope).OrderBy(r => r.RequestedAt).ToArray());
+            return Task.FromResult<IReadOnlyList<DeferredRoleTaskRecord>>(Read().Where(r => r.Scope == scope).OrderBy(r => r.RequestedAt).ThenBy(r => r.TaskId, StringComparer.Ordinal).ToArray());
     }
 
     public Task<IReadOnlyList<DeferredRoleTaskRecord>> ListExpiredAsync(string scope, DateTimeOffset now, CancellationToken ct)
     {
         lock (_gate)
+        {
+            if (CurrentSnapshot() is { } snapshot)
+                return Task.FromResult<IReadOnlyList<DeferredRoleTaskRecord>>(snapshot.Rows
+                    .Where(r => r.Scope == scope && r.ExpiresAt <= now).OrderBy(r => r.ExpiresAt).Select(snapshot.Decode).ToArray());
             return Task.FromResult<IReadOnlyList<DeferredRoleTaskRecord>>(
                 Read().Where(r => r.Scope == scope && !r.Resolving && r.IsExpired(now)).OrderBy(r => r.ExpiresAt).ToArray());
+        }
     }
 
     public Task<DeferredRoleTaskRecord?> FindAsync(string scope, string taskId, CancellationToken ct)
@@ -1081,11 +1157,39 @@ public sealed class PostgresDeferredRoleTaskStore : IDeferredRoleTaskStore
         await tx.CommitAsync(ct).ConfigureAwait(false);
     }
 
+    internal async Task<(IReadOnlyList<DeferredRoleTaskRecord> Rows, int Total)> PageAsync(
+        string scope, int offset, int limit, CancellationToken ct)
+    {
+        await using var conn = await _db.OpenConnectionAsync(ct).ConfigureAwait(false);
+        // One statement keeps count and data on the same snapshot even when the page is empty.
+        await using var cmd = new NpgsqlCommand("""
+            SELECT totals.n, page.payload_json::text
+            FROM (SELECT count(*)::int AS n FROM autoorg_pending_role_tasks WHERE scope = @scope) totals
+            LEFT JOIN (
+                SELECT requested_at, task_id, payload_json FROM autoorg_pending_role_tasks
+                WHERE scope = @scope ORDER BY requested_at, task_id LIMIT @take OFFSET @skip
+            ) page ON true
+            ORDER BY page.requested_at, page.task_id
+            """, conn);
+        cmd.Parameters.AddWithValue("scope", scope);
+        cmd.Parameters.AddWithValue("take", limit);
+        cmd.Parameters.AddWithValue("skip", offset);
+        var rows = new List<DeferredRoleTaskRecord>();
+        await using var reader = await cmd.ExecuteReaderAsync(ct).ConfigureAwait(false);
+        int total = 0;
+        while (await reader.ReadAsync(ct).ConfigureAwait(false))
+        {
+            total = reader.GetInt32(0);
+            if (!reader.IsDBNull(1)) rows.Add(JsonSerializer.Deserialize<DeferredRoleTaskRecord>(reader.GetString(1), JsonOpts)!);
+        }
+        return (rows, total);
+    }
+
     public async Task<IReadOnlyList<DeferredRoleTaskRecord>> ListAsync(string scope, CancellationToken ct)
     {
         await using var conn = await _db.OpenConnectionAsync(ct).ConfigureAwait(false);
         await using var cmd = new NpgsqlCommand(
-            "SELECT payload_json::text FROM autoorg_pending_role_tasks WHERE scope = @scope ORDER BY requested_at", conn);
+            "SELECT payload_json::text FROM autoorg_pending_role_tasks WHERE scope = @scope ORDER BY requested_at, task_id", conn);
         cmd.Parameters.AddWithValue("scope", scope);
         var rows = new List<DeferredRoleTaskRecord>();
         await using var reader = await cmd.ExecuteReaderAsync(ct).ConfigureAwait(false);
