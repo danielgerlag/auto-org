@@ -151,6 +151,28 @@ public sealed class OrgFabricEngineDisposalTests
         await engine.DisposeAsync();
     }
 
+    [Fact]
+    public async Task Submission_ShutdownDuringInputRecordingDoesNotRejectAnAdmittedTurn()
+    {
+        var externs = new BlockingExtern();
+        var gate = externs.Gates[1] = new Gate(1);
+        await using var engine = Engine(externs);
+        Task? stopping = null;
+        engine.OnSignal += signal =>
+        {
+            if (signal.CorrelationId == "K" && signal.Type == "node_status")
+                stopping ??= engine.DisposeAsync().AsTask();
+        };
+        var turn = Submit(engine, "K", 1, "e1");
+        await gate.Entered.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.NotNull(stopping);
+        Assert.False(stopping.IsCompleted);
+        gate.Release.TrySetResult();
+        await Task.WhenAll(turn, stopping).WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.Equal(1, engine.GetActorState("Worker", "K")!["last"]);
+        Assert.Single(engine.FlightLog, e => e.CorrelationId == "K" && e.EventKind == "EXTERNAL_IN");
+    }
+
     [Theory]
     [InlineData(false)]
     [InlineData(true)]

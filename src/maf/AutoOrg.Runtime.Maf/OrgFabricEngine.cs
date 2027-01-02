@@ -857,20 +857,29 @@ public sealed class OrgFabricEngine : IOrgIngressEngine, IOutboxStatsSource, IAs
         int hopCount,
         string? rootEnvelopeId = null)
     {
-        ValidateSubmission(correlationId, msgType, payload);
-        var context = _enclosing.Begin();
-        context = context with
+        var delivery = EnterDelivery(ct);
+        try
         {
-            InboxRoot = rootEnvelopeId ?? context.InboxRoot,
-            HopCount = hopCount,
-            IngressRoot = ingressRoot,
-            // Nobody reads this list: the caller asked to leave the batches for recovery.
-            Committed = receiverCommitOnly ? [] : null
-        };
-        var id = envelopeId ?? $"env_{Guid.NewGuid():N}"[..16];
-        var env = new OrgEnvelope(id, correlationId, externalSender, target, msgType, payload, context.InboxRoot ?? id);
-        RecordExternalInput(env);
-        return TrackDeliveryAsync(token => RouteAsync(env, context, token), ct);
+            ValidateSubmission(correlationId, msgType, payload, allowClosing: true);
+            var context = _enclosing.Begin();
+            context = context with
+            {
+                InboxRoot = rootEnvelopeId ?? context.InboxRoot,
+                HopCount = hopCount,
+                IngressRoot = ingressRoot,
+                // Nobody reads this list: the caller asked to leave the batches for recovery.
+                Committed = receiverCommitOnly ? [] : null
+            };
+            var id = envelopeId ?? $"env_{Guid.NewGuid():N}"[..16];
+            var env = new OrgEnvelope(id, correlationId, externalSender, target, msgType, payload, context.InboxRoot ?? id);
+            RecordExternalInput(env);
+            return RunTrackedAsync(delivery, token => RouteAsync(env, context, token));
+        }
+        catch
+        {
+            delivery.Dispose();
+            throw;
+        }
     }
 
     /// <summary>

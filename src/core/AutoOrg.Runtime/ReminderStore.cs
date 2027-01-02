@@ -612,7 +612,7 @@ public sealed class ReminderScheduler : IAsyncDisposable
                 Interlocked.Exchange(ref _armedDeadline, long.MaxValue);
                 Interlocked.Increment(ref _cycleCount);
                 var due = await _store.ClaimDueAsync(ct: token).ConfigureAwait(false);
-                // Always finish dispatching every already-claimed tick before honoring shutdown so claimed reminders are never dropped!
+                // Drain claimed ticks while active; if cancellation arrives, leave the rest unacknowledged for store lease expiry and redelivery.
                 foreach (var tick in due)
                 {
                     if (token.IsCancellationRequested) break;
