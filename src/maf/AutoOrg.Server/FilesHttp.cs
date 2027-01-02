@@ -148,13 +148,10 @@ internal static class FilesHttp
             var (tooLarge, rawBody) = await ServerSecurityPolicy.TryReadBoundedBodyAsync(ctx, ct).ConfigureAwait(false);
             if (tooLarge)
                 return (null, new IngressRefusal(413, $"Request body exceeds maximum size ({ServerSecurityPolicy.MaxIngressBodyBytes} bytes)."));
-            if (!ServerJsonHelpers.TryParseJsonObject(rawBody, out var obj, out var parseErr))
-            {
-                if (!security.VerifyIngress(ctx, rawBody, out var authErr))
-                    return (null, new IngressRefusal(401, authErr));
-                return (null, new IngressRefusal(400, parseErr));
-            }
-            var payload = ServerJsonHelpers.ConvertPayload(obj!["payload"]?.AsObject());
+            if (!ServerJsonHelpers.TryParseJsonObject(rawBody, out var obj, out var parseErr, rejectDuplicateProperties: true))
+                return (null, InvalidEnvelope(ctx, security, rawBody, parseErr));
+            if (!ReadEnvelopePayload(obj!, allowMissingPayload: false, out var payload, out var fieldErr))
+                return (null, InvalidEnvelope(ctx, security, rawBody, fieldErr));
             return (new ParsedIngressBody(rawBody, obj!, payload, []), null);
         }
 
@@ -226,15 +223,17 @@ internal static class FilesHttp
 
         rawEnvelope ??= "{}";
         var signedBody = SignedRoleTaskVerifier.ComputeMultipartSigningBody(rawEnvelope, attachmentManifest);
-        if (!ServerJsonHelpers.TryParseJsonObject(rawEnvelope, out var envObj, out var envErr))
+        if (!ServerJsonHelpers.TryParseJsonObject(rawEnvelope, out var envObj, out var envErr, rejectDuplicateProperties: true))
         {
             await CleanupAsync(files, scope, uploadedIds).ConfigureAwait(false);
-            if (!security.VerifyIngress(ctx, signedBody, out var authErr))
-                return (null, new IngressRefusal(401, authErr));
-            return (null, new IngressRefusal(400, envErr));
+            return (null, InvalidEnvelope(ctx, security, signedBody, envErr));
+        }
+        if (!ReadEnvelopePayload(envObj!, allowMissingPayload: true, out var mergedPayload, out var fieldError))
+        {
+            await CleanupAsync(files, scope, uploadedIds).ConfigureAwait(false);
+            return (null, InvalidEnvelope(ctx, security, signedBody, fieldError));
         }
 
-        var mergedPayload = ServerJsonHelpers.ConvertPayload(envObj!["payload"]?.AsObject());
         var msgDecl = spec.Messages.FirstOrDefault(m => string.Equals(m.Name, msgType, StringComparison.Ordinal));
         var fieldDecls = msgDecl?.Fields.ToDictionary(f => f.Name, StringComparer.Ordinal);
 
@@ -265,6 +264,38 @@ internal static class FilesHttp
 
         return (new ParsedIngressBody(signedBody, envObj!, mergedPayload, uploadedIds), null);
     }
+
+    private static bool ReadEnvelopePayload(JsonObject envelope, bool allowMissingPayload, out Dictionary<string, object?> payload, out string error)
+    {
+        payload = new(StringComparer.Ordinal);
+        error = "";
+        foreach (var name in new[] { "sender", "correlationId", "envelopeId" })
+        {
+            if (envelope.TryGetPropertyValue(name, out var node) && (node is not JsonValue value || !value.TryGetValue<string>(out _)))
+            {
+                error = $"{name} must be a JSON string.";
+                return false;
+            }
+        }
+        if (!envelope.TryGetPropertyValue("payload", out var field))
+        {
+            if (allowMissingPayload) return true;
+            error = "payload must be a JSON object.";
+            return false;
+        }
+        if (field is not JsonObject obj)
+        {
+            error = "payload must be a JSON object.";
+            return false;
+        }
+        payload = ServerJsonHelpers.ConvertPayload(obj);
+        return true;
+    }
+
+    private static IngressRefusal InvalidEnvelope(HttpContext ctx, ServerSecurityPolicy security, string rawBody, string error)
+        => !security.VerifyIngress(ctx, rawBody, out var authError)
+            ? new IngressRefusal(401, authError)
+            : new IngressRefusal(400, error, "invalid_payload");
 
     public static async Task CleanupAsync(IFileStore files, string scope, IReadOnlyList<string> fileIds)
     {

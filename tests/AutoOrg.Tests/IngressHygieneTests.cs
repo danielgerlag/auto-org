@@ -103,6 +103,234 @@ public sealed class IngressHygieneTests
         finally { tmpDir.Delete(recursive: true); }
     }
 
+    private const string PayloadSpec = """
+        org IngressValidation version "1.0.0"
+          enum Priority { Low, High }
+          msg Ping(id: Id, amount: Int, note: Str, priority: Priority, optional: Str?, attachment: Option<File>)
+          actor Echo[id: Id] {
+            state { hits: Int = 0 }
+            on p: Ping from Client { hits = hits + 1 }
+          }
+        """;
+
+    [Theory]
+    [InlineData("off")]
+    [InlineData("on")]
+    public async Task ApplianceIngressRejectsMalformedEnvelopesAndMissingFieldsBeforeRouting(string inbox)
+    {
+        var dir = Directory.CreateTempSubdirectory("aorg-ingress-validation-");
+        try
+        {
+            var specPath = Path.Combine(dir.FullName, "org.aorg");
+            var bindingsPath = Path.Combine(dir.FullName, "aorg.toml");
+            await File.WriteAllTextAsync(specPath, PayloadSpec);
+            await File.WriteAllTextAsync(bindingsPath, $"[ingress]\ninbox = \"{inbox}\"");
+            var port = GetFreePort();
+            await using var srv = await ApplianceHostBuilder.BuildAsync(new AutoOrgServerOptions
+            {
+                SpecPath = specPath, BindingsPath = bindingsPath, BindHost = "127.0.0.1", Port = port
+            });
+            await srv.App.StartAsync();
+            using var http = new HttpClient { BaseAddress = new Uri($"http://127.0.0.1:{port}") };
+
+            async Task Invalid(string body, string field, string? detail = null)
+            {
+                using var response = await http.PostAsync("/v1/ingress/Echo/Ping", new StringContent(body, Encoding.UTF8, "application/json"));
+                Assert.Equal(HttpStatusCode.BadRequest, response.StatusCode);
+                using var doc = JsonDocument.Parse(await response.Content.ReadAsStringAsync());
+                var root = doc.RootElement;
+                Assert.False(root.GetProperty("ok").GetBoolean());
+                Assert.Equal("invalid_payload", root.GetProperty("code").GetString());
+                var error = root.GetProperty("error").GetString()!;
+                Assert.Contains(field, error);
+                if (detail is not null) Assert.Contains(detail, error);
+            }
+
+            string Body(Dictionary<string, object?> fields) => JsonSerializer.Serialize(new { sender = "Client", payload = fields });
+            Dictionary<string, object?> Fields(string id = "good") => new(StringComparer.Ordinal)
+            {
+                ["id"] = id, ["amount"] = 3, ["note"] = "n", ["priority"] = "Low"
+            };
+
+            foreach (var wrong in new[] { "[]", "[1,2]", "\"str\"", "5", "true", "null" })
+                await Invalid("{\"sender\":\"Client\",\"payload\":" + wrong + "}", "payload", "JSON object");
+            await Invalid("""{"sender":"Client"}""", "payload", "JSON object");
+            foreach (var body in new[] { "[]", "\"str\"", "5", "true", "null" })
+                await Invalid(body, "Request body", "JSON object");
+            foreach (var field in new[] { "sender", "correlationId", "envelopeId" })
+                foreach (var wrong in new[] { "5", "true", "[]", "{}", "null" })
+                    await Invalid(field == "sender"
+                            ? "{\"sender\":" + wrong + ",\"payload\":{\"id\":\"good\",\"amount\":3,\"note\":\"n\",\"priority\":\"Low\"}}"
+                            : "{\"sender\":\"Client\",\"payload\":{\"id\":\"good\",\"amount\":3,\"note\":\"n\",\"priority\":\"Low\"},\"" + field + "\":" + wrong + "}",
+                        field, "JSON string");
+            await Invalid("""{"sender":"Client","payload":{"id":"D1","id":"D2","amount":3,"note":"n","priority":"Low"}}""",
+                "payload.id", "Duplicate");
+            await Invalid("""{"sender":"Client","payload":{"id":"D","amount":3,"note":"n","priority":"Low","extra":{"key":1,"key":2}}}""",
+                "payload.extra.key", "Duplicate");
+            await Invalid("""{"sender":"Client","payload":{"id":"D","amount":3,"note":"n","priority":"Low","extra":[{"key":1,"key":2}]}}""",
+                "payload.extra[0].key", "Duplicate");
+            await Invalid("""{"sender":"Client","sender":"Client","payload":{}}""", "sender", "Duplicate");
+
+            foreach (var field in new[] { "id", "amount", "note", "priority" })
+            {
+                var fields = Fields();
+                fields.Remove(field);
+                await Invalid(Body(fields), $"Ping.{field}", "Missing required field");
+            }
+            foreach (var field in new[] { "id", "amount", "note", "priority" })
+            {
+                var fields = Fields();
+                fields[field] = null;
+                await Invalid(Body(fields), $"Ping.{field}", "Invalid field value");
+            }
+            var badEnum = Fields();
+            badEnum["priority"] = "low";
+            await Invalid(Body(badEnum), "Ping.priority", "Invalid field value");
+            Assert.Null(srv.Engine!.GetActorState("Echo", "__singleton__"));
+            Assert.Null(srv.Engine.GetActorState("Echo", "good"));
+
+            foreach (var (id, optional) in new[] { ("missing", false), ("null", true) })
+            {
+                var fields = Fields(id);
+                if (optional)
+                {
+                    fields["optional"] = null;
+                    fields["attachment"] = null;
+                }
+                using var response = await http.PostAsync("/v1/ingress/Echo/Ping", new StringContent(Body(fields), Encoding.UTF8, "application/json"));
+                Assert.True(response.IsSuccessStatusCode, await response.Content.ReadAsStringAsync());
+            }
+            for (var i = 0; i < 100 && (srv.Engine.GetActorState("Echo", "missing") is null || srv.Engine.GetActorState("Echo", "null") is null); i++)
+                await Task.Delay(20);
+            Assert.Equal(1, srv.Engine.GetActorState("Echo", "missing")!["hits"]);
+            Assert.Equal(1, srv.Engine.GetActorState("Echo", "null")!["hits"]);
+            await srv.App.StopAsync();
+        }
+        finally { dir.Delete(recursive: true); }
+    }
+
+    [Fact]
+    public async Task ApplianceIngressDuplicatePayloadKeepsSignedFieldsAndMultipartCleansUpInvalidRequests()
+    {
+        var dir = Directory.CreateTempSubdirectory("aorg-ingress-signed-validation-");
+        try
+        {
+            const string secret = "ingress-validation-secret";
+            var specPath = Path.Combine(dir.FullName, "org.aorg");
+            var bindingsPath = Path.Combine(dir.FullName, "aorg.toml");
+            var filesDir = Path.Combine(dir.FullName, "files");
+            await File.WriteAllTextAsync(specPath, PayloadSpec.Replace("msg Ping(id: Id, amount: Int, note: Str, priority: Priority, optional: Str?, attachment: Option<File>)",
+                "msg Ping(id: Id, amount: Int, note: Str, priority: Priority, optional: Str?, attachment: Option<File>)\n  msg Upload(id: Id, document: File, extra: Option<File>)")
+                .Replace("on p: Ping from Client { hits = hits + 1 }", "on p: Ping from Client { hits = hits + 1 }\n    on u: Upload from Client { hits = hits + 1 }"));
+            await File.WriteAllTextAsync(bindingsPath, $"""
+                [server]
+                ingress_hmac_secret = "{secret}"
+                [ingress]
+                inbox = "off"
+                [files]
+                backend = "local"
+                path = "{filesDir.Replace("\\", "\\\\")}"
+                """);
+            var port = GetFreePort();
+            await using var srv = await ApplianceHostBuilder.BuildAsync(new AutoOrgServerOptions
+            {
+                SpecPath = specPath, BindingsPath = bindingsPath, BindHost = "127.0.0.1", Port = port
+            });
+            await srv.App.StartAsync();
+            using var http = new HttpClient { BaseAddress = new Uri($"http://127.0.0.1:{port}") };
+            const string path = "/v1/ingress/Echo/Ping";
+            const string duplicate = """{"sender":"Client","correlationId":"signed","payload":{"id":"D","id":"D2","amount":3,"note":"n","priority":"Low"}}""";
+            using (var request = Signed(path, duplicate, secret, NowTs(), correlationId: "signed"))
+            {
+                using var response = await http.SendAsync(request);
+                Assert.Equal(HttpStatusCode.BadRequest, response.StatusCode);
+                using var doc = JsonDocument.Parse(await response.Content.ReadAsStringAsync());
+                Assert.Equal("invalid_payload", doc.RootElement.GetProperty("code").GetString());
+                Assert.Contains("payload.id", doc.RootElement.GetProperty("error").GetString());
+            }
+            const string duplicateSender = """{"sender":"Client","sender":"Client","payload":{}}""";
+            using (var request = Signed(path, duplicateSender, secret, NowTs()))
+            {
+                using var response = await http.SendAsync(request);
+                Assert.Equal(HttpStatusCode.BadRequest, response.StatusCode);
+                using var doc = JsonDocument.Parse(await response.Content.ReadAsStringAsync());
+                Assert.Equal("invalid_payload", doc.RootElement.GetProperty("code").GetString());
+                Assert.Contains("Duplicate", doc.RootElement.GetProperty("error").GetString());
+            }
+            using (var request = Signed(path, duplicate, "wrong-secret", NowTs(), correlationId: "signed"))
+            {
+                using var response = await http.SendAsync(request);
+                Assert.Equal(HttpStatusCode.Unauthorized, response.StatusCode);
+            }
+            const string uploadPath = "/v1/ingress/Echo/Upload";
+            async Task<HttpResponseMessage> Upload(string envelope, bool addFile = true)
+            {
+                using var form = new MultipartFormDataContent();
+                form.Add(new StringContent(envelope, Encoding.UTF8, "application/json"), "envelope");
+                if (addFile) form.Add(new ByteArrayContent(Encoding.UTF8.GetBytes("file")), "document", "doc.txt");
+                using var request = new HttpRequestMessage(HttpMethod.Post, uploadPath) { Content = form };
+                request.Headers.Add("X-Sender", "Client");
+                request.Headers.Add("X-AutoOrg-Timestamp", NowTs());
+                (string, string, string, long, string)[] attachments = addFile
+                    ? [("document", "doc.txt", "application/octet-stream", 4, OrgFile.ComputeSha256Hex(Encoding.UTF8.GetBytes("file")))]
+                    : [];
+                request.Headers.Add("X-AutoOrg-Signature", SignedRoleTaskVerifier.ComputeIngressSignature(secret, "POST", uploadPath,
+                    "Client", null, null, request.Headers.GetValues("X-AutoOrg-Timestamp").Single(), Encoding.UTF8.GetBytes(
+                        SignedRoleTaskVerifier.ComputeMultipartSigningBody(envelope, attachments))));
+                return await http.SendAsync(request);
+            }
+            foreach (var envelope in new[] { """{"sender":"Client","payload":[]}""", """{"sender":"Client","payload":{"id":"D","id":"D2"}}""" })
+            {
+                using var response = await Upload(envelope);
+                Assert.Equal(HttpStatusCode.BadRequest, response.StatusCode);
+                using var doc = JsonDocument.Parse(await response.Content.ReadAsStringAsync());
+                Assert.Equal("invalid_payload", doc.RootElement.GetProperty("code").GetString());
+                Assert.Empty(Directory.EnumerateFiles(filesDir, "*", SearchOption.AllDirectories));
+            }
+            using (var response = await Upload("""{"sender":"Client","payload":{}}"""))
+            {
+                Assert.Equal(HttpStatusCode.BadRequest, response.StatusCode);
+                using var doc = JsonDocument.Parse(await response.Content.ReadAsStringAsync());
+                Assert.Equal("invalid_payload", doc.RootElement.GetProperty("code").GetString());
+                Assert.Contains("Upload.id", doc.RootElement.GetProperty("error").GetString());
+                Assert.Empty(Directory.EnumerateFiles(filesDir, "*", SearchOption.AllDirectories));
+            }
+            using (var response = await Upload("""{"sender":"Client","payload":{"id":"missing-file"}}""", addFile: false))
+            {
+                Assert.Equal(HttpStatusCode.BadRequest, response.StatusCode);
+                using var doc = JsonDocument.Parse(await response.Content.ReadAsStringAsync());
+                Assert.Equal("invalid_payload", doc.RootElement.GetProperty("code").GetString());
+                Assert.Contains("Upload.document", doc.RootElement.GetProperty("error").GetString());
+            }
+            using (var response = await Upload("""{"sender":"Client","payload":{"id":"uploaded"}}"""))
+            {
+                Assert.Equal(HttpStatusCode.OK, response.StatusCode);
+                Assert.Equal(1, srv.Engine!.GetActorState("Echo", "uploaded")!["hits"]);
+                Assert.Single(Directory.EnumerateFiles(filesDir, "*.bin", SearchOption.AllDirectories));
+            }
+            await srv.App.StopAsync();
+        }
+        finally { dir.Delete(recursive: true); }
+    }
+
+    [Fact]
+    public async Task StandaloneIngressRejectsMissingRequiredFieldsWithoutInbox()
+    {
+        await using var engine = new OrgFabricEngine(Bundle(EchoSource), ProofPolicy.DevBfs, EmptyConfig, [], new AutoRespondRoleTaskHandler());
+        var port = GetFreePort();
+        await using var host = new OrgHttpIngressHost(engine, port, inboxBinding: new IngressBindingEntry { Inbox = "off" });
+        host.Start();
+        using var http = new HttpClient { BaseAddress = new Uri(host.BaseUrl) };
+        using var request = new HttpRequestMessage(HttpMethod.Post, "/ingress/Echo/Ping") { Content = new StringContent("{}", Encoding.UTF8, "application/json") };
+        request.Headers.Add("X-Sender", "Client");
+        using var response = await http.SendAsync(request);
+        Assert.Equal(HttpStatusCode.BadRequest, response.StatusCode);
+        using var doc = JsonDocument.Parse(await response.Content.ReadAsStringAsync());
+        Assert.Equal("invalid_payload", doc.RootElement.GetProperty("code").GetString());
+        Assert.Contains("Ping.id", doc.RootElement.GetProperty("error").GetString());
+        Assert.Null(engine.GetActorState("Echo", "__singleton__"));
+    }
+
     [Fact]
     public async Task ApplianceIngress_404sUnknownAndExternalTargets_AndDedupsAKeylessSignedReplay()
     {

@@ -956,7 +956,7 @@ internal sealed class DeclarativeOrleansEffectHost(
 
 internal static class ServerJsonHelpers
 {
-    public static bool TryParseJsonObject(string rawBody, out JsonObject? obj, out string error)
+    public static bool TryParseJsonObject(string rawBody, out JsonObject? obj, out string error, bool rejectDuplicateProperties = false)
     {
         obj = null;
         if (string.IsNullOrWhiteSpace(rawBody))
@@ -966,6 +966,20 @@ internal static class ServerJsonHelpers
         }
         try
         {
+            if (rejectDuplicateProperties)
+            {
+                using var doc = JsonDocument.Parse(rawBody, new JsonDocumentOptions { AllowDuplicateProperties = true });
+                if (doc.RootElement.ValueKind != JsonValueKind.Object)
+                {
+                    error = "Request body must be a JSON object.";
+                    return false;
+                }
+                if (DuplicateProperty(doc.RootElement, "") is { } path)
+                {
+                    error = $"Duplicate JSON property '{path}'.";
+                    return false;
+                }
+            }
             if (JsonNode.Parse(rawBody) is JsonObject parsed)
             {
                 obj = parsed;
@@ -980,6 +994,30 @@ internal static class ServerJsonHelpers
             error = $"Invalid JSON body: {ex.Message}";
             return false;
         }
+    }
+
+    private static string? DuplicateProperty(JsonElement element, string path)
+    {
+        if (element.ValueKind == JsonValueKind.Object)
+        {
+            var names = new HashSet<string>(StringComparer.Ordinal);
+            foreach (var property in element.EnumerateObject())
+            {
+                var field = path.Length == 0 ? property.Name : $"{path}.{property.Name}";
+                if (!names.Add(property.Name)) return field;
+                if (DuplicateProperty(property.Value, field) is { } duplicate) return duplicate;
+            }
+        }
+        else if (element.ValueKind == JsonValueKind.Array)
+        {
+            int i = 0;
+            foreach (var item in element.EnumerateArray())
+            {
+                if (DuplicateProperty(item, $"{path}[{i}]") is { } duplicate) return duplicate;
+                i++;
+            }
+        }
+        return null;
     }
 
     /// <summary>Shape-only decode of an ingress payload; the engine restores declared field types on delivery.</summary>

@@ -175,13 +175,18 @@ public static class OrgValueTypes
     }
 
     /// <summary>Check external fields against the active schema before routing, key selection or state coercion.</summary>
-    public static void ValidateIngressPayload(OrgSpec spec, string msgType, IReadOnlyDictionary<string, object?> payload)
+    public static void ValidateIngressPayload(OrgSpec spec, string msgType, IReadOnlyDictionary<string, object?> payload, bool requireFields = true)
     {
         var declaration = spec.Messages.FirstOrDefault(m => m.Name == msgType);
         if (declaration is null) return; // Timers and reminders have synthetic message types.
         foreach (var field in declaration.Fields)
         {
-            if (!payload.TryGetValue(field.Name, out var value)) continue;
+            if (!payload.TryGetValue(field.Name, out var value))
+            {
+                if (requireFields && !OrgFile.IsOptionalType(field.TypeName))
+                    throw new OrgValueTypeException(msgType, field.Name, field.TypeName, null, "Missing required field.");
+                continue;
+            }
             if (!Valid(field.TypeName, value))
                 throw new OrgValueTypeException(msgType, field.Name, field.TypeName, value, "Invalid field value.");
         }

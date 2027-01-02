@@ -742,7 +742,8 @@ public sealed class OrgFabricEngine : IOrgIngressEngine, IOutboxStatsSource, IAs
         if (_disposed) throw new ObjectDisposedException(nameof(OrgFabricEngine));
         ArgumentException.ThrowIfNullOrWhiteSpace(correlationId);
         ArgumentNullException.ThrowIfNull(payload);
-        OrgValueTypes.ValidateIngressPayload(Current.Spec, msgType, payload);
+        // Direct engine submissions may deliberately use a keyless singleton; HTTP ingress validates required fields at its boundary.
+        OrgValueTypes.ValidateIngressPayload(Current.Spec, msgType, payload, requireFields: false);
     }
 
     public Task SubmitExternalAsync(

@@ -1030,7 +1030,7 @@ public sealed class OrgHttpIngressHost : IAsyncDisposable
                 var payload = new Dictionary<string, object?>(StringComparer.Ordinal);
                 try
                 {
-                    using var doc = JsonDocument.Parse(rawBody!);
+                    using var doc = JsonDocument.Parse(rawBody!, new JsonDocumentOptions { AllowDuplicateProperties = false });
                     if (doc.RootElement.ValueKind != JsonValueKind.Object)
                     {
                         await WriteJsonAsync(ctx.Response, 400, new { error = "Payload must be a JSON object" }).ConfigureAwait(false);
@@ -1039,13 +1039,19 @@ public sealed class OrgHttpIngressHost : IAsyncDisposable
                     foreach (var p in doc.RootElement.EnumerateObject())
                         payload[p.Name] = Unwrap(p.Value);
                 }
-                catch (JsonException)
+                catch (JsonException ex)
                 {
-                    await WriteJsonAsync(ctx.Response, 400, new { error = "Malformed JSON body" }).ConfigureAwait(false);
+                    await WriteJsonAsync(ctx.Response, 400, new { ok = false, code = "invalid_payload", error = $"Malformed JSON body: {ex.Message}" }).ConfigureAwait(false);
                     return;
                 }
 
                 var corrId = ctx.Request.Headers["X-Correlation-Id"] ?? Guid.NewGuid().ToString("N")[..12];
+                try { OrgValueTypes.ValidateIngressPayload(_engine.ActiveBundle.Spec, msgType, payload); }
+                catch (OrgValueTypeException ex)
+                {
+                    await WriteJsonAsync(ctx.Response, 400, new { ok = false, code = "invalid_payload", error = ex.Message, correlationId = corrId }).ConfigureAwait(false);
+                    return;
+                }
 
                 if (_inbox is not null)
                 {

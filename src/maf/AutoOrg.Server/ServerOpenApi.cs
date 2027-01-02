@@ -1034,7 +1034,7 @@ public static class ServerOpenApi
             ["200"] = JsonResp(inbox
                 ? "Processed to completion within the wait; today's body plus `receiptId`, `status`, and `outcome`"
                 : "Message accepted and processed", Ref("IngressResponse")),
-            ["400"] = JsonResp("Malformed JSON payload", Ref("ErrorResponse")),
+            ["400"] = JsonResp("`invalid_payload`: malformed JSON, duplicate fields, or a missing or invalid declared message field", Ref("ErrorResponse")),
             ["401"] = JsonResp("Invalid or missing HMAC signature / stale timestamp", Ref("ErrorResponse")),
             ["403"] = JsonResp("Spoofed internal actor/agent/role/timer principal or forbidden task response", Ref("ErrorResponse")),
             ["413"] = JsonResp("Request body exceeds 1 MiB limit", Ref("ErrorResponse")),

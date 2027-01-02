@@ -2,6 +2,7 @@ using System.Net;
 using System.Security.Claims;
 using System.Security.Cryptography;
 using System.Text;
+using System.Text.Json;
 using AutoOrg.Core;
 using AutoOrg.Runtime;
 using Microsoft.AspNetCore.Authentication.JwtBearer;
@@ -505,20 +506,28 @@ public sealed class ServerSecurityPolicy
     public static (string Sender, string CorrelationId, string IdempotencyKey) ResolveSignedIngressFields(HttpContext ctx, string rawBody)
     {
         string? bodySender = null, bodyCorr = null, bodyEnv = null;
-        if (ServerJsonHelpers.TryParseJsonObject(rawBody, out var obj, out _) && obj is not null)
+        try
         {
-            bodySender = BodyString(obj, "sender");
-            bodyCorr = BodyString(obj, "correlationId");
-            bodyEnv = BodyString(obj, "envelopeId");
+            if (!string.IsNullOrWhiteSpace(rawBody))
+            {
+                using var doc = JsonDocument.Parse(rawBody, new JsonDocumentOptions { AllowDuplicateProperties = true });
+                if (doc.RootElement.ValueKind == JsonValueKind.Object)
+                {
+                    bodySender = BodyString(doc.RootElement, "sender");
+                    bodyCorr = BodyString(doc.RootElement, "correlationId");
+                    bodyEnv = BodyString(doc.RootElement, "envelopeId");
+                }
+            }
         }
+        catch (JsonException) { } // Malformed bodies still use header fallbacks for signature verification.
         var headers = ctx.Request.Headers;
         return (
             bodySender ?? headers["X-Sender"].FirstOrDefault() ?? "External",
             bodyCorr ?? headers["X-Correlation-Id"].FirstOrDefault() ?? "",
             bodyEnv ?? headers["X-Idempotency-Key"].FirstOrDefault() ?? headers["Idempotency-Key"].FirstOrDefault() ?? "");
 
-        static string? BodyString(System.Text.Json.Nodes.JsonObject o, string name)
-            => o[name] is System.Text.Json.Nodes.JsonValue v && v.TryGetValue<string>(out var str) ? str : null;
+        static string? BodyString(JsonElement o, string name)
+            => o.TryGetProperty(name, out var value) && value.ValueKind == JsonValueKind.String ? value.GetString() : null;
     }
 
     public bool TryAuthorizeJwtRoleTask(HttpContext ctx, string roleName, out string principalId, out string error)
