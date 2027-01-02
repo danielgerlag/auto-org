@@ -1,6 +1,5 @@
 using System.Collections.Concurrent;
 using AutoOrg.Core;
-using AutoOrg.Persistence.Postgres;
 using AutoOrg.Runtime;
 using AutoOrg.Runtime.Maf;
 using AutoOrg.Visualizer;
@@ -48,10 +47,40 @@ internal sealed class MountedOrg : ServedOrg, IAsyncDisposable
     }
 
     public List<IDisposable> Disposables { get; } = [];
+    public MessagingHost? Messaging { get; init; }
+    private CancellationTokenSource? _consumerStop;
+    private Task? _consumer;
+
+    // Called under the per-org mount lock, only after publication. Never consume during validation.
+    public async Task SyncConsumerAsync()
+    {
+        if (Messaging is not { Bindings.Inputs.Count: > 0 } host) return;
+        if (!IsActive) await StopConsumerAsync().ConfigureAwait(false);
+        else if (_consumer is null)
+        {
+            _consumerStop = CancellationTokenSource.CreateLinkedTokenSource(host.ApplicationStopping);
+            _consumer = host.RunAsync(Inbox!, _consumerStop.Token);
+        }
+    }
+
+    private async Task StopConsumerAsync()
+    {
+        if (_consumerStop is null) return;
+        await _consumerStop.CancelAsync().ConfigureAwait(false);
+        try { await _consumer!.ConfigureAwait(false); }
+        catch (OperationCanceledException) when (_consumerStop.IsCancellationRequested) { }
+        finally
+        {
+            _consumerStop.Dispose();
+            _consumerStop = null;
+            _consumer = null;
+        }
+    }
 
     public async ValueTask DisposeAsync()
     {
         DetachStream();
+        await StopConsumerAsync().ConfigureAwait(false);
         if (Inbox is not null)
         {
             try { await Inbox.DisposeAsync(); } catch { }
@@ -60,7 +89,8 @@ internal sealed class MountedOrg : ServedOrg, IAsyncDisposable
         {
             try { d.Dispose(); } catch { }
         }
-        await Engine.DisposeAsync();
+        try { await Engine.DisposeAsync(); }
+        finally { if (Messaging is not null) await Messaging.DisposeAsync(); }
     }
 }
 
@@ -87,7 +117,7 @@ internal sealed class OrgMounts(
     private readonly DesktopProfile? _desktop = options.Desktop;
     private readonly HostedServer? _hosted = options.Desktop?.Hosted;
     private readonly ProofTrustOptions _proofTrust = options.BuildProofTrust();
-    private readonly bool _inboxEnabled = InboxStoreFactory.IsEnabled(ingressBinding, baseBindings?.Actors);
+    private readonly bool _inboxEnabled = InboxStoreFactory.IsEnabled(ingressBinding, baseBindings?.Actors, null, options.Plugins);
     private readonly bool _sharedRegistry = registry is not (InMemoryOrgRegistryStore or JsonDirOrgRegistryStore);
 
     private readonly ConcurrentDictionary<string, MountedOrg> _mounted = new(StringComparer.Ordinal);
@@ -139,8 +169,8 @@ internal sealed class OrgMounts(
         var store = _inboxStores.GetOrAdd(key, _ => new Lazy<IInboxStore>(() =>
             // Only the hosts for AI apps have readers for the feed of outputs. The desktop's store always keeps one.
             _desktop?.Hosted is not null && b is { Backend: "postgres" }
-                ? new PostgresInboxStore(PostgresConnectionSource.ForBinding(b.Options, "inbox.postgres"), orderedOutputs: true)
-                : InboxStoreFactory.Create(b, baseDirectory)));
+                ? ServerPlugins.Storage(b.Backend, options.Plugins).OrderedInbox(b.Options)
+                : InboxStoreFactory.Create(b, baseDirectory, null, options.Plugins)));
         try { return store.Value; }
         catch
         {
@@ -163,18 +193,18 @@ internal sealed class OrgMounts(
             throw new DeploymentConflictException();
         if ((router is not null || _sharedRegistry) && !postgres)
             throw new InvalidOperationException("Conservation with rendezvous or a shared registry requires a PostgreSQL actor store with distributed turn locking.");
-        if (router is not null && registry is not PostgresOrgRegistryStore)
+        if (router is not null && registry is not ISharedOrgRegistryStore)
             throw new InvalidOperationException("Rendezvous conservation requires a shared PostgreSQL registry configured on every host.");
-        if (_sharedRegistry && _inboxEnabled && InboxStoreFactory.IsEnabled(ingressBinding, binding) &&
-            (options.InboxStoreOverride is not null || SharedInboxStore(binding, baseBindingsDir) is not PostgresInboxStore))
+        if (_sharedRegistry && _inboxEnabled && InboxStoreFactory.IsEnabled(ingressBinding, binding, null, options.Plugins) &&
+            (options.InboxStoreOverride is not null || SharedInboxStore(binding, baseBindingsDir) is not IFencedInboxStore))
             throw new InvalidOperationException("Conservation with a shared registry requires the PostgreSQL inbox derived from the actor binding for atomic scope retirement.");
         RequireConservationOwner();
-        return ConservationStores.ConservationStoreId(binding, bindingsToml, baseBindingsDir, initialize: previous is null);
+        return ConservationStores.ConservationStoreId(binding, bindingsToml, baseBindingsDir, initialize: previous is null, plugins: options.Plugins);
     }
 
     public async Task<string> InboxLocatorAsync(ActorStoreBindingEntry? binding, CancellationToken token)
     {
-        if (!InboxStoreFactory.IsSupported(binding)) return "none";
+        if (!InboxStoreFactory.IsSupported(binding, options.Plugins)) return "none";
         if (!_sharedRegistry && options.InboxStoreOverride is { } custom)
         {
             // A reserved non-org scope gives an opaque adapter a stable identity without storing credentials.
@@ -212,7 +242,7 @@ internal sealed class OrgMounts(
                 Providers: OrgRuntimeConfig.Section("foundry", ("endpoint", Environment.GetEnvironmentVariable("FOUNDRY_ENDPOINT") ?? "")),
                 BaseDirectory: baseBindingsDir);
         // [ingress] limits are host-level: every mounted org gets the server bindings' values.
-        cfg = cfg with { IngressBinding = ingressBinding };
+        cfg = cfg with { IngressBinding = ingressBinding, Plugins = options.Plugins };
 
         var connected = _desktop?.OwnerOf(rec.OrgId).Connections;
         var tools = (_hosted is not null ? HostedBindings.Tools(cfg, _hosted.Outbound, connected!.Tools.Adapter) : DeclarativeToolFactory.CreateFromBindings(cfg)).ToList();
@@ -261,13 +291,33 @@ internal sealed class OrgMounts(
 
         // The registry pins a conservation deployment to this program and actor store.
         var proofScope = _desktop?.StateScope(rec) ?? (rec.RequiresFreshState ? rec.InboxScope : null);
-        var baseActorStore = _hosted?.Actors ?? ActorStateStoreFactory.Create(cfg.ActorBinding, cfg.BaseDirectory);
+        var baseActorStore = _hosted?.Actors ?? ActorStateStoreFactory.Create(cfg.ActorBinding, cfg.BaseDirectory, cfg.Plugins);
         var nsActorStore = new NamespacedActorStateStore(proofScope ?? rec.OrgId, baseActorStore) { Share = _hosted?.OwnerOf(rec.OrgId).Turns };
-        var baseReminderStore = _hosted?.Reminders ?? ReminderStoreFactory.Create(cfg.ActorBinding, cfg.BaseDirectory);
+        var baseReminderStore = _hosted?.Reminders ?? ReminderStoreFactory.Create(cfg.ActorBinding, cfg.BaseDirectory, null, cfg.Plugins);
         var nsReminderStore = new NamespacedReminderStore(proofScope ?? rec.OrgId, baseReminderStore);
 
-        var engine = new OrgFabricEngine(bundle, policy, cfg, tools, handler, externs, actorStateStore: nsActorStore, reminderStore: nsReminderStore, proofTrust: _proofTrust,
-            modelDrivers: connected?.Drivers(rec, cfg), threadStore: _hosted is null ? null : new NamespacedThreadStore(proofScope!, _hosted.Threads, _hosted.OwnerOf(rec.OrgId).Turns));
+        MessagingHost? messaging = null;
+        OrgFabricEngine engine;
+        try
+        {
+            if (cfg.Messaging is { } bindings)
+            {
+                ValidateMessagingStorage(cfg, bindings);
+                messaging = await MessagingHost.OpenAsync(bundle.Spec, bindings, options.Plugins!.Messaging,
+                    _desktop?.StateScope(rec) ?? rec.InboxScope).ConfigureAwait(false);
+                messaging.ApplicationStopping = app.Lifetime.ApplicationStopping;
+                messaging.FailurePolicies = bindings.Inputs.Keys.ToDictionary(key => key, _ => InputFailurePolicy.Restart);
+                messaging.Warning += warning => app.Logger.LogWarning("Organization {OrgId}: {Warning}", rec.OrgId, warning);
+            }
+            engine = new OrgFabricEngine(messaging, bundle, policy, cfg, tools, handler, externs, actorStateStore: nsActorStore, reminderStore: nsReminderStore, proofTrust: _proofTrust,
+                modelDrivers: connected?.Drivers(rec, cfg), threadStore: _hosted is null ? null : new NamespacedThreadStore(proofScope!, _hosted.Threads, _hosted.OwnerOf(rec.OrgId).Turns));
+        }
+        catch
+        {
+            if (messaging is not null) await messaging.DisposeAsync().ConfigureAwait(false);
+            if (_hosted is null && baseReminderStore is IDisposable reminders) reminders.Dispose();
+            throw;
+        }
         engine.FileScope = rec.OrgId;
         var journal = _desktop?.OpenJournal(rec, engine);
         if (deferredInbox is not null)
@@ -285,7 +335,7 @@ internal sealed class OrgMounts(
         }
         mockSpecSource.Attach(engine);
         IngressInbox? inbox = null;
-        if (_inboxEnabled && InboxStoreFactory.IsEnabled(ingressBinding, cfg.ActorBinding))
+        if (_inboxEnabled && InboxStoreFactory.IsEnabled(ingressBinding, cfg.ActorBinding, null, cfg.Plugins))
         {
             // Desktop orgs have their own base directory but share one actor directory, which must keep a single inbox writer.
             var shared = SharedInboxStore(cfg.ActorBinding, _desktop is null ? cfg.BaseDirectory : baseBindingsDir);
@@ -319,6 +369,7 @@ internal sealed class OrgMounts(
             Status = rec.Status,
             Record = rec,
             Engine = engine,
+            Messaging = messaging,
             Config = cfg,
             RoleTasks = new RoleTaskChannels { Interactive = broker, Deferred = deferredInbox, Webhook = whBroker, Verifier = verifier },
             Security = new ServerSecurityPolicy(srvCfg),
@@ -337,8 +388,30 @@ internal sealed class OrgMounts(
         return m;
     }
 
-    public async Task ValidateMountAsync(OrgDeploymentRecord candidate, OrgDeploymentRecord? previous, CancellationToken token)
+    private void ValidateMessagingStorage(OrgRuntimeConfig cfg, MessagingBindings bindings)
     {
+        if (cfg.ActorBinding is null || cfg.ActorBinding.Backend.Equals("in_memory", StringComparison.OrdinalIgnoreCase))
+            throw new OrgBindingsValidationException("Messaging requires persistent actor storage.");
+        if (bindings.Inputs.Count > 0 && (!_inboxEnabled ||
+            !InboxStoreFactory.IsEnabled(ingressBinding, cfg.ActorBinding, null, options.Plugins) ||
+            !SharedInboxStore(cfg.ActorBinding, _desktop is null ? cfg.BaseDirectory : baseBindingsDir).Capabilities.Split(';').Contains("durable")))
+            throw new OrgBindingsValidationException("Messaging inputs require a durable ingress inbox.");
+    }
+
+    public async Task ValidateMountAsync(OrgDeploymentRecord candidate, OrgDeploymentRecord? previous,
+        OrgSpec spec, OrgBindingsConfig? bindings, CancellationToken token)
+    {
+        // Reject bad broker settings before publishing a new generation, without opening a connection.
+        if (bindings is not null && bindings.Messaging.Connections.Count > 0 && !candidate.IsDraft)
+        {
+            var effective = _desktop?.EffectiveBindings(candidate, spec) ?? bindings;
+            var cfg = OrgRuntimeConfig.FromParsed(effective, spec, baseBindingsDir);
+            if (cfg.Messaging is { } messaging)
+            {
+                ValidateMessagingStorage(cfg, messaging);
+                MessagingHost.Validate(spec, messaging, options.Plugins!.Messaging);
+            }
+        }
         if (!candidate.RequiresFreshState) return;
         if (previous is not null)
         {
@@ -393,8 +466,8 @@ internal sealed class OrgMounts(
         var binding = string.IsNullOrWhiteSpace(record.BindingsToml)
             ? baseBindings?.Actors : DeploymentRequests.ParseBindings(record.BindingsToml).Actors;
         if (locator is not null && (locator != "actors:" + (binding?.Backend.ToLowerInvariant() ?? "in_memory") ||
-            !InboxStoreFactory.IsSupported(binding) ||
-            record.ConservationStoreId != ConservationStores.ConservationStoreId(binding, record.BindingsToml, baseBindingsDir)))
+            !InboxStoreFactory.IsSupported(binding, options.Plugins) ||
+            record.ConservationStoreId != ConservationStores.ConservationStoreId(binding, record.BindingsToml, baseBindingsDir, plugins: options.Plugins)))
             throw new ConservationUnavailable("Restore the original actor binding before retiring its inbox.");
         return (binding, locator is null && !_sharedRegistry && options.InboxStoreOverride is not null);
     }
@@ -404,7 +477,7 @@ internal sealed class OrgMounts(
         if (record.ConservationInboxLocator == "none") return 0;
         var (binding, useOverride) = await RetirementBindingAsync(record, CancellationToken.None).ConfigureAwait(false);
         if (!useOverride && (record.ConservationInboxLocator is null || binding?.Backend == "json_dir") &&
-            record.ConservationStoreId != ConservationStores.ConservationStoreId(binding, record.BindingsToml, baseBindingsDir))
+            record.ConservationStoreId != ConservationStores.ConservationStoreId(binding, record.BindingsToml, baseBindingsDir, plugins: options.Plugins))
             throw new ConservationUnavailable();
         if (inbox is not null) return await inbox.DeleteScopeAsync().ConfigureAwait(false);
         var store = SharedInboxStore(binding, baseBindingsDir, useOverride);
@@ -512,6 +585,7 @@ internal sealed class OrgMounts(
                 {
                     var changed = existing.Status != rec.Status;
                     existing.Status = rec.Status;
+                    await existing.SyncConsumerAsync().ConfigureAwait(false);
                     existing.Record = rec;
                     if (changed) NotifyDeployment();
                     return existing;
@@ -533,6 +607,7 @@ internal sealed class OrgMounts(
                     existing.RoleTasks.Webhook?.UpdateRoles(nextBundle.Spec.Roles);
                     existing.Generation = rec.Generation;
                     existing.Status = rec.Status;
+                    await existing.SyncConsumerAsync().ConfigureAwait(false);
                     existing.Record = rec;
                     NotifyDeployment();
                     return existing;
@@ -545,6 +620,7 @@ internal sealed class OrgMounts(
                 _mounted[orgId] = replacement;
                 NotifyDeployment();
                 await existing.DisposeAsync().ConfigureAwait(false);
+                await replacement.SyncConsumerAsync().ConfigureAwait(false);
                 replacement.Engine.Sandboxes?.EnsureEgressProxyStarted();
                 return replacement;
             }
@@ -552,6 +628,7 @@ internal sealed class OrgMounts(
             var created = await StartMountAsync(rec, syncCt).ConfigureAwait(false);
             created.AttachStream(stream);
             _mounted[orgId] = created;
+            await created.SyncConsumerAsync().ConfigureAwait(false);
             NotifyDeployment();
             return created;
         }

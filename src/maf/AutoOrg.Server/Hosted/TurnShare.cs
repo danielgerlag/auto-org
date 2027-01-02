@@ -1,5 +1,4 @@
 using AutoOrg.Core;
-using AutoOrg.Persistence.Postgres;
 using AutoOrg.Runtime;
 
 namespace AutoOrg.Server;
@@ -16,7 +15,7 @@ internal sealed class TurnShare(int places)
     /// <summary>Waits without holding a connection. Work that doesn't get a place in time is tried again later.</summary>
     public async Task<IDisposable> EnterAsync(CancellationToken ct)
         => await _free.WaitAsync(Patience, ct).ConfigureAwait(false) ? new Place(_free)
-            : throw new PostgresPoolSaturatedException($"This person already has {places} pieces of work running here.", retryAfterSeconds: 5);
+            : throw new StoreBusyException($"This person already has {places} pieces of work running here.", retryAfterSeconds: 5);
 
     private sealed class Place(SemaphoreSlim free) : IDisposable
     {

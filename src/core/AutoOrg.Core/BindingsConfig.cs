@@ -26,7 +26,12 @@ public sealed record MemoryBindingEntry(
     string Backend,
     string? Path = null,
     string? Deployment = null,
-    IReadOnlyDictionary<string, string>? Options = null);
+    IReadOnlyDictionary<string, string>? Options = null)
+{
+    /// <summary>Physical store identifier assigned by a multi-tenant host. Never parsed from bindings.</summary>
+    [System.Text.Json.Serialization.JsonIgnore]
+    public string? StoreName { get; init; }
+}
 public sealed record ThreadStoreBindingEntry(
     string Backend,
     string? Path = null,

@@ -47,7 +47,7 @@ def prepare_server(work, provider, bundle):
     name = "AutoOrg.Messaging." + PROVIDERS[provider]
     project = ROOT / "src/messaging" / name / f"{name}.csproj"
     subprocess.run([sys.executable, ROOT / "scripts/package_server_plugin.py", project,
-                    "--id", provider, "--version", "0.0.0-local", "--output", work], check=True)
+                    "--id", provider, "--export", f"messaging:{provider}", "--version", "0.0.0-local", "--output", work], check=True)
     archive = work / f"aorg-plugin-{provider}-0.0.0-local.zip"
     plugins = work / "plugins"
     with archive.open("rb") as stream:

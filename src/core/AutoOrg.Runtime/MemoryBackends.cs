@@ -734,13 +734,34 @@ public static class MemoryBackendFactory
         MemoryBindingEntry? binding,
         string baseDirectory,
         Func<string, string, float[]?>? embedder = null)
+        => Create(storeName, kind, binding, baseDirectory, embedder, null);
+
+    public static IMemoryStoreBackend Create(
+        string storeName,
+        MemoryKind kind,
+        MemoryBindingEntry? binding,
+        string baseDirectory,
+        Func<string, string, float[]?>? embedder, RuntimeProviders? plugins)
     {
-        if (binding is null || binding.Backend == "in_memory")
+        binding ??= new MemoryBindingEntry("in_memory");
+        if (plugins == null && binding.Backend == "in_memory")
             return new InMemoryStoreBackend(storeName, kind);
 
-        if (_registry.TryGetValue(binding.Backend, out var customFactory))
+        if ((plugins?.Memory.GetValueOrDefault(binding.Backend) ?? _registry.GetValueOrDefault(binding.Backend)) is { } customFactory)
             return customFactory(storeName, kind, binding, baseDirectory, embedder);
 
+        return OpenLocal(storeName, kind, binding, baseDirectory, embedder);
+    }
+
+    public static void RegisterDefaults(RuntimeProviders providers)
+    {
+        foreach (var name in new[] { "in_memory", "json_kv", "jsonl_hash_log", "artifact_dir", "foundry_embeddings", "git_memory_graph" })
+            providers.RegisterMemory(name, OpenLocal);
+    }
+
+    private static IMemoryStoreBackend OpenLocal(string storeName, MemoryKind kind, MemoryBindingEntry binding,
+        string baseDirectory, Func<string, string, float[]?>? embedder)
+    {
         string ResolvePath(string fallbackFile)
         {
             var rel = string.IsNullOrWhiteSpace(binding.Path) ? fallbackFile : binding.Path;
@@ -749,6 +770,7 @@ public static class MemoryBackendFactory
 
         return binding.Backend switch
         {
+            "in_memory" => new InMemoryStoreBackend(storeName, kind),
             "json_kv" => new JsonFileKvMemoryBackend(storeName, ResolvePath($"data/{storeName}.json")),
             "jsonl_hash_log" => new HashChainedJsonlLogBackend(storeName, ResolvePath($"data/{storeName}.jsonl")),
             "artifact_dir" => new ContentAddressedArtifactBackend(storeName, ResolvePath($"data/{storeName}")),

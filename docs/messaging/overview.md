@@ -29,8 +29,7 @@ For a different protocol, [build a provider](/messaging/providers).
 
 ## Install the provider
 
-For `aorg-server`, [install the plugin ZIP](/server#distributing-trusted-messaging-plugins)
-on each replica. Broker bindings require appliance mode and persistent storage.
+For `aorg-server`, [install the transport package](/server#distributing-trusted-messaging-plugins) on every replica. Broker bindings require persistent storage and work in appliance mode, API mode and live desktop organizations. Hosted tenants cannot configure broker connections.
 
 If you host the organization yourself, use the package for your language.
 In .NET, [register the factory](https://github.com/danielgerlag/auto-org/blob/main/examples/EventDrivenOrders/maf/Program.cs).

@@ -10,8 +10,12 @@ namespace AutoOrg.Sandbox.E2B;
 
 public static class E2BSandboxProviders
 {
-    public static void Register()
-        => AgentSandboxFactory.Register("e2b", ctx => new E2BSandboxProvider(ctx));
+    public static void Register() => Register(RuntimeProviders.Global);
+
+    public static void Register(RuntimeProviders providers)
+    {
+        providers.RegisterSandbox("e2b", ctx => new E2BSandboxProvider(ctx));
+    }
 }
 
 /// <summary>

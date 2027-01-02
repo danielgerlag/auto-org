@@ -256,6 +256,7 @@ jobs:
             src/maf/AutoOrg.Sandbox.Kubernetes/AutoOrg.Sandbox.Kubernetes.csproj \
             src/maf/AutoOrg.Telemetry.Otlp/AutoOrg.Telemetry.Otlp.csproj \
             src/core/AutoOrg.Cli/AutoOrg.Cli.csproj \
+            src/maf/AutoOrg.Plugin.Abstractions/AutoOrg.Plugin.Abstractions.csproj \
             src/maf/AutoOrg.Server/AutoOrg.Server.csproj; do
             dotnet pack "$proj" -c Release -o dist-nuget
           done
@@ -519,6 +520,13 @@ jobs:
           bash scripts/package_server_plugins.sh "$VERSION"
           (cd dist-release && sha256sum aorg-plugin-*.zip > SHA256SUMS.txt)
           python scripts/check_installed_plugins.py --server "$RUNNER_TEMP/aorg-server" --artifacts dist-release
+
+      - name: Check server dependency graph and run without bundled plugins
+        if: matrix.rid == 'linux-x64'
+        run: |
+          python scripts/check_server_isolation.py src/maf/AutoOrg.Server/bin/Release/net10.0/linux-x64/aorg-server.deps.json
+          dotnet publish src/maf/AutoOrg.Server -c Debug -p:BundleServerPlugins=false -o "$RUNNER_TEMP/empty-server"
+          python scripts/check_server_isolation.py "$RUNNER_TEMP/empty-server"
 
       - name: Upload portable plugins for installer tests
         if: matrix.rid == 'linux-x64'

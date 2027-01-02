@@ -59,13 +59,13 @@ internal sealed record OrgParcel(int Version, string Title, string ToolMode, boo
     {
         var spec = AorgParser.ParseSelfContained(org.RawAorgSource);
         var (scope, directory) = (profile.StateScope(org), profile.ScopeDirectory(org));
-        var entries = await new NamespacedActorStateStore(scope, ActorStateStoreFactory.Create(profile.HostBindings.Actors, directory))
+        var entries = await new NamespacedActorStateStore(scope, ActorStateStoreFactory.Create(profile.HostBindings.Actors, directory, profile.Plugins))
             .LoadAllAsync(spec.Actors.ToDictionary(a => a.Name, StringComparer.Ordinal), ct).ConfigureAwait(false);
         if (entries.Any(e => e.PendingBatches.Any(b => !b.Dead))) throw new InvalidOperationException($"{org.OrgName} still has work in progress. Try again when it is finished.");
-        var reminders = await new NamespacedReminderStore(scope, ReminderStoreFactory.Create(profile.HostBindings.Actors, directory)).ListActiveAsync(ct: ct).ConfigureAwait(false);
+        var reminders = await new NamespacedReminderStore(scope, ReminderStoreFactory.Create(profile.HostBindings.Actors, directory, null, profile.Plugins)).ListActiveAsync(ct: ct).ConfigureAwait(false);
         var tasks = await new JsonFileDeferredRoleTaskStore(DesktopProfile.ActorsDirectoryIn(profile.DataDirectory)).ListAsync(scope, ct).ConfigureAwait(false);
         if (tasks.Any(t => t.Resolving)) throw new InvalidOperationException($"{org.OrgName} is still handling an answer. Try again in a moment.");
-        var threads = AgentThreadStoreFactory.Create(profile.HostBindings.Threads, directory);
+        var threads = AgentThreadStoreFactory.Create(profile.HostBindings.Threads, directory, profile.Plugins);
         var kept = new List<Thread>();
         foreach (var agent in spec.Agents.SelectMany(a => new[] { a.Name, Processed + a.Name }))
             foreach (var key in threads.ListThreadKeys(agent))

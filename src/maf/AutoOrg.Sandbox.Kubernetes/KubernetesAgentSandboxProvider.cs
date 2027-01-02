@@ -20,9 +20,11 @@ namespace AutoOrg.Sandbox.Kubernetes;
 /// </summary>
 public static class KubernetesSandboxProviders
 {
-    public static void Register()
+    public static void Register() => Register(RuntimeProviders.Global);
+
+    public static void Register(RuntimeProviders providers)
     {
-        AgentSandboxFactory.Register("k8s_agent_sandbox", ctx => new KubernetesAgentSandboxProvider(ctx));
+        providers.RegisterSandbox("k8s_agent_sandbox", ctx => new KubernetesAgentSandboxProvider(ctx));
     }
 }
 

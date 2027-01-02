@@ -617,7 +617,9 @@ internal sealed class OwnerGate
         if (ConsentSummary.NotForLive(spec, ParseOrNull(record.BindingsToml)) is { } refused)
             throw new InvalidOperationException($"{record.OrgName} can't go live yet: {refused}");
         // Resolves secrets, so a missing one is reported now instead of at the first call.
-        _profile.EffectiveBindings(record with { ToolMode = OrgDeploymentRecord.LiveMode }, spec);
+        var live = _profile.EffectiveBindings(record with { ToolMode = OrgDeploymentRecord.LiveMode }, spec);
+        if (live.Messaging.Connections.Count > 0)
+            MessagingHost.Validate(spec, live.Messaging, _profile.Plugins.Messaging);
         if (_profile.OwnerOf(record.OrgId).Connections.LiveProblem(record, spec) is { } problem)
             throw new InvalidOperationException($"{record.OrgName} can't go live yet: {problem}");
     }

@@ -41,6 +41,14 @@ public sealed class ExampleProviderReferenceTests
         foreach (var csproj in Directory.GetFiles(Path.Combine(root, "examples"), "*.csproj", SearchOption.AllDirectories))
         {
             var own = File.ReadAllText(csproj);
+            // Plugin libraries are loaded by the examples and must not pull in model providers.
+            if (own.Contains("<ImportDirectoryBuildTargets>false</ImportDirectoryBuildTargets>"))
+            {
+                Assert.DoesNotContain("<OutputType>Exe</OutputType>", own);
+                Assert.Contains("AutoOrg.Plugin.Abstractions.csproj", own);
+                Assert.All(providers, provider => Assert.DoesNotContain(provider + ".csproj", own));
+                continue;
+            }
             foreach (var provider in providers)
                 Assert.True(
                     Regex.IsMatch(shared + own, Regex.Escape(provider) + @"\.csproj"),

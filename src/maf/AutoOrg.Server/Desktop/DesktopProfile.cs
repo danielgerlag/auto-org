@@ -35,6 +35,8 @@ public sealed partial class DesktopProfile
     internal string OwnerDirectory => Path.Combine(DataDirectory, "owner");
     internal static string ActorsDirectoryIn(string home) => Path.Combine(home, "actors");
 
+    internal AutoOrg.Plugin.Abstractions.ServerProviders Plugins { get; }
+    internal string? PluginDirectory { get; }
     internal HostedServer? Hosted { get; }
     internal OutboundHttp Outbound => Hosted?.Outbound ?? OutboundHttp.ForDesktop;
     /// <summary>The one person a desktop host is for.</summary>
@@ -47,8 +49,10 @@ public sealed partial class DesktopProfile
 
     public DesktopProfile(string dataDirectory, int port, Func<string, string?>? resolveSecret = null) : this(dataDirectory, port, resolveSecret, null) { }
 
-    internal DesktopProfile(string dataDirectory, int port, Func<string, string?>? resolveSecret, ISecretStore? store)
+    internal DesktopProfile(string dataDirectory, int port, Func<string, string?>? resolveSecret, ISecretStore? store, string? pluginDirectory = null)
     {
+        PluginDirectory = pluginDirectory ?? Environment.GetEnvironmentVariable("AORG_PLUGIN_DIR");
+        Plugins = ServerPlugins.Load(PluginDirectory);
         DataDirectory = Path.GetFullPath(dataDirectory);
         Port = port;
         Origin = $"http://localhost:{port}";
@@ -66,6 +70,8 @@ public sealed partial class DesktopProfile
     internal DesktopProfile(HostedServer hosted)
     {
         Hosted = hosted;
+        PluginDirectory = hosted.Options.PluginDirectory;
+        Plugins = hosted.Options.Plugins;
         // Deliberately doesn't exist: nothing on a hosted server may come from its files.
         DataDirectory = Path.Combine(AppContext.BaseDirectory, "no-files-on-a-hosted-server");
         Port = hosted.Options.Port;
@@ -85,6 +91,7 @@ public sealed partial class DesktopProfile
     public AutoOrgServerOptions ToOptions() => new()
     {
         Mode = "api",
+        PluginDirectory = PluginDirectory,
         SpecPath = null,
         BundlePath = null,
         BindingsPath = null,
@@ -103,7 +110,7 @@ public sealed partial class DesktopProfile
         PodIpOrigin = "loopback",
         RegistryDir = Hosted is null ? RegistryDirectory : null,
         RegistryPostgresConn = null,
-        RegistryStoreOverride = Hosted is null ? null : new PostgresOrgRegistryStore(Hosted.Database.Db),
+        RegistryStoreOverride = Hosted is null ? null : Hosted.Database.Registry(),
         Desktop = this
     };
 
@@ -170,7 +177,7 @@ public sealed partial class DesktopProfile
     private OrgBindingsConfig Parse(string toml, Func<string, string> secret)
     {
         var parsed = ParseAnywhere(toml, secret);
-        if (Hosted is not null) HostedBindings.Check(parsed, Outbound);
+        if (Hosted is not null) HostedBindings.Check(parsed, Outbound, Hosted.Options.Policy);
         return parsed;
     }
 
@@ -240,10 +247,12 @@ public sealed partial class DesktopProfile
         };
         if (rec.IsDraft) return effective;
 
-        foreach (var (name, binding) in deployed.MemoryBindings) memories[name] = binding;
+        foreach (var (name, binding) in deployed.MemoryBindings)
+            memories[name] = Hosted is null ? binding : Hosted.Options.Policy.Scope(binding, StateScope(rec), name, Hosted.Options.Postgres);
         return effective with
         {
             Providers = deployed.Providers,
+            Messaging = deployed.Messaging,
             Memories = memories,
             Tools = deployed.Tools,
             Externs = deployed.Externs,

@@ -7,7 +7,7 @@ namespace AutoOrg.Server;
 /// Encrypts values for the database with AES-GCM. Each is tied to what it is for, so a stored value that is moved to another
 /// person or another name doesn't open. The first key encrypts; the others only open what was stored before.
 /// </summary>
-internal sealed class SecretSealer
+internal sealed class SecretSealer : IHostSealer
 {
     private const int KeyBytes = 32, NonceBytes = 12, TagBytes = 16;
     private readonly List<(string Id, byte[] Key)> _keys = [];

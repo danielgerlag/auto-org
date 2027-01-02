@@ -2,11 +2,18 @@ using AutoOrg.Core;
 
 namespace AutoOrg.Runtime;
 
+public enum InputFailurePolicy { FailFast, Restart, Degraded }
+
 /// <summary>One provider per connection. Keep alive until the engine has finished draining its outbox.</summary>
 public sealed class MessagingHost : IAsyncDisposable
 {
     private readonly Dictionary<string, IMessagingProvider> _providers = new(StringComparer.Ordinal);
     public MessagingBindings Bindings { get; }
+
+    private readonly System.Collections.Concurrent.ConcurrentDictionary<string, byte> _unavailable = new();
+    public int UnavailableInputs => _unavailable.Count;
+    public IReadOnlyDictionary<string, InputFailurePolicy> FailurePolicies { get; set; }
+        = new Dictionary<string, InputFailurePolicy>();
 
     public event Action<string>? Warning;
     private void Warn(string message)
@@ -22,7 +29,12 @@ public sealed class MessagingHost : IAsyncDisposable
     public CancellationToken ApplicationStopping { get; set; }
 
     private readonly string _org;
-    private MessagingHost(string org, MessagingBindings bindings) => (_org, Bindings) = (org, bindings);
+    private readonly string _identity;
+    private MessagingHost(string org, MessagingBindings bindings, string? deploymentScope)
+    {
+        (_org, Bindings) = (org, bindings);
+        _identity = deploymentScope is null ? org : IngressLane.EncodeLengthPrefixed(org, deploymentScope);
+    }
 
     public static void Validate(OrgSpec spec, MessagingBindings bindings)
     {
@@ -36,22 +48,29 @@ public sealed class MessagingHost : IAsyncDisposable
             throw new OrgBindingsValidationException("Broker outputs require stateful actor emitters with a durable outbox.");
     }
 
-    public static async Task<MessagingHost> OpenAsync(OrgSpec spec, MessagingBindings bindings,
+    public static void Validate(OrgSpec spec, MessagingBindings bindings,
         IReadOnlyDictionary<string, IMessagingProviderFactory> factories)
     {
         Validate(spec, bindings);
-        var host = new MessagingHost(spec.Name, bindings);
+        foreach (var connection in bindings.Connections.Values)
+        {
+            if (!factories.TryGetValue(connection.Provider, out var factory))
+                throw new OrgBindingsValidationException($"Messaging provider '{connection.Provider}' is not installed.");
+            factory.Validate(connection,
+                bindings.Inputs.Values.Where(i => i.Connection == connection.Name),
+                bindings.Outputs.Values.Where(o => o.Connection == connection.Name));
+        }
+    }
+
+    public static async Task<MessagingHost> OpenAsync(OrgSpec spec, MessagingBindings bindings,
+        IReadOnlyDictionary<string, IMessagingProviderFactory> factories, string? deploymentScope = null)
+    {
+        Validate(spec, bindings, factories);
+        var host = new MessagingHost(spec.Name, bindings, deploymentScope);
         try
         {
             foreach (var connection in bindings.Connections.Values)
-            {
-                if (!factories.TryGetValue(connection.Provider, out var factory))
-                    throw new OrgBindingsValidationException($"Messaging provider '{connection.Provider}' is not installed.");
-                factory.Validate(connection,
-                    bindings.Inputs.Values.Where(i => i.Connection == connection.Name),
-                    bindings.Outputs.Values.Where(o => o.Connection == connection.Name));
-                host._providers.Add(connection.Name, factory.Create(connection, host.Warn));
-            }
+                host._providers.Add(connection.Name, factories[connection.Provider].Create(connection, host.Warn));
             return host;
         }
         catch
@@ -79,25 +98,41 @@ public sealed class MessagingHost : IAsyncDisposable
         using var stop = CancellationTokenSource.CreateLinkedTokenSource(ct);
         async Task ConsumeAsync(MessagingInput input)
         {
-            try
+            var policy = FailurePolicies.GetValueOrDefault(input.Name);
+            var delay = 1;
+            while (!stop.IsCancellationRequested)
             {
-                await _providers[input.Connection].RunAsync(input, (message, token) =>
-                    AdmitAsync(inbox, input, message, token), stop.Token).ConfigureAwait(false);
-                if (!stop.IsCancellationRequested)
-                    throw new InvalidOperationException($"Messaging input '{input.Name}' stopped unexpectedly.");
+                try
+                {
+                    var run = _providers[input.Connection].RunAsync(input, (message, token) =>
+                        AdmitAsync(inbox, input, message, token), stop.Token);
+                    if (!run.IsCompleted) _unavailable.TryRemove(input.Name, out _);
+                    await run.ConfigureAwait(false);
+                    if (!stop.IsCancellationRequested)
+                        throw new InvalidOperationException($"Messaging input '{input.Name}' stopped unexpectedly.");
+                }
+                catch (OperationCanceledException) when (stop.IsCancellationRequested) { return; }
+                catch (Exception ex)
+                {
+                    var message = $"Input '{input.Name}' failed ({ex.GetType().Name}): {Summary(ex)}";
+                    _unavailable[input.Name] = 0;
+                    if (policy == InputFailurePolicy.FailFast)
+                    {
+                        await stop.CancelAsync().ConfigureAwait(false);
+                        throw new InvalidOperationException(message, ex);
+                    }
+                    Warn($"{message} ({policy})");
+                    if (policy == InputFailurePolicy.Degraded) return;
+                    try { await Task.Delay(TimeSpan.FromSeconds(delay), stop.Token).ConfigureAwait(false); }
+                    catch (OperationCanceledException) when (stop.IsCancellationRequested) { return; }
+                    delay = Math.Min(60, delay * 2);
+                }
             }
-            catch (OperationCanceledException) when (stop.IsCancellationRequested) { }
-            catch (Exception ex)
-            {
-                throw new InvalidOperationException(
-                    $"Input '{input.Name}' failed ({ex.GetType().Name}): {Summary(ex)}", ex);
-            }
-            finally { await stop.CancelAsync().ConfigureAwait(false); }
         }
         await Task.WhenAll(Bindings.Inputs.Values.Select(ConsumeAsync)).ConfigureAwait(false);
     }
 
-    private static async Task<AdmissionDisposition> AdmitAsync(IngressInbox inbox, MessagingInput input,
+    private async Task<AdmissionDisposition> AdmitAsync(IngressInbox inbox, MessagingInput input,
         BrokerMessage message, CancellationToken ct)
     {
         if (ct.IsCancellationRequested) return AdmissionDisposition.Retry;
@@ -106,7 +141,7 @@ public sealed class MessagingHost : IAsyncDisposable
         {
             var envelope = MessagingMapper.MapInput(spec, input, message);
             if (envelope is null) return AdmissionDisposition.Accept;
-            var id = "mb_" + InboxEntryCodec.Sha256Hex(IngressLane.EncodeLengthPrefixed(spec.Name, input.Connection, input.Name, message.Id));
+            var id = "mb_" + InboxEntryCodec.Sha256Hex(IngressLane.EncodeLengthPrefixed(_identity, input.Connection, input.Name, message.Id));
             envelope = envelope with { EnvelopeId = id, RootEnvelopeId = id };
             var hash = InboxEntryCodec.EnvelopeSha256(envelope);
             await inbox.AdmitAsync(new IngressSubmission(envelope, hash, inbox.PodId, $"messaging:{input.Name}", "async"), ct)
@@ -134,7 +169,7 @@ public sealed class MessagingHost : IAsyncDisposable
         {
             var message = MessagingMapper.MapOutput(binding, envelope);
             if (message is null) return;
-            var id = "mo_" + InboxEntryCodec.Sha256Hex(IngressLane.EncodeLengthPrefixed(_org, binding.Connection, binding.Name, envelope.EnvelopeId));
+            var id = "mo_" + InboxEntryCodec.Sha256Hex(IngressLane.EncodeLengthPrefixed(_identity, binding.Connection, binding.Name, envelope.EnvelopeId));
             try
             {
                 linked.Token.ThrowIfCancellationRequested();

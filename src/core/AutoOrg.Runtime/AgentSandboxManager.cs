@@ -47,7 +47,7 @@ public sealed class AgentSandboxManager : IAsyncDisposable
         string hostNodeId,
         string? orgScope,
         Action<SandboxAuditEvent>? onAudit,
-        Func<string, string>? resolveTurnLockAgent)
+        Func<string, string>? resolveTurnLockAgent, RuntimeProviders? plugins = null)
     {
         Binding = binding;
         _baseDirectory = baseDirectory;
@@ -71,7 +71,7 @@ public sealed class AgentSandboxManager : IAsyncDisposable
             IsOwnershipLockHeld = IsOwnershipLockHeld,
             ResolveTurnLockAgent = resolveTurnLockAgent
         };
-        Provider = AgentSandboxFactory.Create(ctx);
+        Provider = AgentSandboxFactory.Create(ctx, plugins);
         TryStartEgressProxyEagerly();
         _reaperTask = Task.Run(RunIdleReaperLoopAsync);
     }
@@ -95,13 +95,24 @@ public sealed class AgentSandboxManager : IAsyncDisposable
         Action<SandboxAuditEvent>? onAudit,
         string? orgScope,
         Func<string, string>? resolveTurnLockAgent)
+        => TryCreate(binding, baseDirectory, threads, fileStore, hostNodeId, onAudit, orgScope, resolveTurnLockAgent, null);
+
+    public static AgentSandboxManager? TryCreate(
+        SandboxBindingEntry? binding,
+        string? baseDirectory,
+        IAgentThreadStore threads,
+        IFileStore? fileStore,
+        string? hostNodeId,
+        Action<SandboxAuditEvent>? onAudit,
+        string? orgScope,
+        Func<string, string>? resolveTurnLockAgent, RuntimeProviders? plugins)
     {
         if (binding is null) return null;
         var node = string.IsNullOrWhiteSpace(hostNodeId)
             ? (Environment.GetEnvironmentVariable("AORG_NODE_ID") ?? Environment.MachineName)
             : hostNodeId;
         var leaseStore = new ThreadBackedSandboxLeaseStore(threads, orgScope);
-        return new AgentSandboxManager(binding, baseDirectory, leaseStore, fileStore, node, orgScope, onAudit, resolveTurnLockAgent);
+        return new AgentSandboxManager(binding, baseDirectory, leaseStore, fileStore, node, orgScope, onAudit, resolveTurnLockAgent, plugins);
     }
 
     private void RecordUnifiedAudit(SandboxAuditEvent ev)

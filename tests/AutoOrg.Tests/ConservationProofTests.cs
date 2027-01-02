@@ -243,12 +243,13 @@ public sealed class ConservationProofTests
                 return ProofCertifier.Seal(spec, source, cert).ToManifestJson();
             }
             var bundleJson = Build(Source);
-            using var badBindings = await http.PostAsJsonAsync("deploy", new { bundleJson, bindingsToml = "[actors]\nbackend = \"azure_table\"" });
+            using var badBindings = await http.PostAsJsonAsync("deploy", new { bundleJson, bindingsToml = "[actors]\nbackend = \"postgres\"" });
             Assert.Equal(System.Net.HttpStatusCode.UnprocessableEntity, badBindings.StatusCode);
             Assert.Contains("connection_string", await badBindings.Content.ReadAsStringAsync());
             Assert.Null(await registry.GetAsync("ledger"));
             foreach (var invalid in new[]
             {
+                "[actors]\nbackend = \"azure_table\"", // Optional provider absent from the control plane.
                 "[externs.unused]\nbackend = \"unsupported\"",
                 "[shadow]\nbundle = \"missing.orgir.json\""
             })

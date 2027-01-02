@@ -2,9 +2,7 @@ using System.Text.Json;
 using System.Text.Json.Nodes;
 using AutoOrg.Core;
 using AutoOrg.Runtime;
-using AutoOrg.Runtime.GitHubCopilot;
 using AutoOrg.Runtime.Maf;
-using AutoOrg.Runtime.OpenRouter;
 using Microsoft.AspNetCore.Builder;
 using Microsoft.AspNetCore.Http;
 
@@ -28,7 +26,7 @@ internal sealed class DesktopConnections
         _owner = owner;
         var testing = profile.Hosted?.Options.IsLocal ?? DesktopFiles.IsCustomHome;
         Secrets = new SecretVault(secrets, owner.Store, Redactor);
-        Model = new ModelConnections(owner.Store, Secrets, profile.Origin, profile.Outbound, testing);
+        Model = new ModelConnections(owner.Store, Secrets, profile.Origin, profile.Outbound, testing, profile.Plugins, profile.Hosted?.Options.Policy);
         Tools = new ToolConnections(owner.Store, Secrets, Redactor, profile.Origin, profile.Outbound) { ProgramsAllowed = profile.Hosted is null, SlowLocks = owner.SlowLocks };
         Spend = new SpendMeter(owner.Store, TimeProvider.System);
         Spend.RequireReadable();
@@ -105,7 +103,7 @@ internal sealed class DesktopConnections
     {
         if (_profile.Hosted is null) return OrgModelDriverRegistry.CreateAll(config);
         var http = _profile.Outbound.Create(TimeSpan.FromMinutes(10));
-        return [new OpenRouterChatDriver(config, http, http), new GitHubCopilotChatDriver(config, http)];
+        return _profile.Hosted.Options.Policy.Models.Select(name => ServerPlugins.Model<IModelConnectionProvider>(name, _profile.Plugins).Create(config, http));
     }
 
     public IReadOnlyList<IOrgModelDriver> Drivers(OrgDeploymentRecord org, OrgRuntimeConfig config) =>

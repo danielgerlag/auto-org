@@ -1,12 +1,9 @@
 using System.Collections.Concurrent;
 using System.Security.Cryptography;
 using System.Text.Json;
-using AutoOrg.Persistence.Postgres;
 using AutoOrg.Runtime;
 
 namespace AutoOrg.Server;
-
-internal sealed record HostedPerson(string Key, string Issuer, string Subject, string Name);
 
 /// <summary>What `--profile hosted` adds to the host: many people instead of one, and a database instead of files.</summary>
 internal sealed class HostedServer
@@ -22,14 +19,14 @@ internal sealed class HostedServer
     public HostedServer(HostedOptions options)
     {
         Options = options;
-        Database = new HostedDatabase(options.Postgres, options.Sealer);
+        Database = ServerPlugins.Storage("postgres", options.Plugins).OpenHosted(options.Postgres, options.Sealer);
         History = new HostedHistory(Database);
         Outbound = new OutboundHttp(publicOnly: true, options.TestOutbound);
-        Actors = new PostgresActorStateStore(Database.Db);
-        Reminders = new PostgresReminderStore(Database.Db);
-        Threads = new PostgresAgentThreadStore(Database.Db);
+        Actors = Database.Actors;
+        Reminders = Database.Reminders;
+        Threads = Database.Threads;
         Access = new HostedAccess(this);
-        DecisionKey = Database.For(HostedDatabase.Everyone).Update<string>("decision-key", known => known ?? RandomNumberGenerator.GetHexString(64, lowercase: true))!;
+        DecisionKey = Database.For(IHostedAccountStore.Everyone).Update<string>("decision-key", known => known ?? RandomNumberGenerator.GetHexString(64, lowercase: true))!;
     }
 
     /// <summary>
@@ -39,7 +36,7 @@ internal sealed class HostedServer
     public string DecisionKey { get; }
 
     public HostedOptions Options { get; }
-    public HostedDatabase Database { get; }
+    public IHostedAccountStore Database { get; }
     public HostedAccess Access { get; }
     public HostedHistory History { get; }
     public OutboundHttp Outbound { get; }
@@ -69,18 +66,11 @@ internal sealed class HostedServer
         name = Tidy(name);
         var known = _people.GetValueOrDefault($"{issuer}\n{subject}");
         if (known is not null && (name is null || name == known.Name)) return known;
-        known = Database.Run("""
-            INSERT INTO autoorg_host_people (owner, issuer, subject, name) VALUES (@k, @i, @s, COALESCE(NULLIF(@n, ''), @s))
-            ON CONFLICT (issuer, subject) DO UPDATE SET name = COALESCE(NULLIF(@n, ''), autoorg_host_people.name)
-            RETURNING owner, issuer, subject, name
-            """, Read, ("k", RandomNumberGenerator.GetString(KeyAlphabet, KeyLength)), ("i", issuer), ("s", subject), ("n", name ?? "")).Single();
+        known = Database.Recognize(RandomNumberGenerator.GetString(KeyAlphabet, KeyLength), issuer, subject, name);
         return _people[$"{issuer}\n{subject}"] = known;
     }
 
-    public IReadOnlyList<HostedPerson> People() => Database.Run("SELECT owner, issuer, subject, name FROM autoorg_host_people ORDER BY created_at", Read);
-
-    private static List<HostedPerson> Read(Npgsql.NpgsqlCommand command)
-        => HostedDatabase.Rows(command, r => new HostedPerson(r.GetString(0), r.GetString(1), r.GetString(2), r.GetString(3)));
+    public IReadOnlyList<HostedPerson> People() => Database.People();
 
     private static string? Tidy(string? name)
     {
@@ -91,7 +81,7 @@ internal sealed class HostedServer
 
     /// <summary>Moves every stored secret to the newest key.</summary>
     public int RenewSecrets()
-        => Database.Run("SELECT DISTINCT owner FROM autoorg_host_documents WHERE STARTS_WITH(name, 'secret-values/')", c => HostedDatabase.Rows(c, r => r.GetString(0)))
+        => Database.SecretOwners()
             .Sum(owner => new SealedSecretStore(Database.For(owner), Options.Sealer, owner).Renew());
 
     /// <summary>Hides secrets in the server's own log, whoever they belong to.</summary>

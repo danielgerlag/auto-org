@@ -93,7 +93,7 @@ public sealed class PersistenceProviderContractTests
     public async Task ConservationPostgresIdentityUsesResolvedDestinationAndSchema()
     {
         var settings = new NpgsqlConnectionStringBuilder(Required("AUTOORG_PERSISTENCE_POSTGRES"));
-        string Identity() => ConservationStores.PostgresActorStoreId(
+        string Identity() => AutoOrg.Plugin.Postgres.Plugin.PostgresActorStoreId(
             PostgresConnectionSource.ForConnectionString(settings.ConnectionString));
         settings.SearchPath = "public";
         var original = Identity();

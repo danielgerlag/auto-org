@@ -118,6 +118,7 @@ public sealed class ScopedMemoryBroker
     private readonly IReadOnlyDictionary<string, MemoryBindingEntry>? _bindings;
     private readonly string _baseDirectory;
     private readonly Func<string, string, float[]?>? _embedder;
+    private readonly RuntimeProviders? _plugins;
     private volatile Snapshot _active;
     /// <summary>Backends out of use whose last operation may still be running. Only upgrades touch this.</summary>
     private List<OpenBackend> _retired = [];
@@ -127,7 +128,15 @@ public sealed class ScopedMemoryBroker
         IReadOnlyDictionary<string, MemoryBindingEntry>? memoryBindings = null,
         string? baseDirectory = null,
         Func<string, string, float[]?>? embedder = null)
+        : this(spec, memoryBindings, baseDirectory, embedder, null) { }
+
+    public ScopedMemoryBroker(
+        OrgSpec spec,
+        IReadOnlyDictionary<string, MemoryBindingEntry>? memoryBindings,
+        string? baseDirectory,
+        Func<string, string, float[]?>? embedder, RuntimeProviders? plugins)
     {
+        _plugins = plugins;
         _bindings = memoryBindings;
         _baseDirectory = baseDirectory ?? Directory.GetCurrentDirectory();
         _embedder = embedder;
@@ -149,7 +158,7 @@ public sealed class ScopedMemoryBroker
             if (current.TryGetValue(name, out var kept) && kept.Kind == kind) return kept;
             MemoryBindingEntry? binding = null;
             _bindings?.TryGetValue(name, out binding);
-            var instance = MemoryBackendFactory.Create(name, kind, binding, _baseDirectory, _embedder);
+            var instance = MemoryBackendFactory.Create(binding?.StoreName ?? name, kind, binding, _baseDirectory, _embedder, _plugins);
             // A plugin may give several stores the same instance, which then closes with the last of them.
             // It may also give back one that an earlier upgrade retired and that is still busy.
             var store = new Store(active.Stores.Concat(opened).Select(s => s.Backend).Concat(_retired)

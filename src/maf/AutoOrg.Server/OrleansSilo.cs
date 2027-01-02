@@ -12,7 +12,7 @@ namespace AutoOrg.Server;
 /// <summary>The Orleans silo inside the appliance: how it finds the others, and where grains and reminders are stored.</summary>
 internal static class OrleansSilo
 {
-    public static void AddTo(WebApplicationBuilder builder, AutoOrgServerOptions options, string orgName, ServerBindingEntry? server)
+    public static void AddTo(WebApplicationBuilder builder, AutoOrgServerOptions options, string orgName, ServerBindingEntry? server, AutoOrg.Runtime.RuntimeProviders? plugins = null)
     {
         builder.UseOrleans(silo =>
         {
@@ -58,9 +58,10 @@ internal static class OrleansSilo
                 switch (provider)
                 {
                     case "postgres":
-                        silo.UseAdoNetClustering(o => { o.Invariant = "Npgsql"; o.ConnectionString = options.OrleansStorageConn; });
-                        silo.AddAdoNetGrainStorage("AutoOrgStore", o => { o.Invariant = "Npgsql"; o.ConnectionString = options.OrleansStorageConn; });
-                        silo.UseAdoNetReminderService(o => { o.Invariant = "Npgsql"; o.ConnectionString = options.OrleansStorageConn; });
+                        var invariant = ServerPlugins.Storage(provider, plugins).RegisterAdoNetDriver();
+                        silo.UseAdoNetClustering(o => { o.Invariant = invariant; o.ConnectionString = options.OrleansStorageConn; });
+                        silo.AddAdoNetGrainStorage("AutoOrgStore", o => { o.Invariant = invariant; o.ConnectionString = options.OrleansStorageConn; });
+                        silo.UseAdoNetReminderService(o => { o.Invariant = invariant; o.ConnectionString = options.OrleansStorageConn; });
                         break;
                     case "redis":
                         silo.UseRedisClustering(o => o.ConfigurationOptions = ConfigurationOptions.Parse(options.OrleansStorageConn!));

@@ -37,6 +37,15 @@ internal static class ConsentSummary
                 _ => new("warning", $"{tool.Name} is described as only reading ({string.Join(", ", tool.Ops)}). That isn't checked, and it can run without asking anyone.", target)
             });
         }
+        foreach (var (name, memory) in bindings.MemoryBindings)
+            points.Add(new("warning", $"Stores {name} using {memory.Backend}.",
+                "This provider can read and write the organization's live memory."));
+        foreach (var provider in bindings.ModelTiers.Values.Select(t => t.Provider)
+                     .Concat(bindings.DecisionTiers.Values.Select(t => t.Provider)).Distinct(StringComparer.OrdinalIgnoreCase))
+            points.Add(new("info", $"Sends model requests to {provider}."));
+        foreach (var connection in bindings.Messaging.Connections.Values)
+            points.Add(new("warning", $"Connects to {connection.Provider} for messages on {connection.Name}.",
+                "This organization can receive messages or publish outputs without further approval."));
         foreach (var (name, ext) in bindings.ExternBindings) points.Add(new("warning", $"{name} runs outside the organization.", ext.Backend));
         if (spec.Tools.Any(t => t.Effect == EffectKind.ExternalIrreversible))
             points.Add(spec.Roles.Count > 0

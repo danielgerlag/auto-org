@@ -25,7 +25,7 @@ internal static class DesktopHost
 
     public static string LogPath(string home) => Path.Combine(home, "host.log");
 
-    public static async Task<int> RunAsync(string home, bool detached)
+    public static async Task<int> RunAsync(string home, bool detached, string? pluginDirectory = null)
     {
         DesktopFiles.CreatePrivateDirectory(home);
         if (detached) Detach(LogPath(home));
@@ -36,7 +36,7 @@ internal static class DesktopHost
             Console.Error.WriteLine("[aorg-server] a desktop host is already running.");
             return 0;
         }
-        var (profile, server) = await StartServerAsync(home).ConfigureAwait(false);
+        var (profile, server) = await StartServerAsync(home, pluginDirectory).ConfigureAwait(false);
         await using var running = server;
         DesktopFiles.WritePrivateJson(DesktopEndpoint.PathIn(home),
             new DesktopEndpoint(profile.Port, Environment.ProcessId, profile.AgentToken, Version));
@@ -52,12 +52,12 @@ internal static class DesktopHost
         return 0;
     }
 
-    private static async Task<(DesktopProfile, BuiltApplianceServer)> StartServerAsync(string home)
+    private static async Task<(DesktopProfile, BuiltApplianceServer)> StartServerAsync(string home, string? pluginDirectory)
     {
         var (output, error) = (Console.Out, Console.Error);
         for (var attempt = 1; ; attempt++)
         {
-            var profile = new DesktopProfile(home, DesktopProfile.ChoosePort());
+            var profile = new DesktopProfile(home, DesktopProfile.ChoosePort(), null, null, pluginDirectory);
             Console.SetOut(SecretRedactor.Wrap(output, profile.Owner.Connections.Redactor.Redact));
             Console.SetError(SecretRedactor.Wrap(error, profile.Owner.Connections.Redactor.Redact));
             var server = await ApplianceHostBuilder.BuildAsync(profile.ToOptions()).ConfigureAwait(false);

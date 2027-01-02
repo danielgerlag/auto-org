@@ -252,7 +252,7 @@ internal sealed class IncomingMoves(DesktopProfile profile, IOrgRegistryStore re
         var actors = new NamespacedActorStateStore(scope, hosted.Actors);
         foreach (var entry in contents.Actors) await actors.CommitAsync(entry.ActorName, entry.Key, entry.State, ct: ct);
         CrashPoint.Reach("unpacking");
-        var tasks = new PostgresDeferredRoleTaskStore(hosted.Database.Db);
+        var tasks = hosted.Database.Tasks();
         foreach (var task in contents.Parcel.Tasks) await tasks.UpsertAsync(task with { Scope = scope }, ct);
         var threads = new NamespacedThreadStore(scope, hosted.Threads);
         foreach (var thread in contents.Parcel.Threads) await threads.SaveAsync(thread.Agent, thread.Key, thread.Session, ct);

@@ -1,6 +1,5 @@
 using System.Text.Json.Nodes;
 using AutoOrg.Core;
-using AutoOrg.Runtime.Foundry;
 using AutoOrg.Verify;
 
 namespace AutoOrg.Server;
@@ -63,8 +62,6 @@ internal static class DeploymentRequests
 
     public static void ValidateBindings(OrgBindingsConfig parsed, string? baseDir)
     {
-        if (parsed.Messaging.Connections.Count > 0)
-            throw new UnauthorizedAccessException("Messaging bindings require --mode appliance.");
         if (parsed.McpServer is not null)
             throw new UnauthorizedAccessException(
                 "[mcp_server] is not supported in --mode api; expose MCP tools from an appliance (`--mode appliance`).");

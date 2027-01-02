@@ -4,42 +4,14 @@ using AutoOrg.Runtime;
 
 namespace AutoOrg.Server;
 
-internal sealed record StoredDocument(string Name, string Json, string Version, string? Path = null)
-{
-    public T As<T>() where T : class
-    {
-        try { return JsonSerializer.Deserialize<T>(Json, DesktopFiles.Json) ?? throw new JsonException("It is empty."); }
-        catch (JsonException ex) { throw new InvalidOperationException($"{Path ?? Name} is damaged and can't be read. Restore it from a backup{(Path is null ? "" : ", or move it away to start without it")}.", ex); }
-    }
-}
-
-/// <summary>
-/// Where a host keeps what isn't an organization's own state: proposals, the passkey, connections, spending and history.
-/// Everything belongs to one person. Documents are replaced only by someone who saw the current version, so any number of
-/// processes can share a store.
-/// </summary>
-internal interface IHostStore
-{
-    StoredDocument? Read(string name);
-    /// <summary>Stores only when the current version is still <paramref name="expected"/> (null: when there is none).</summary>
-    bool TryWrite(string name, string json, string? expected);
-    void Delete(string name);
-    IReadOnlyList<StoredDocument> List(string prefix);
-
-    void Append(string log, string line);
-    /// <summary>The newest entries, oldest first.</summary>
-    IReadOnlyList<string> ReadLog(string log, int limit);
-
-    /// <summary>Keeps a value that can be taken once, by whichever process is asked first. It can hold a secret, so it is never written readably.</summary>
-    void Keep(string id, string value, TimeSpan lifetime);
-    string? Take(string id);
-
-    /// <summary>One holder at a time, in every process that shares the store.</summary>
-    Task<IAsyncDisposable> LockAsync(string name, CancellationToken ct);
-}
-
 internal static class HostStoreJson
 {
+    public static T As<T>(this StoredDocument document) where T : class
+    {
+        try { return JsonSerializer.Deserialize<T>(document.Json, DesktopFiles.Json) ?? throw new JsonException("It is empty."); }
+        catch (JsonException ex) { throw new InvalidOperationException($"{document.Path ?? document.Name} is damaged and can't be read. Restore it from a backup{(document.Path is null ? "" : ", or move it away to start without it")}.", ex); }
+    }
+
     public static T? Read<T>(this IHostStore store, string name) where T : class
         => store.Read(name)?.As<T>();
 

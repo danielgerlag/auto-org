@@ -1,10 +1,11 @@
 using AutoOrg.Persistence.Postgres;
+using AutoOrg.Runtime;
 using Npgsql;
 
 namespace AutoOrg.Server;
 
 /// <summary>The hosted server's database: one <see cref="IHostStore"/> per person, shared by every replica.</summary>
-internal sealed class HostedDatabase
+internal sealed class HostedDatabase : IHostedAccountStore
 {
     /// <summary>Not a person: what is known before somebody has signed in.</summary>
     public const string Everyone = "";
@@ -12,12 +13,12 @@ internal sealed class HostedDatabase
 
     public PostgresConnectionSource Db { get; }
     private readonly PostgresConnectionSource _locks;
-    private readonly SecretSealer _sealer;
+    private readonly IHostSealer _sealer;
     private readonly System.Collections.Concurrent.ConcurrentDictionary<string, SemaphoreSlim> _queues = new(StringComparer.Ordinal);
     /// <summary>Tells apart the history written by each running process.</summary>
     public string Writer { get; } = Guid.NewGuid().ToString("N");
 
-    public HostedDatabase(IReadOnlyDictionary<string, string> settings, SecretSealer sealer)
+    public HostedDatabase(IReadOnlyDictionary<string, string> settings, IHostSealer sealer)
     {
         Db = PostgresConnectionSource.ForBinding(settings, "the hosted server");
         // Apart from the main pool: work done while holding one of these locks needs connections and locks of its own.
@@ -65,6 +66,9 @@ internal sealed class HostedDatabase
             CREATE OR REPLACE TRIGGER autoorg_host_log_keep_table BEFORE TRUNCATE ON autoorg_host_log
                 FOR EACH STATEMENT EXECUTE FUNCTION autoorg_host_log_keep();
             """);
+        Actors = new PostgresActorStateStore(Db);
+        Reminders = new PostgresReminderStore(Db);
+        Threads = new PostgresAgentThreadStore(Db);
     }
 
     /// <summary>The people who have a document with a name like this.</summary>
@@ -89,6 +93,63 @@ internal sealed class HostedDatabase
         using var reader = command.ExecuteReader();
         while (reader.Read()) rows.Add(read(reader));
         return rows;
+    }
+
+
+    public IActorStateStore Actors { get; }
+    public IReminderStore Reminders { get; }
+    public IAgentThreadStore Threads { get; }
+    public IOrgRegistryStore Registry() => new PostgresOrgRegistryStore(Db);
+    public IDeferredRoleTaskStore Tasks() => new PostgresDeferredRoleTaskStore(Db);
+
+    public HostedPerson Recognize(string key, string issuer, string subject, string? name)
+        => Run("""
+            INSERT INTO autoorg_host_people (owner, issuer, subject, name) VALUES (@k, @i, @s, COALESCE(NULLIF(@n, ''), @s))
+            ON CONFLICT (issuer, subject) DO UPDATE SET name = COALESCE(NULLIF(@n, ''), autoorg_host_people.name)
+            RETURNING owner, issuer, subject, name
+            """, Read, ("k", key), ("i", issuer), ("s", subject), ("n", name ?? "")).Single();
+
+    public IReadOnlyList<HostedPerson> People() => Run("SELECT owner, issuer, subject, name FROM autoorg_host_people ORDER BY created_at", Read);
+
+    private static List<HostedPerson> Read(Npgsql.NpgsqlCommand command)
+        => HostedDatabase.Rows(command, r => new HostedPerson(r.GetString(0), r.GetString(1), r.GetString(2), r.GetString(3)));
+
+    public IReadOnlyList<string> SecretOwners()
+        => Run("SELECT DISTINCT owner FROM autoorg_host_documents WHERE STARTS_WITH(name, 'secret-values/')", c => Rows(c, r => r.GetString(0)));
+
+    public long LastId() => Run("SELECT COALESCE(MAX(id), 0) FROM autoorg_host_log", c => (long)c.ExecuteScalar()!);
+
+    private List<(long Id, string Log, string Line)> History(string where, params (string, object)[] values)
+        => Run($"SELECT id, log, line FROM autoorg_host_log WHERE {where}", c => HostedDatabase.Rows(c, r => (Id: r.GetInt64(0), Log: r.GetString(1), Line: r.GetString(2))), values);
+
+    public List<(long Id, string Log, string Line)> Restore(string owner, string log, int limit)
+        => History("owner = @o AND log = @l ORDER BY id DESC LIMIT @m", ("o", owner), ("l", log), ("m", limit));
+
+    public List<(long Id, string Log, string Line)> Follow(long after, string prefix, int limit)
+        => History("id > @last AND writer <> @me AND STARTS_WITH(log, @prefix) AND created_at > NOW() - INTERVAL '30 seconds' ORDER BY id LIMIT @m",
+            ("last", after), ("me", Writer), ("prefix", prefix), ("m", limit));
+
+    public void Import(string owner, string log, string[] lines)
+        => Run("""
+            INSERT INTO autoorg_host_log (owner, log, writer, line) SELECT @o, @l, @w, t FROM UNNEST(@t) AS rows(t)
+            WHERE NOT EXISTS (SELECT 1 FROM autoorg_host_log WHERE owner = @o AND log = @l)
+            """, c => c.ExecuteNonQuery(), ("o", owner), ("l", log), ("w", Writer), ("t", lines));
+
+    public async Task AppendAsync(List<(string Owner, string Log, string Line)> batch, int? keep, CancellationToken stopping)
+    {
+        await using var connection = await Db.OpenConnectionAsync(stopping).ConfigureAwait(false);
+        await using var insert = new NpgsqlCommand("INSERT INTO autoorg_host_log (owner, log, writer, line) SELECT o, l, @w, t FROM UNNEST(@o, @l, @t) AS rows(o, l, t)", connection);
+        insert.Parameters.AddWithValue("w", Writer);
+        insert.Parameters.AddWithValue("o", batch.Select(b => b.Owner).ToArray());
+        insert.Parameters.AddWithValue("l", batch.Select(b => b.Log).ToArray());
+        insert.Parameters.AddWithValue("t", batch.Select(b => b.Line).ToArray());
+        await insert.ExecuteNonQueryAsync(stopping).ConfigureAwait(false);
+        if (keep is null) return;
+        foreach (var (owner, log) in batch.Select(b => (b.Owner, b.Log)).Distinct())
+            Run("""
+                DELETE FROM autoorg_host_log WHERE owner = @o AND log = @l
+                  AND id < (SELECT id FROM autoorg_host_log WHERE owner = @o AND log = @l ORDER BY id DESC OFFSET @k LIMIT 1)
+                """, c => c.ExecuteNonQuery(), ("o", owner), ("l", log), ("k", keep.Value));
     }
 
     private sealed class Store(HostedDatabase database, string owner) : IHostStore

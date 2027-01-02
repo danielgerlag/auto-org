@@ -1,3 +1,4 @@
+using System.Net.Http.Json;
 using System.Runtime.Loader;
 using System.Text;
 using AutoOrg.Core;
@@ -48,6 +49,11 @@ public sealed class MessagingHostTests : IDisposable
     {
         public string Provider => "fixture";
         public Provider Instance { get; } = new();
+        public void Validate(MessagingConnection connection, IEnumerable<MessagingInput> inputs, IEnumerable<MessagingOutput> outputs)
+        {
+            if (connection.Options.ContainsKey("invalid"))
+                throw new OrgBindingsValidationException("Invalid fixture settings.");
+        }
         public IMessagingProvider Create(MessagingConnection connection)
         {
             Instance.Journal = connection.Options.GetValueOrDefault("journal");
@@ -60,6 +66,7 @@ public sealed class MessagingHostTests : IDisposable
         public Func<BrokerMessage, CancellationToken, Task<AdmissionDisposition>> Admit { get; private set; } = null!;
         public List<(string Name, string Id)> Sends { get; } = [];
         public bool Fail { get; set; }
+        public int Starts { get; private set; }
         public Action? DuringSend { get; set; }
         public string? Journal { get; set; }
         private void Record(string action)
@@ -69,6 +76,7 @@ public sealed class MessagingHostTests : IDisposable
         public Task RunAsync(MessagingInput input, Func<BrokerMessage, CancellationToken, Task<AdmissionDisposition>> admit,
             CancellationToken cancellationToken)
         {
+            Starts++;
             if (input.Options.ContainsKey("fail")) throw new IOException("queue unavailable");
             Admit = admit;
             Record("started");
@@ -172,6 +180,26 @@ public sealed class MessagingHostTests : IDisposable
         }
     }
 
+    [Theory]
+    [InlineData("degraded", 1)]
+    [InlineData("restart", 2)]
+    public async Task ConsumerFailureIsIsolatedWhenConfigured(string policy, int expectedStarts)
+    {
+        var config = OrgRuntimeConfig.FromParsed(OrgBindingsLoader.Parse(
+            Toml.Replace("[inputs.source]", "[inputs.source]\nfail = true")), _bundle.Spec, _temp.FullName);
+        var factory = new Factory();
+        await using var host = await Open(config, factory);
+        host.FailurePolicies = AutoOrgServerOptions.ParseArgs(["--input-failure", $"source={policy}"]).InputFailures;
+        await using var engine = new OrgFabricEngine(host, _bundle, ProofPolicy.DevBfs, config, [], new AutoRespondRoleTaskHandler());
+        await using var inbox = new IngressInbox(engine, InboxStoreFactory.Create(config.ActorBinding, config.BaseDirectory),
+            null, ownsStore: true);
+        using var stop = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+        host.Warning += _ => { if (factory.Instance.Starts == expectedStarts) stop.Cancel(); };
+        await host.RunAsync(inbox, stop.Token);
+        Assert.Equal(expectedStarts, factory.Instance.Starts);
+        Assert.Equal(1, host.UnavailableInputs);
+    }
+
     [Fact]
     public async Task AdmissionSettlesOnlyAfterDurableWriteAndDeduplicatesAcrossRestart()
     {
@@ -273,22 +301,83 @@ public sealed class MessagingHostTests : IDisposable
         Assert.Equal(0, (await restarted.RefreshOutboxStatsAsync()).PendingBatches);
     }
 
+    [Fact]
+    public async Task SameEnvelopeHasStableIdsPerDeployment()
+    {
+        var output = new ExternalOutputEvent(DateTimeOffset.UtcNow, "same-envelope", "corr", "Desk", "Done",
+            new Dictionary<string, object?> { ["id"] = "K", ["n"] = 5 });
+        async Task<string[]> Send(string scope)
+        {
+            var factory = new Factory();
+            await using var host = await MessagingHost.OpenAsync(_bundle.Spec, Config.Messaging!,
+                new Dictionary<string, IMessagingProviderFactory> { ["fixture"] = factory }, scope);
+            await host.DeliverAsync(output, CancellationToken.None);
+            return factory.Instance.Sends.Select(s => s.Id).Order().ToArray();
+        }
+        var ids = await Send("first");
+        Assert.Equal(2, ids.Length);
+        Assert.Equal(ids, await Send("first"));
+        Assert.Empty(ids.Intersect(await Send("second")));
+    }
+
+    private string InstallTransport()
+    {
+        var root = Path.Combine(_temp.FullName, "plugins");
+        var plugin = Directory.CreateDirectory(Path.Combine(root, "fixture")).FullName;
+        Assert.Throws<OrgBindingsValidationException>(() => ServerPlugins.Load(Path.Combine(_temp.FullName, "missing")));
+        Assert.Throws<OrgBindingsValidationException>(() => ServerPlugins.Load(root));
+        File.WriteAllText(Path.Combine(plugin, "plugin.json"), """
+            {"schemaVersion":2,"exports":["messaging:fixture","messaging:mapping-test"],"contractVersion":1,"id":"fixture","version":"1.0.0","entryAssembly":"AutoOrg.Tests.dll"}
+            """);
+        foreach (var file in new[] { "AutoOrg.Tests.dll", "AutoOrg.Tests.deps.json", "AutoOrg.Core.dll" })
+            File.Copy(Path.Combine(AppContext.BaseDirectory, file), Path.Combine(plugin, file));
+        return root;
+    }
+
+    [Fact]
+    public async Task ApiMountOwnsBrokerConsumerAndStopsItWhenPaused()
+    {
+        var journal = Path.Combine(_temp.FullName, "api-journal").Replace('\\', '/');
+        var bindings = Toml.Replace("[messaging.bus]", $"[messaging.bus]\njournal = '{journal}'")
+            .Replace("[actors]", $"[actors]\npath = '{journal}-actors'");
+        await using (var server = await ApplianceHostBuilder.BuildAsync(new AutoOrgServerOptions
+        {
+            Mode = "api", ClusterMode = "none", PluginDirectory = InstallTransport(),
+            BindHost = "127.0.0.1", ProofPolicyOverride = ProofPolicy.DevBfs
+        }))
+        {
+            server.App.Urls.Clear();
+            server.App.Urls.Add("http://127.0.0.1:0");
+            await server.App.StartAsync();
+            using var client = new HttpClient { BaseAddress = new Uri(server.App.Urls.Single() + "/v1/orgs/bridge/") };
+            using var deployed = await client.PostAsJsonAsync("deploy", new { bundleJson = _bundle.ToManifestJson(), bindingsToml = bindings });
+            Assert.True(deployed.IsSuccessStatusCode, await deployed.Content.ReadAsStringAsync());
+            foreach (var action in new[] { "deploy", "upgrade" })
+            {
+                foreach (var invalid in new[] { bindings.Replace("json_dir", "in_memory"),
+                             bindings.Replace("[messaging.bus]", "[messaging.bus]\ninvalid = true") })
+                {
+                    using var refused = await client.PostAsJsonAsync(action, new { bundleJson = _bundle.ToManifestJson(), bindingsToml = invalid });
+                    Assert.Equal(422, (int)refused.StatusCode);
+                }
+            }
+            Assert.Equal(["started"], File.ReadAllLines(journal));
+            (await client.PostAsJsonAsync("pause", new { })).EnsureSuccessStatusCode();
+            Assert.Equal(["started", "stopped"], File.ReadAllLines(journal));
+            (await client.PostAsJsonAsync("resume", new { })).EnsureSuccessStatusCode();
+            Assert.Equal(["started", "stopped", "started"], File.ReadAllLines(journal));
+        }
+        Assert.Equal(["started", "stopped", "started", "stopped", "closed"], File.ReadAllLines(journal));
+    }
+
     [Theory]
     [InlineData(false)]
     [InlineData(true)]
     public async Task ApplianceLoadsOnlyExplicitPluginRootAndSharesCoreContracts(bool failConsumer)
     {
         string PathOf(string name) => Path.Combine(_temp.FullName, name);
-        var root = PathOf("plugins");
-        var plugin = Directory.CreateDirectory(Path.Combine(root, "fixture")).FullName;
-        Assert.Throws<OrgBindingsValidationException>(() => MessagingPlugins.Load(PathOf("missing")));
-        Assert.Throws<OrgBindingsValidationException>(() => MessagingPlugins.Load(root));
-        File.WriteAllText(Path.Combine(plugin, "plugin.json"), """
-            {"schemaVersion":1,"contractVersion":1,"id":"fixture","version":"1.0.0","entryAssembly":"AutoOrg.Tests.dll"}
-            """);
-        foreach (var file in new[] { "AutoOrg.Tests.dll", "AutoOrg.Tests.deps.json", "AutoOrg.Core.dll" })
-            File.Copy(Path.Combine(AppContext.BaseDirectory, file), Path.Combine(plugin, file));
-        var factory = MessagingPlugins.Load(root)["fixture"];
+        var root = InstallTransport();
+        var factory = ServerPlugins.Load(root).Messaging["fixture"];
         Assert.NotSame(AssemblyLoadContext.Default, AssemblyLoadContext.GetLoadContext(factory.GetType().Assembly));
         File.WriteAllText(PathOf("bundle.json"), _bundle.ToManifestJson());
         var journal = PathOf("journal");

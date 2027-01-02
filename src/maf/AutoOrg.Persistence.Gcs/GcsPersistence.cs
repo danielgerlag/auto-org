@@ -8,9 +8,11 @@ namespace AutoOrg.Persistence.Gcs;
 
 public static class GcsPersistence
 {
-    public static void Register()
+    public static void Register() => Register(RuntimeProviders.Global);
+
+    public static void Register(RuntimeProviders providers)
     {
-        FileStoreFactory.Register("gcs", (binding, _) =>
+        providers.RegisterFile("gcs", (binding, _) =>
         {
             var opts = binding.Options;
             var bucket = FileStoreFactory.RequireOption(binding, "bucket");

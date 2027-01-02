@@ -11,17 +11,17 @@ internal static class HostedHost
     private static readonly string[] ServerKeys =
         ["OPENROUTER_API_KEY", "OPENROUTER_BASE_URL", "OPENROUTER_SITE_URL", "OPENROUTER_APP_NAME", "GITHUB_COPILOT_TOKEN", "FOUNDRY_API_KEY", "FOUNDRY_ENDPOINT"];
 
-    private static async Task<HostedServer> OpenAsync()
+    private static async Task<HostedServer> OpenAsync(string? pluginDirectory = null)
     {
-        var options = HostedOptions.Read(Environment.GetEnvironmentVariable);
+        var options = HostedOptions.Read(Environment.GetEnvironmentVariable, pluginDirectory);
         var budget = StartupRetry.BudgetFromEnvironment(Environment.GetEnvironmentVariable("AORG_STARTUP_RETRY_SEC"));
         try { return await StartupRetry.RunAsync(_ => Task.FromResult(new HostedServer(options)), budget, Console.Error).ConfigureAwait(false); }
-        catch (Exception ex) when (ex is Npgsql.NpgsqlException or TimeoutException) { throw new InvalidOperationException($"The database can't be used: {ex.Message}"); }
+        catch (Exception ex) when (ex is System.Data.Common.DbException or TimeoutException) { throw new InvalidOperationException($"The database can't be used: {ex.Message}"); }
     }
 
-    public static async Task<int> RunAsync(bool listRoutes)
+    public static async Task<int> RunAsync(bool listRoutes, string? pluginDirectory = null)
     {
-        var hosted = await OpenAsync().ConfigureAwait(false);
+        var hosted = await OpenAsync(pluginDirectory).ConfigureAwait(false);
         foreach (var name in ServerKeys) Environment.SetEnvironmentVariable(name, null);
         var output = Console.Out;
         Console.SetOut(SecretRedactor.Wrap(listRoutes ? Console.Error : Console.Out, hosted.RedactForLog));
@@ -71,11 +71,11 @@ internal static class HostedHost
             Console.Error.Write("Type RESET to continue: ");
             if (Console.ReadLine() != "RESET") return 1;
         }
-        var profile = new DesktopProfile(hosted) { Registry = new PostgresOrgRegistryStore(hosted.Database.Db) };
+        var profile = new DesktopProfile(hosted) { Registry = hosted.Database.Registry() };
         var owner = hosted.Owner(person.Key);
         hosted.Access.EndSessions(person.Key);
         // Replicas compare their organizations with the database every five seconds, if they miss the notification.
-        await OwnerReset.RunAsync(owner, profile.Registry, new PostgresDeferredRoleTaskStore(hosted.Database.Db), TimeSpan.FromSeconds(7)).ConfigureAwait(false);
+        await OwnerReset.RunAsync(owner, profile.Registry, hosted.Database.Tasks(), TimeSpan.FromSeconds(7)).ConfigureAwait(false);
         owner.Audit(new { at = DateTimeOffset.UtcNow, action = "passkey_reset", name = "whoever runs this server", through = "command line" });
         Console.WriteLine($"The passkeys of {person.Name} are removed. They set up a new one after signing in again.");
         return 0;

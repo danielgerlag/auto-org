@@ -9,13 +9,14 @@ namespace AutoOrg.Server;
 internal static class HealthHttp
 {
     /// <param name="hasOutboxStats">Orleans keeps outboxes in its grains, so the engine can't count them.</param>
-    public static void MapOrg(WebApplication app, AutoOrgServerOptions options, string cluster, ServedOrg org, bool hasOutboxStats = true)
+    public static void MapOrg(WebApplication app, AutoOrgServerOptions options, string cluster, ServedOrg org, bool hasOutboxStats = true, MessagingHost? messaging = null)
         => app.MapGet("/healthz", () =>
         {
             var bundle = org.Engine.ActiveBundle;
             return Results.Json(new
             {
                 ok = true,
+                unavailableInputs = messaging?.UnavailableInputs ?? 0,
                 mode = options.Mode,
                 cluster,
                 org = bundle.Spec.Name,

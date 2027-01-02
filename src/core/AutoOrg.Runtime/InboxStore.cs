@@ -161,6 +161,13 @@ public sealed record InboxPage(IReadOnlyList<InboxEntry> Entries, string? NextCu
 /// ingress-specific. Lease-then-complete in every backend (an entry is never deleted on claim).
 /// Store-specific details: <c>docs/persistence.md</c>, "Inbox store".
 /// </summary>
+public interface IFencedInboxStore : IInboxStore
+{
+    Task<InboxAdmitResult> TryAdmitToActiveScopeAsync(InboxEntry entry, InboxLimits limits, CancellationToken ct = default);
+    Task AppendOutputToActiveScopeAsync(string scope, InboxOutput output, CancellationToken ct = default);
+    Task<int> RetireScopeAsync(string scope, CancellationToken ct = default);
+}
+
 public interface IInboxStore
 {
     /// <summary>A store with this capability keeps a feed: <see cref="ListOutputsAfterAsync"/> works.</summary>
@@ -249,10 +256,15 @@ public static class InboxStoreFactory
         => Registry[backendName] = factory;
 
     public static IInboxStore Create(ActorStoreBindingEntry? binding, string? baseDirectory, TimeProvider? timeProvider = null)
+        => Create(binding, baseDirectory, timeProvider, null);
+
+    public static IInboxStore Create(ActorStoreBindingEntry? binding, string? baseDirectory, TimeProvider? timeProvider, RuntimeProviders? plugins)
     {
-        EnsureSupported(binding);
+        EnsureSupported(binding, plugins);
         if (binding is null || string.Equals(binding.Backend, "in_memory", StringComparison.OrdinalIgnoreCase))
             return new InMemoryInboxStore(timeProvider);
+        if (plugins?.Inbox.GetValueOrDefault(binding.Backend) is { } scoped)
+            return scoped(binding, baseDirectory, timeProvider);
         if (Registry.TryGetValue(binding.Backend, out var factory))
             return factory(binding, baseDirectory);
         var rel = string.IsNullOrWhiteSpace(binding.Path) ? "data/actors" : binding.Path;
@@ -263,15 +275,22 @@ public static class InboxStoreFactory
 
     /// <summary>True when `[actors]` names a backend with an inbox store (built in, or registered by a persistence package).</summary>
     public static bool IsSupported(ActorStoreBindingEntry? binding)
+        => IsSupported(binding, null);
+
+    public static bool IsSupported(ActorStoreBindingEntry? binding, RuntimeProviders? plugins)
         => binding is null
             || string.Equals(binding.Backend, "in_memory", StringComparison.OrdinalIgnoreCase)
             || string.Equals(binding.Backend, "json_dir", StringComparison.OrdinalIgnoreCase)
+            || plugins?.Inbox.ContainsKey(binding.Backend) == true
             || Registry.ContainsKey(binding.Backend);
 
     /// <summary>Fails fast, before any store is opened, when `[actors]` names a backend without an inbox store.</summary>
     public static void EnsureSupported(ActorStoreBindingEntry? binding)
+        => EnsureSupported(binding, null);
+
+    public static void EnsureSupported(ActorStoreBindingEntry? binding, RuntimeProviders? plugins)
     {
-        if (IsSupported(binding)) return;
+        if (IsSupported(binding, plugins)) return;
         throw new NotSupportedException(
             $"[ingress] inbox = \"on\" needs an inbox store for [actors] backend '{binding!.Backend}', and none is registered. " +
             "Built-in backends: in_memory, json_dir, postgres, azure_table, cosmos (register their persistence package). " +
@@ -284,11 +303,14 @@ public static class InboxStoreFactory
     /// store that has no inbox store; <c>"on"</c> fails fast instead.
     /// </summary>
     public static bool IsEnabled(IngressBindingEntry? ingress, ActorStoreBindingEntry? actors, Action<string>? warn = null)
+        => IsEnabled(ingress, actors, warn, null);
+
+    public static bool IsEnabled(IngressBindingEntry? ingress, ActorStoreBindingEntry? actors, Action<string>? warn, RuntimeProviders? plugins)
     {
         var b = ingress ?? IngressBindingEntry.Default;
         if (!b.InboxEnabled) return false;
-        if (b.Inbox == "on") EnsureSupported(actors);
-        else if (!IsSupported(actors))
+        if (b.Inbox == "on") EnsureSupported(actors, plugins);
+        else if (!IsSupported(actors, plugins))
         {
             (warn ?? Console.Error.WriteLine)(
                 $"[ingress] inbox = \"auto\": [actors] backend '{actors!.Backend}' has no inbox store; using the synchronous ingress path.");

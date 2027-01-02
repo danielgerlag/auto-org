@@ -20,10 +20,12 @@ namespace AutoOrg.Sandbox.Docker;
 /// </summary>
 public static class DockerSandboxProviders
 {
-    public static void Register()
+    public static void Register() => Register(RuntimeProviders.Global);
+
+    public static void Register(RuntimeProviders providers)
     {
-        AgentSandboxFactory.Register("docker", ctx => new DockerSandboxProvider(ctx));
-        AgentSandboxFactory.Register("oci", ctx => new DockerSandboxProvider(ctx));
+        providers.RegisterSandbox("docker", ctx => new DockerSandboxProvider(ctx));
+        providers.RegisterSandbox("oci", ctx => new DockerSandboxProvider(ctx));
     }
 }
 

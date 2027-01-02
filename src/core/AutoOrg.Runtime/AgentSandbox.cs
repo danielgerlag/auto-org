@@ -729,9 +729,12 @@ public static class AgentSandboxFactory
     }
 
     public static IAgentSandboxProvider Create(SandboxProviderContext ctx)
+        => Create(ctx, null);
+
+    public static IAgentSandboxProvider Create(SandboxProviderContext ctx, RuntimeProviders? plugins)
     {
         var backend = ctx.Binding.Backend.Trim().ToLowerInvariant();
-        if (_plugins.TryGetValue(backend, out var custom))
+        if ((plugins?.Sandbox.GetValueOrDefault(backend) ?? _plugins.GetValueOrDefault(backend)) is { } custom)
             return custom(ctx);
 
         return backend switch
@@ -743,6 +746,8 @@ public static class AgentSandboxFactory
             "k8s_agent_sandbox" => throw new OrgBindingsValidationException(
                 "Sandbox backend 'k8s_agent_sandbox' requires package AutoOrg.Sandbox.Kubernetes (call KubernetesSandboxProviders.Register() at startup). " +
                 "Built-in zero-dependency backends: local_dir, aca_sandbox."),
+            "aca_sandbox" when plugins != null => throw new OrgBindingsValidationException(
+                "Sandbox backend 'aca_sandbox' requires the azure plugin."),
             "aca_sandbox" => new AzureAcaSandboxProvider(ctx),
             "daytona" => throw new OrgBindingsValidationException(
                 "Sandbox backend 'daytona' requires package AutoOrg.Sandbox.Daytona (call DaytonaSandboxProviders.Register() at startup). " +

@@ -1,24 +1,9 @@
 using System.Text.Json;
 using System.Text.Json.Nodes;
 using AutoOrg.Core;
-using AutoOrg.Persistence.AzureStorage;
-using AutoOrg.Persistence.Cosmos;
-using AutoOrg.Persistence.Gcs;
-using AutoOrg.Persistence.Postgres;
-using AutoOrg.Persistence.S3;
 using AutoOrg.Runtime;
-using AutoOrg.Runtime.Bedrock;
-using AutoOrg.Runtime.Foundry;
-using AutoOrg.Runtime.GitHubCopilot;
-using AutoOrg.Runtime.CopilotSdk;
 using AutoOrg.Runtime.Maf;
-using AutoOrg.Runtime.OpenRouter;
 using AutoOrg.Runtime.Orleans;
-using AutoOrg.Runtime.Vertex;
-using AutoOrg.Sandbox.Daytona;
-using AutoOrg.Sandbox.Docker;
-using AutoOrg.Sandbox.E2B;
-using AutoOrg.Sandbox.Kubernetes;
 using AutoOrg.Telemetry.Otlp;
 using AutoOrg.Verify;
 using AutoOrg.Visualizer;
@@ -92,38 +77,18 @@ public sealed class BuiltApplianceServer : IAsyncDisposable
 
 public static class ApplianceHostBuilder
 {
-    private static int _pluginsRegistered;
-
-    private static void EnsurePluginsRegistered()
-    {
-        if (Interlocked.Exchange(ref _pluginsRegistered, 1) == 0)
-        {
-            PostgresPersistence.Register();
-            AzureStoragePersistence.Register();
-            CosmosPersistence.Register();
-            GcsPersistence.Register();
-            S3Persistence.Register();
-            FoundryModelDriver.Register();
-            BedrockModelDriver.Register();
-            OpenRouterModelDriver.Register();
-            VertexModelDriver.Register();
-            GitHubCopilotModelDriver.Register();
-            CopilotSdkModelDriver.Register();
-            DaytonaSandboxProviders.Register();
-            DockerSandboxProviders.Register();
-            E2BSandboxProviders.Register();
-            KubernetesSandboxProviders.Register();
-        }
-    }
-
     public static async Task<BuiltApplianceServer> BuildAsync(AutoOrgServerOptions options, CancellationToken ct = default)
     {
         if (string.Equals(options.ClusterMode, "orleans", StringComparison.OrdinalIgnoreCase))
             _ = options.EffectiveOrleansProvider;
-        EnsurePluginsRegistered();
-
         if (string.Equals(options.Mode, "api", StringComparison.OrdinalIgnoreCase))
+        {
+            var providers = options.Desktop?.Plugins ?? ServerPlugins.Load(options.PluginDirectory);
+            options.ConfigurePlugins?.Invoke(providers);
+            foreach (var auth in providers.Models.OfType<ISandboxCredentialProvider>()) auth.RegisterSandboxAuthentication();
+            options = options with { Plugins = providers };
             return await ControlPlaneHostBuilder.BuildAsync(options, ct).ConfigureAwait(false);
+        }
 
         if (!string.Equals(options.Mode, "appliance", StringComparison.OrdinalIgnoreCase))
             throw new NotSupportedException($"Mode '{options.Mode}' is not supported. Use '--mode appliance' or '--mode api'.");
@@ -139,7 +104,10 @@ public static class ApplianceHostBuilder
                 DecisionTiers: new Dictionary<string, DecisionTierBinding>(StringComparer.Ordinal),
                 Providers: OrgRuntimeConfig.Section("foundry", ("endpoint", Environment.GetEnvironmentVariable("FOUNDRY_ENDPOINT") ?? "")));
 
-        config = config with { IngressBinding = options.ApplyIngressOverrides(config.IngressBinding) };
+        var plugins = ServerPlugins.Load(options.PluginDirectory, config, orleansStorage: options.ClusterMode.Equals("orleans", StringComparison.OrdinalIgnoreCase) ? options.EffectiveOrleansProvider : null);
+        options.ConfigurePlugins?.Invoke(plugins);
+        foreach (var auth in plugins.Models.OfType<ISandboxCredentialProvider>()) auth.RegisterSandboxAuthentication();
+        config = config with { Plugins = plugins, IngressBinding = options.ApplyIngressOverrides(config.IngressBinding) };
 
         var clusterMode = options.ClusterMode.ToLowerInvariant();
         if (clusterMode is not ("none" or "rendezvous" or "orleans"))
@@ -163,7 +131,7 @@ public static class ApplianceHostBuilder
                 throw new InvalidOperationException("[mcp_server] cannot use automatic role-task responses. Use --role-tasks deferred.");
             var inboxEnabled = clusterMode == "orleans"
                 ? (config.IngressBinding ?? IngressBindingEntry.Default).InboxEnabled
-                : InboxStoreFactory.IsEnabled(config.IngressBinding, config.ActorBinding);
+                : InboxStoreFactory.IsEnabled(config.IngressBinding, config.ActorBinding, warn: null, plugins: config.Plugins);
             McpGateway.Validate(mcp, serverCfg, bundle.Spec, inboxEnabled, security, options.ClusterSecret);
         }
 
@@ -249,19 +217,21 @@ public static class ApplianceHostBuilder
 
         ValidateJudgeBindings(bundle.Spec, config);
 
-        var factories = options.PluginDirectory is null ? null : MessagingPlugins.Load(options.PluginDirectory);
+        foreach (var input in options.InputFailures.Keys)
+            if (config.Messaging?.Inputs.ContainsKey(input) != true)
+                throw new OrgBindingsValidationException($"Unknown messaging input '{input}' in --input-failure.");
+        var factories = plugins.Messaging;
         MessagingHost? messaging = null;
         if (config.Messaging is { } bindings)
         {
-            if (factories is null)
-                throw new OrgBindingsValidationException("Messaging bindings require --plugin-dir or AORG_PLUGIN_DIR.");
             if (clusterMode == "orleans" ? options.EffectiveOrleansProvider == "memory"
                 : config.ActorBinding is null || config.ActorBinding.Backend.Equals("in_memory", StringComparison.OrdinalIgnoreCase))
                 throw new OrgBindingsValidationException("Messaging requires persistent actor storage.");
             if (bindings.Inputs.Count > 0 && !(clusterMode == "orleans"
-                ? config.IngressBinding!.InboxEnabled : InboxStoreFactory.IsEnabled(config.IngressBinding, config.ActorBinding)))
+                ? config.IngressBinding!.InboxEnabled : InboxStoreFactory.IsEnabled(config.IngressBinding, config.ActorBinding, warn: null, plugins: config.Plugins)))
                 throw new OrgBindingsValidationException("Messaging inputs require a durable ingress inbox.");
             messaging = await MessagingHost.OpenAsync(bundle.Spec, bindings, factories).ConfigureAwait(false);
+            messaging.FailurePolicies = options.InputFailures;
         }
         try
         {
@@ -369,7 +339,7 @@ public static class ApplianceHostBuilder
         var app = builder.Build();
         security.ConfigureMiddleware(app, options);
         var ingressBinding = config.IngressBinding ?? IngressBindingEntry.Default;
-        var inboxEnabled = InboxStoreFactory.IsEnabled(ingressBinding, config.ActorBinding);
+        var inboxEnabled = InboxStoreFactory.IsEnabled(ingressBinding, config.ActorBinding, warn: null, plugins: config.Plugins);
         var engine = new OrgFabricEngine(messaging, bundle, options.EffectiveProofPolicy, config, tools, roleTaskHandler, externs,
             proofTrust: options.BuildProofTrust());
         if (deferredInbox is not null)
@@ -389,7 +359,7 @@ public static class ApplianceHostBuilder
         IngressInbox? inbox = null;
         if (inboxEnabled)
         {
-            var inboxStore = InboxStoreFactory.Create(config.ActorBinding, config.BaseDirectory);
+            var inboxStore = InboxStoreFactory.Create(config.ActorBinding, config.BaseDirectory, timeProvider: null, plugins: config.Plugins);
             inbox = new IngressInbox(engine, inboxStore, ingressBinding, scope: bundle.Spec.Name, podId: options.PodIp, ownsStore: true);
             disposables.Add(new ActionDisposable(() => inbox.DisposeAsync().AsTask().GetAwaiter().GetResult()));
         }
@@ -457,7 +427,7 @@ public static class ApplianceHostBuilder
             RoleTasks = new RoleTaskChannels { Interactive = roleTaskBroker, Deferred = deferredInbox, Webhook = webhookBroker, Verifier = roleTaskVerifier }
         };
         var routes = MapOrgEndpoints(app, options, config, org, security, IngressHttp.ToEngine(engine));
-        HealthHttp.MapOrg(app, options, options.ClusterMode, org);
+        HealthHttp.MapOrg(app, options, options.ClusterMode, org, messaging: messaging);
         HealthHttp.MapRing(app, security, options, options.ClusterMode, HealthHttp.PeersOf(router, options.PodIp));
         OutboxHttp.MapEndpoints(routes);
         StateHttp.MapEndpoints(routes);
@@ -576,7 +546,7 @@ public static class ApplianceHostBuilder
         builder.Services.AddSingleton<IOrleansEffectHost>(sp =>
             new DeclarativeOrleansEffectHost(engine, sp.GetRequiredService<IGrainFactory>(), sp.GetRequiredService<OrleansRoleTaskGateway>()));
 
-        OrleansSilo.AddTo(builder, options, bundle.Spec.Name, config.ServerBinding);
+        OrleansSilo.AddTo(builder, options, bundle.Spec.Name, config.ServerBinding, config.Plugins);
 
         var background = ServerBackgroundServices.AddTo(builder.Services);
         var app = builder.Build();
@@ -661,7 +631,7 @@ public static class ApplianceHostBuilder
             RoleTasks = new RoleTaskChannels { Interactive = roleTaskBroker, Deferred = roleTaskGateway.Inbox, Verifier = roleTaskVerifier, Grains = roleTaskGateway }
         };
         var routes = MapOrgEndpoints(app, options, config, org, security, DeliverIngressAsync);
-        HealthHttp.MapOrg(app, options, "orleans", org, hasOutboxStats: false);
+        HealthHttp.MapOrg(app, options, "orleans", org, hasOutboxStats: false, messaging: messaging);
         HealthHttp.MapRing(app, security, options, "orleans", _ => OrleansSilo.PeersAsync(orleansGrains));
         StateHttp.MapGrainEndpoints(routes, orleansGrains, actorSettings);
         RoleTaskHttp.MapEndpoints(routes, options.PodIp, withCallback: false);

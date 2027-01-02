@@ -7,7 +7,7 @@ description: Run any .aorg spec or sealed .orgir.json bundle in Appliance Mode w
 
 `aorg-server` (`src/maf/AutoOrg.Server`) is a turnkey `.NET 10` server binary and chiseled container image that hosts any `.aorg` source file or sealed `.orgir.json` `OrgBundle` without writing C# or Python host code.
 
-It bundles the `.aorg` compiler and verifier, `OrgFabricEngine`, Microsoft Orleans 10.4.2, `OrgClusterRouter`, declarative `http`/`mcp`/`cli` tools, HTTP and WebAssembly `extern` dispatch, Postgres/Cosmos/Azure Storage/`git_memory_graph` persistence, OpenTelemetry OTLP export, HMAC ingress/egress, a Role-Task Inbox, an inbound `[mcp_server]` gateway, and the live Mission Control / Visualizer UI.
+It bundles the `.aorg` compiler and verifier, `OrgFabricEngine`, Microsoft Orleans 10.4.2, `OrgClusterRouter`, declarative `http`/`mcp`/`cli` tools, HTTP and WebAssembly `extern` dispatch, PostgreSQL and local persistence, OpenTelemetry OTLP export, HMAC ingress/egress, a Role-Task Inbox, an inbound `[mcp_server]` gateway, and the live Mission Control / Visualizer UI.
 
 ## Server guide index
 
@@ -167,17 +167,183 @@ To opt in, enable `--ui`, configure administrator authentication, set `AORG_KUBE
 
 ---
 
-## Install a messaging plugin {#distributing-trusted-messaging-plugins}
+## Server plugins {#distributing-trusted-messaging-plugins}
 
-If your bindings say `provider = "kafka"`, install the Kafka plugin on each
-`aorg-server` replica. The plugin connects to Kafka. The bindings tell it which
-topics to use. The server doesn't download plugins when it reads your bindings.
+`aorg-server` ships nine portable ZIP packages inside the server. Run
+`aorg-server plugin list --bundled` to inspect their IDs, versions and exports.
+The standalone executable, .NET tool and container carry the same packages.
+The appliance reads manifests at startup and extracts selected packages to
+private temporary directories. Allow space in the system temporary directory.
+The server never downloads plugins at startup.
 
-**Trying this locally?** The [Kafka walkthrough](/messaging/getting-started)
-builds and installs the plugin for you. Use it if your release has no plugin ZIPs.
-Releases through `0.1.0-preview.12` predate plugins.
+| Bundled package | Exports |
+| --- | --- |
+| `local` | In-memory, JSON KV, hash-chained log, artifact directory, local embedding index and Git graph memory. JSON directory actor, inbox, reminder and thread stores. Local files and local-directory sandbox. |
+| `postgres` | Actor, inbox, reminder and thread stores, `postgres_kv` and `postgres_log` memory, and `storage:postgres` for the control plane and hosted profile. |
+| `docker` | Docker sandbox with `docker` and `oci` names. |
+| `foundry`, `bedrock`, `vertex`, `openrouter`, `github-copilot`, `copilot-sdk` | One model driver per package. The two Copilot binding names are `github_copilot` and `copilot_sdk`. |
 
-### Download the ZIP
+Installed and bundled plugins share the same manifest checks, assembly loader,
+registration checks and provider registry. Selecting an export loads the whole
+package. The local package supplies default memory. The server reserves bundled
+IDs and export names. Use `plugin verify --all` to load all bundled and installed
+packages, including those absent from the current bindings.
+
+### Building a minimal server
+
+Provider projects are build inputs for the bundled ZIPs. The server loads their
+implementations through shared contracts. PostgreSQL owns its database driver,
+connection pools, migrations, registry, task and signature stores, and hosted
+accounts and history. Orleans obtains its ADO.NET driver from the package.
+
+To omit every embedded plugin, run
+`dotnet publish src/maf/AutoOrg.Server -p:BundleServerPlugins=false -o out/minimal`.
+A basic actor-only appliance can run with in-memory state. Install the required
+packages in the host plugin directory for additional capabilities. Desktop and
+hosted connections use OpenRouter and GitHub Copilot. The hosted profile also
+requires PostgreSQL. Keep those packages available when customizing the bundle.
+
+### Optional packages
+
+| Install by ID | Capabilities |
+| --- | --- |
+| `amqp`, `aws`, `azure-storage`, `kafka` | Messaging transports. Every broker binding needs its package. |
+| `pgvector` | PostgreSQL semantic memory (`postgres_pgvector`). |
+| `azure` | Azure Table persistence and memory, Blob files and memory, Azure Container Apps sandbox. Azure queues use the separate `azure-storage` transport. |
+| `cosmos` | Cosmos actor, inbox, reminder, thread and KV memory stores. |
+| `s3`, `gcs` | Object storage for files. |
+| `daytona`, `e2b`, `kubernetes` | Sandbox providers. Use `k8s_agent_sandbox` in bindings for Kubernetes. |
+
+### Choosing plugins for each host
+
+All modes load embedded and installed packages through the same loader.
+Plugins execute with the server's permissions. Only install trusted code.
+Stop the server before changing its plugin directory. Keep identical packages
+and operator settings on every replica. Bundled packages update with the server.
+
+Set `AORG_PLUGIN_DIR` or pass `--plugin-dir` at startup. Only the operator or
+desktop owner should have write access to this directory. Each host has its own
+registry. A deployment can select providers in bindings but cannot install
+packages, change registries, or select another plugin directory.
+
+| Host | Who selects capabilities |
+| --- | --- |
+| Appliance | The operator supplies one organization's bindings. The loader opens packages selected by those bindings. |
+| API | The operator installs packages. Authorized deployers select providers per organization from the startup registry. |
+| Desktop | The owner installs packages. Drafts retain local memory and simulated tools. Live bindings take effect through the existing approval flow. Set `AORG_PLUGIN_DIR` before `service install` to persist the directory. |
+| Hosted | The administrator installs packages and chooses tenant-visible exports. Host storage and infrastructure stay under administrator control. |
+
+```sh
+aorg-server --mode api --plugin-dir /srv/aorg/plugins
+aorg-server --profile desktop --plugin-dir "$HOME/.aorg/plugins"
+# With the usual hosted PostgreSQL, encryption and OIDC settings in place
+export AORG_HOSTED_PLUGIN_EXPORTS=model:openrouter,model:github_copilot,memory:board_kv
+export AORG_HOSTED_MEMORY_ROOT=/srv/aorg/tenant-memory
+aorg-server --profile hosted --plugin-dir /srv/aorg/plugins
+```
+
+`AORG_HOSTED_PLUGIN_EXPORTS` replaces the default tenant selection of
+`model:openrouter,model:github_copilot`. Use `none` to disable tenant choices.
+Unknown exports and unsupported kinds fail startup. An approved model must
+implement `IModelConnectionProvider` and use the restricted HTTP client.
+Organizations still need their own credentials. Installing a package alone
+grants tenants no additional permissions.
+
+For hosted memory, a live binding may specify only `backend` under each
+`[memories.Name]`. The host derives a store identifier from the organization
+incarnation and memory name. If configured, the absolute `AORG_HOSTED_MEMORY_ROOT`
+supplies a separate path below that root for each store. Use providers that
+honor these identifiers and support your replica topology. Tenants cannot pass
+paths, connection strings or scope overrides. Unspecified stores keep their
+host-managed PostgreSQL defaults. Hosted broker connections, sandbox settings
+and infrastructure bindings remain unavailable to tenants.
+
+### Pull from GHCR or your own registry
+
+Install [ORAS 1.3](https://oras.land/docs/installation) on the machine doing
+the installation. For private repositories, use `oras login <host>` with a
+read-only registry credential. ORAS uses its configured credential store.
+Get the SHA-256 of the **ZIP layer** from trusted release records. The manifest
+digest printed by `oras push` identifies a different object.
+
+```sh
+export AORG_PLUGIN_DIR="$HOME/.aorg/plugins"
+version=$(aorg-server --version | awk '{print $2}')
+# Use the verified SHA256SUMS.txt from the matching GitHub release.
+checksum=$(awk -v file="aorg-plugin-kafka-$version.zip" '$2 == file {print $1}' SHA256SUMS.txt)
+aorg-server plugin pull kafka "$version" --sha256 "$checksum"
+aorg-server plugin verify --all
+```
+
+The default prefix is `ghcr.io/danielgerlag/auto-org/plugins`. Override it with
+`AORG_PLUGIN_REGISTRY` or append `--registry registry.example.com/team/plugins`
+before `--plugin-dir`. The CLI resolves `<prefix>/<id>:<version>`, checks the
+layer digest, downloads that blob by digest, and checks the ZIP, ID and version
+before installing. It never retries against a different registry.
+
+### Build a memory plugin
+
+The [memory example](https://github.com/danielgerlag/auto-org/tree/main/examples/MemoryPlugin)
+implements `IAutoOrgPlugin` from `AutoOrg.Plugin.Abstractions`. It registers a
+KV store with a site-specific directory layout. In your bindings use:
+
+```toml
+[memories.Board]
+backend = "board_kv"
+path = "data/boards"
+```
+
+From the repository root, build and publish a private artifact:
+
+```sh
+python3 scripts/package_server_plugin.py examples/MemoryPlugin/MemoryPlugin.csproj \
+  --id board --version 1.0.0 --entry-type Example.BoardPlugin --export memory:board_kv \
+  --schemas examples/MemoryPlugin/schemas.json
+export AORG_PLUGIN_REGISTRY=registry.example.com/team/plugins
+(cd dist-release && oras push "$AORG_PLUGIN_REGISTRY/board:1.0.0" \
+  --artifact-type application/vnd.autoorg.plugin.v1 \
+  aorg-plugin-board-1.0.0.zip:application/vnd.autoorg.plugin.v1+zip)
+# Use the trusted ZIP hash printed by the packager.
+aorg-server plugin pull board 1.0.0 --sha256 "$BOARD_ZIP_SHA256"
+aorg-server plugin verify --all
+```
+
+Use `aorg-server plugin schema memory:board_kv` to print the optional JSON
+Schema for tooling without executing plugin code. Schema keys must match
+declared exports. Keep the whole manifest within 16 KiB. Providers validate
+their own options when opening.
+
+Register factories during startup. Open stores when the host calls the factory.
+The memory broker still manages access, upgrades, retirement and disposal.
+The backend implements `IMemoryStoreBackend`, including staging and curation.
+Use a matching server SDK version. The registration assembly shares the
+runtime's domain types, so test compatibility before upgrading.
+
+For model-only plugins, `--entry-type` can name a public `IOrgModelDriverFactory`.
+A factory may also implement `IModelAuthenticationProvider` for configuration
+validation, `ISandboxCredentialProvider` for sandbox credentials, or
+`IModelConnectionProvider` for connection probes and host-supplied HTTP clients.
+`IModelSignInProvider`, `IModelCatalogProvider` and `IModelPricingProvider` expose
+interactive sign-in, catalog URLs and price parsing. These interfaces live in
+`AutoOrg.Runtime.Maf`. Implementing them does not change the hosted allowlist.
+
+Control-plane packages implement `IAutoOrgPlugin` and call
+`ServerProviders.RegisterStorage` with an `IControlPlaneStorage` implementation.
+The store and hosted contracts live in `AutoOrg.Plugin.Abstractions`.
+Storage and sandbox packages can implement `IRuntimePlugin` from `AutoOrg.Runtime`.
+Repeat `--export kind:name` for every registration. Supported kinds are
+`memory`, `model`, `sandbox`, `actor`, `inbox`, `reminder`, `thread`, `file`, `storage`
+and `messaging`. A persistence package can supply several factories under one
+backend name. Declare each separately. Schema 2 manifests select packages
+by the configured bindings. The host compares actual registrations with the
+declared set. All packages require schema 2 and explicit exports.
+
+`plugin list` checks installed package metadata without executing factories.
+`plugin verify --all` loads every installed package and checks registrations,
+including unselected ones. It does not open broker connections or exercise
+every native library. Use integration tests for those checks.
+
+### Download the ZIP for offline installation
 
 Run `aorg-server --version` and open the matching [GitHub release](https://github.com/danielgerlag/auto-org/releases).
 Download `SHA256SUMS.txt` and the ZIP for your provider. For example, to get Kafka
@@ -222,8 +388,7 @@ alongside any other plugins you need. Point the server at that directory
 when you restart it. Switch back to the old directory to roll back.
 
 To remove Kafka from the current directory, stop the server and run
-`aorg-server plugin remove kafka`. Remove the corresponding bindings before
-restarting, or install a replacement. Keep the original ZIP and checksum.
+`aorg-server plugin remove kafka`. Remove Kafka bindings before restarting without the package. Keep the original ZIP and checksum.
 `plugin list` reads package metadata but doesn't recheck the installed files.
 :::
 
@@ -246,7 +411,7 @@ ENV AORG_PLUGIN_DIR=/opt/auto-org/plugins
 
 ## Running broker bindings
 
-Start `aorg-server` in appliance mode. If you run it as a service, set
+For external plugins, set
 `AORG_PLUGIN_DIR` in the service environment. An `export` in your terminal
 only applies to processes you start from that shell.
 
@@ -263,14 +428,24 @@ You can also append `--plugin-dir <directory>` to the server or plugin
 commands. It overrides `AORG_PLUGIN_DIR`. Point it at the parent directory
 (`$HOME/.aorg/plugins`), not the `kafka` subdirectory.
 
-The server loads every plugin in that directory at startup. It won't start
-if the directory is missing, a package is invalid, two plugins register the
-same provider, or a binding names a provider that isn't installed.
-Restart after changing plugins or routes.
+A missing configured directory or malformed manifest stops startup. Appliances load selected packages. API, desktop and hosted servers load the full
+operator catalog at startup so later deployments can use it.
+Restart after changing packages or routes.
+
+A failed consumer stops the appliance by default. For optional inputs,
+use `--input-failure orders=restart` to retry the input loop after 1, 2, 4
+seconds and so on up to 60 seconds, or `--input-failure orders=degraded`
+to leave it stopped. Repeat for each input. Other inputs keep running.
+`/healthz` reports `unavailableInputs` during backoff or while an input is
+stopped. Monitor that count separately from process liveness. Restart
+reuses the existing connection and requires a provider that can run again.
 
 Use persistent storage on Fabric (`json_dir` is single-writer) or a durable Orleans
-provider. Install the same packages and routes on every replica. API mode and in-memory
-appliances do not support broker bindings. Inputs require an enabled durable ingress inbox.
+provider. Install the same packages and routes on every replica. API and live
+desktop organizations can supply their own broker bindings. Each mount retries
+failed inputs independently, stops consumption on pause, and resumes it on
+activation. Use separate broker destinations or consumer groups for organizations
+that should receive independent copies. `--input-failure` applies to appliances. Inputs require an enabled durable ingress inbox.
 Only stateful actors can emit a bound output to `External`; agents and stateless actors
 do not have a durable outbox. They can send to a stateful actor instead.
 

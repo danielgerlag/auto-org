@@ -11,8 +11,12 @@ namespace AutoOrg.Sandbox.Daytona;
 
 public static class DaytonaSandboxProviders
 {
-    public static void Register()
-        => AgentSandboxFactory.Register("daytona", ctx => new DaytonaSandboxProvider(ctx));
+    public static void Register() => Register(RuntimeProviders.Global);
+
+    public static void Register(RuntimeProviders providers)
+    {
+        providers.RegisterSandbox("daytona", ctx => new DaytonaSandboxProvider(ctx));
+    }
 }
 
 /// <summary>

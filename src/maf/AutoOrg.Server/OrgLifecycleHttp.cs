@@ -1,7 +1,6 @@
 using System.Text.Json.Nodes;
 using AutoOrg.Core;
 using AutoOrg.Runtime;
-using AutoOrg.Runtime.Foundry;
 using Microsoft.AspNetCore.Builder;
 using Microsoft.AspNetCore.Http;
 
@@ -117,7 +116,7 @@ internal sealed class OrgLifecycleHttp(
             };
             if (candidate.RequiresFreshState && previous is not { ConservationInboxLocator: null })
                 candidate = candidate with { ConservationInboxLocator = await mounts.InboxLocatorAsync(bindings?.Actors, ct) };
-            await mounts.ValidateMountAsync(candidate, previous, ct);
+            await mounts.ValidateMountAsync(candidate, previous, bundle.Spec, bindings, ct);
             var saved = await registry.SaveAsync(candidate, "deploy", ct);
 
             await mounts.EnsureOrgUpToDateAsync(orgId, ct);
@@ -195,7 +194,7 @@ internal sealed class OrgLifecycleHttp(
                 ConservationStoreId = mounts.DeploymentStoreId(bundle, bindings?.Actors, bindingsToml, previous),
                 UpgradePolicyName = upgradePolicy.ToString()
             };
-            await mounts.ValidateMountAsync(candidate, previous, ct);
+            await mounts.ValidateMountAsync(candidate, previous, bundle.Spec, bindings, ct);
             var saved = await registry.SaveAsync(candidate, $"upgrade:{upgradePolicy}", ct);
 
             await mounts.EnsureOrgUpToDateAsync(org.OrgId, ct);
@@ -233,7 +232,18 @@ internal sealed class OrgLifecycleHttp(
         }
         var bindings = options.Desktop?.CheckDeployedBindings(toml, spec) ?? DeploymentRequests.ParseBindings(toml);
         DeploymentRequests.ValidateBindings(bindings, baseBindingsDir);
-        FoundryModelDriver.ValidateAuthentication(OrgRuntimeConfig.FromParsed(bindings, spec, baseBindingsDir));
+        var authConfig = OrgRuntimeConfig.FromParsed(bindings, spec, baseBindingsDir);
+        if (options.Desktop is null)
+        {
+            foreach (var store in bindings.MemoryBindings.Values)
+                if (!options.Plugins!.Memory.ContainsKey(store.Backend))
+                    throw new OrgBindingsValidationException($"Memory provider '{store.Backend}' is not installed.");
+        }
+        foreach (var auth in options.Plugins!.Models.Where(m => bindings.Providers.ContainsKey(m.Name)
+                     || bindings.ModelTiers.Values.Any(t => t.Provider.Equals(m.Name, StringComparison.OrdinalIgnoreCase))
+                     || bindings.DecisionTiers.Values.Any(t => t.Provider.Equals(m.Name, StringComparison.OrdinalIgnoreCase)))
+                     .OfType<AutoOrg.Runtime.Maf.IModelAuthenticationProvider>())
+            auth.ValidateAuthentication(authConfig);
         return bindings;
     }
 

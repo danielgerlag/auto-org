@@ -3,7 +3,6 @@ using System.Text.Json;
 using System.Threading.Channels;
 using AutoOrg.Runtime;
 using AutoOrg.Runtime.Maf;
-using Npgsql;
 
 namespace AutoOrg.Server;
 
@@ -11,7 +10,7 @@ namespace AutoOrg.Server;
 /// Flight history in the database. Every replica runs every organization and only sees its own part of the work, so each
 /// also reads what the others wrote. History is evidence, not state: when it can't be written, work goes on.
 /// </summary>
-internal sealed class HostedHistory(HostedDatabase database)
+internal sealed class HostedHistory(IHostedHistoryStore database)
 {
     private const string LogPrefix = "flights:";
     private const int RestoreLimit = 5_000, PruneEvery = 500, ReadAtOnce = 2_000;
@@ -29,15 +28,14 @@ internal sealed class HostedHistory(HostedDatabase database)
     {
         var owner = orgId[..HostedServer.KeyLength];
         var journal = new Journal(this, owner, LogPrefix + scope, orgId, engine, redact);
-        journal.Restore(Read("owner = @o AND log = @l ORDER BY id DESC LIMIT @m", ("o", owner), ("l", journal.Log), ("m", RestoreLimit)).Where(r => r.Event is not null).OrderBy(r => r.Id).ToList());
+        journal.Restore(Read(database.Restore(owner, journal.Log, RestoreLimit)).Where(r => r.Event is not null).OrderBy(r => r.Id).ToList());
         _open[journal.Log] = journal;
         engine.OnSignal += journal.Append;
         return journal;
     }
 
-    private List<(long Id, string Log, FlightEvent Event)> Read(string where, params (string, object)[] values)
-        => database.Run($"SELECT id, log, line FROM autoorg_host_log WHERE {where}", c => HostedDatabase.Rows(c, r => (Id: r.GetInt64(0), Log: r.GetString(1), Line: r.GetString(2))), values)
-            .Select(r => (r.Id, r.Log, Event: Parse(r.Line)!)).ToList();
+    private List<(long Id, string Log, FlightEvent Event)> Read(List<(long Id, string Log, string Line)> rows)
+        => rows.Select(r => (r.Id, r.Log, Event: Parse(r.Line)!)).ToList();
 
     /// <summary>Null for a line nobody can read. It stands for one event of one organization, and must not stop the others.</summary>
     private static FlightEvent? Parse(string line)
@@ -48,10 +46,7 @@ internal sealed class HostedHistory(HostedDatabase database)
 
     /// <summary>Puts in what happened before an organization came here, unless it already is.</summary>
     public void Import(string scope, string owner, IReadOnlyList<FlightEvent> events)
-        => database.Run("""
-            INSERT INTO autoorg_host_log (owner, log, writer, line) SELECT @o, @l, @w, t FROM UNNEST(@t) AS rows(t)
-            WHERE NOT EXISTS (SELECT 1 FROM autoorg_host_log WHERE owner = @o AND log = @l)
-            """, c => c.ExecuteNonQuery(), ("o", owner), ("l", LogPrefix + scope), ("w", database.Writer), ("t", events.Select(e => JsonSerializer.Serialize(e, Json)).ToArray()));
+        => database.Import(owner, LogPrefix + scope, events.Select(e => JsonSerializer.Serialize(e, Json)).ToArray());
 
     public void Start(CancellationToken stopping)
     {
@@ -68,20 +63,9 @@ internal sealed class HostedHistory(HostedDatabase database)
                 await _writes.Reader.WaitToReadAsync(stopping).ConfigureAwait(false);
                 var batch = new List<(string Owner, string Log, string Line)>();
                 while (batch.Count < 500 && _writes.Reader.TryRead(out var next)) batch.Add(next);
-                await using var connection = await database.Db.OpenConnectionAsync(stopping).ConfigureAwait(false);
-                await using var insert = new NpgsqlCommand("INSERT INTO autoorg_host_log (owner, log, writer, line) SELECT o, l, @w, t FROM UNNEST(@o, @l, @t) AS rows(o, l, t)", connection);
-                insert.Parameters.AddWithValue("w", database.Writer);
-                insert.Parameters.AddWithValue("o", batch.Select(b => b.Owner).ToArray());
-                insert.Parameters.AddWithValue("l", batch.Select(b => b.Log).ToArray());
-                insert.Parameters.AddWithValue("t", batch.Select(b => b.Line).ToArray());
-                await insert.ExecuteNonQueryAsync(stopping).ConfigureAwait(false);
-                if ((written += batch.Count) < PruneEvery) continue;
-                written = 0;
-                foreach (var (owner, log) in batch.Select(b => (b.Owner, b.Log)).Distinct())
-                    database.Run("""
-                        DELETE FROM autoorg_host_log WHERE owner = @o AND log = @l
-                          AND id < (SELECT id FROM autoorg_host_log WHERE owner = @o AND log = @l ORDER BY id DESC OFFSET @k LIMIT 1)
-                        """, c => c.ExecuteNonQuery(), ("o", owner), ("l", log), ("k", RestoreLimit));
+                written += batch.Count;
+                await database.AppendAsync(batch, written >= PruneEvery ? RestoreLimit : null, stopping).ConfigureAwait(false);
+                if (written >= PruneEvery) written = 0;
             }
             catch (OperationCanceledException) when (stopping.IsCancellationRequested) { return; }
             catch (Exception ex)
@@ -97,12 +81,10 @@ internal sealed class HostedHistory(HostedDatabase database)
         while (!stopping.IsCancellationRequested)
             try
             {
-                if (last < 0) last = database.Run("SELECT COALESCE(MAX(id), 0) FROM autoorg_host_log", c => (long)c.ExecuteScalar()!);
+                if (last < 0) last = database.LastId();
                 await Task.Delay(Interval, stopping).ConfigureAwait(false);
                 // Numbers are given out before a row can be seen, so a lower one can appear late: look back a little each time.
-                var rows = Read("""
-                    id > @last AND writer <> @me AND STARTS_WITH(log, @prefix) AND created_at > NOW() - INTERVAL '30 seconds' ORDER BY id LIMIT @m
-                    """, ("last", last - 200), ("me", database.Writer), ("prefix", LogPrefix), ("m", ReadAtOnce));
+                var rows = Read(database.Follow(last - 200, LogPrefix, ReadAtOnce));
                 if (rows.Count > 0) last = Math.Max(last, rows[^1].Id);
                 foreach (var group in rows.Where(r => r.Event is not null).GroupBy(r => r.Log))
                     if (_open.TryGetValue(group.Key, out var journal)) journal.Merge(group.ToList());

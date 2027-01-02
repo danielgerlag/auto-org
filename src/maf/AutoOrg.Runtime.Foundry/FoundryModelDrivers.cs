@@ -24,8 +24,11 @@ public static class FoundryModelDriver
     public static void Register()
     {
         OrgModelDriverRegistry.Register(new FoundryChatDriverFactory());
-        AzureAcaSandboxProvider.RegisterDefaultTokenAcquirer(AcquireAcaTokenAsync);
+        RegisterSandboxAuthentication();
     }
+
+    public static void RegisterSandboxAuthentication() =>
+        AzureAcaSandboxProvider.RegisterDefaultTokenAcquirer(AcquireAcaTokenAsync);
 
     private static async Task<(string AccessToken, DateTimeOffset ExpiresOnUtc)> AcquireAcaTokenAsync(
         string scope,
@@ -41,8 +44,10 @@ public static class FoundryModelDriver
     }
 }
 
-public sealed class FoundryChatDriverFactory : IOrgModelDriverFactory
+public sealed class FoundryChatDriverFactory : IOrgModelDriverFactory, IModelAuthenticationProvider, ISandboxCredentialProvider
 {
+    public void ValidateAuthentication(OrgRuntimeConfig config) => FoundryModelDriver.ValidateAuthentication(config);
+    public void RegisterSandboxAuthentication() => FoundryModelDriver.RegisterSandboxAuthentication();
     public string Name => "foundry";
     public IOrgModelDriver Create(OrgRuntimeConfig config) => new FoundryChatDriver(config);
 }
