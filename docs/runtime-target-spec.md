@@ -766,3 +766,30 @@ The policy checks IDs independently of the report for portable, durable,
 interoperable and distributed profiles. Partial runs, missing files, failed
 checks, unknown versions and interrupted runs cannot pass. The gate assumes
 trusted provenance. Keep credentials out of input files and command arguments.
+
+### Differential campaigns and reviewed regressions
+
+From a Linux checkout with the CLI built and LangGraph installed, run
+
+```sh
+python scripts/runtime_campaign.py --seeds 42,2,2027 --cases 160 --seconds 1200 --adapter-ms 30000 --report-dir comparison-new
+```
+
+The fixed job retains cases 0–127 for each original seed. Generator
+`aorg.workflows.v2` starts mixed cases at 128. Slots 0–3 of each subsequent
+16-case block exercise duplicate deliveries after recovery, overlapping
+turns, role decisions and a reminder across a law upgrade. Each peer gets the
+same virtual clock and schedule IDs. Replay with `--seed N --case K` on
+`aorg certify --compare` and explicitly select the original targets.
+The campaign deadline covers setup and subprocesses. A timeout or cancellation
+leaves an incomplete campaign. Each seed retains counts, timing and replay.
+
+To promote a recovery failure, rerun its printed command on the same revision.
+Require `reproduced: true` and review the differing field and values in
+`report.json`. Inspect `reduced.json` for sensitive data and necessary causal
+steps. Copy just that file into `tests/recovery-corpus/<issue>.json` in a
+reviewed PR. Run `python scripts/compare_runtime.py --seed 42 --count 128`
+against the affected and corrected revisions. Every fixed run executes these
+inputs first and deduplicates equal JSON documents. For workflow differences,
+review both workflow directories and pin the seed, case and expected observations
+in RuntimeComparisonTests. Do not promote intermittent failures until reproduced.

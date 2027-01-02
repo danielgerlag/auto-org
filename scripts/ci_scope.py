@@ -112,7 +112,7 @@ RULES = (
       "src/python/autoorg-core/autoorg_core/tck_interop.py"),
      {"persistence"}),
     (("scripts/*verify_persistence_tla.py",), {"persistence_tla"}),
-    (("scripts/*compare_runtime.py", "tests/RecoveryComparison/*", ".github/workflows/runtime-comparison.yml"), {"python"}),
+    (("scripts/*compare_runtime.py", "scripts/runtime_campaign.py", "tests/recovery-corpus/*", "tests/RecoveryComparison/*", ".github/workflows/runtime-comparison.yml"), {"python"}),
     (("scripts/*verify_examples.py",), {"dotnet_examples", "python", "snippets"}),
     # Both jobs run the whole suite.
     (("tests/desktop/*",), {"desktop", "windows_arm"}),

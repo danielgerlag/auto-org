@@ -51,6 +51,43 @@ internal sealed class AdvancedScenarios(Func<int, int> next)
         };
     }
 
+    internal static ComparisonCase Mixed(int slot, Func<int,int> next)
+    {
+        var run = new AdvancedScenarios(next);
+        var sample = slot switch
+        {
+            0 => run.Delivery() with { Family = "RecoveryDuplicate" },
+            1 => run.Overlap() with { Family = "OverlapDuplicate" },
+            2 => run.Roles() with { Family = "ApprovalDuplicate" },
+            3 => run.ReminderUpgrade(),
+            _ => throw new ArgumentOutOfRangeException(nameof(slot))
+        };
+        // Redeliver the exact input, including the envelope ID, after the causal prefix.
+        run.steps.Add(run.steps[0]!.DeepClone());
+        run.Retry();
+        return sample;
+    }
+
+    private ComparisonCase ReminderUpgrade()
+    {
+        Submit();
+        Advance(1 + next(999));
+        var sample = Program("""
+            msg Done(id: Id, n: Int)
+            actor Desk[id: Id] {
+              state { n: Int = 0 }
+              on s: Start from Client { n = n + 1 reminder wake after 1h }
+              on reminder wake { n = n + 2 emit Done(id, n) -> External }
+            }
+            """);
+        var upgrade = sample with { Source = sample.Source.Replace("1.0.0", "2.0.0").Replace("n + 2", "n + 3") };
+        Step(new { op = "upgrade", bundle = upgrade.Manifest(), policy = "migrate_in_place" });
+        Submit(key: "B");
+        Advance(3_600_000);
+        Step(new { op = "pollReminders" });
+        return sample;
+    }
+
     private ComparisonCase Overlap()
     {
         var key = Pick("A", "B");

@@ -133,7 +133,10 @@ class OutboxDispatcher:
         elif kind == "schedule_reminder":
             self._reminders.schedule(actor_name, key, effect["reminder_name"], corr_id, *_schedule(effect))
             self._wake_reminders()
-            self._record_flight(corr_id, principal, "REMINDER_SCHEDULED", effect["reminder_name"])
+            detail = f"{effect['reminder_name']} after {effect['after_duration']}"
+            if effect.get("every_duration") is not None:
+                detail += f" every {effect['every_duration']}"
+            self._record_flight(corr_id, principal, "REMINDER_SCHEDULED", detail)
         elif kind == "cancel_reminder":
             self._reminders.cancel(actor_name, key, effect["reminder_name"])
             self._record_flight(corr_id, principal, "REMINDER_CANCELLED", effect["reminder_name"])

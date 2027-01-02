@@ -13,6 +13,9 @@ internal static class CompareCommand
 
     internal sealed record Result(int Seed, string Limit, int Requested, List<string> Runtimes)
     {
+        public string Generator => ComparisonCase.Generator;
+        public string? Family { get; set; }
+        public bool? Reproduced { get; set; }
         public string Schema => "aorg.compare.v1";
         public bool Certified => false;
         public string? CheckId => Case is null ? null : $"compare.{Seed}.{Case}";
@@ -125,15 +128,24 @@ internal static class CompareCommand
                     if (!hello.Capabilities.Contains("run_scenario"))
                         throw new InvalidDataException($"{hello.Runtime} lacks run_scenario capability");
                 }
-                async Task<ScenarioDifference?> Compare(ComparisonCase sample)
+                async Task<ScenarioDifference?> Compare(ComparisonCase sample, bool replay = false)
                 {
                     var dir = Directory.CreateTempSubdirectory("aorg-compare-");
                     try
                     {
                         var manifest = sample.Manifest();
                         var request = sample.Request(Path.Combine(dir.FullName, "left"), manifest);
-                        var a = await left.InvokeAsync("run_scenario", request, ct);
-                        var b = await right.InvokeAsync("run_scenario", sample.Request(Path.Combine(dir.FullName, "right"), manifest), ct);
+                        await using var newLeft = replay ? Start(targets[0]) : null;
+                        await using var newRight = replay ? Start(targets[1]) : null;
+                        if (replay)
+                        {
+                            var first = await RuntimeCertificationHarness.HelloAsync(newLeft!, ct);
+                            var second = await RuntimeCertificationHarness.HelloAsync(newRight!, ct);
+                            if (first.Runtime != runtimes[0] || second.Runtime != runtimes[1])
+                                throw new InvalidDataException("Replay runtime identity changed");
+                        }
+                        var a = await (newLeft ?? left).InvokeAsync("run_scenario", request, ct);
+                        var b = await (newRight ?? right).InvokeAsync("run_scenario", sample.Request(Path.Combine(dir.FullName, "right"), manifest), ct);
                         return ScenarioEvidence.Compare(request, a, b, sample.Sidecars != null,
                             runtimes.Contains("autoorg-langgraph/python") && runtimes.Any(r => r.StartsWith("dotnet-maf-runtime/", StringComparison.Ordinal)));
                     }
@@ -145,6 +157,7 @@ internal static class CompareCommand
                 {
                     ct.ThrowIfCancellationRequested();
                     var sample = ComparisonCase.Generate(seed, index);
+                    result.Family = sample.Family;
                     if (await Compare(sample) is { } difference)
                     {
                         result.Case = index;
@@ -153,9 +166,11 @@ internal static class CompareCommand
                         sample.Write(folder.FullName);
                         result.OriginalPath = folder.FullName;
                         result.ReducedPath = Path.Combine(folder.FullName, "reduced");
-                        var reduced = await Shrink(sample, difference, Compare, result.ReducedPath, stderr, ct);
+                        var reduced = await Shrink(sample, difference, candidate => Compare(candidate), result.ReducedPath, stderr, ct);
                         result.OriginalSteps = sample.Steps.Count;
                         result.ReducedSteps = reduced.Steps.Count;
+                        var replayed = await Compare(reduced, replay: true);
+                        result.Reproduced = replayed != null && replayed with { Step = difference.Step } == difference;
                         result.Status = "mismatch";
                         return 1;
                     }
@@ -170,6 +185,7 @@ internal static class CompareCommand
             }
             catch (Exception ex)
             {
+                result.Status = "incomplete";
                 result.Case = index;
                 result.Error = ex.Message;
                 return ct.IsCancellationRequested ? 130 : 1;
@@ -182,6 +198,15 @@ internal static class CompareCommand
     {
         try
         {
+            async Task TryEdit(Action<JsonObject> edit)
+            {
+                ct.ThrowIfCancellationRequested();
+                var candidate = sample with { Inputs = sample.Inputs.DeepClone().AsObject() };
+                edit(candidate.Inputs);
+                if (await compare(candidate) is { } d && d with { Step = failure.Step } == failure)
+                    sample = candidate;
+            }
+
             // Remove a whole pause/resume transaction or none of it; never strand a suspended turn.
             for (int i = sample.Steps.Count - 1; i >= 0 && sample.Steps.Count > 1; i--)
             {
@@ -199,6 +224,29 @@ internal static class CompareCommand
                 if (candidate.Steps.Count > 0 && await compare(candidate) is { } d && d with { Step = failure.Step } == failure)
                     sample = candidate;
             }
+            // Try smaller values as a group so duplicate envelopes stay identical.
+            foreach (var field in new[] { "pn", "px", "items", "pk", "value" })
+            {
+                if (!sample.Steps.Any(s => s?["envelope"]?["payload"]?[field] != null)) continue;
+                await TryEdit(input =>
+                {
+                    foreach (var step in input["steps"]!.AsArray())
+                        if (step?["envelope"]?["payload"] is JsonObject payload && payload.ContainsKey(field))
+                            payload[field] = field switch { "items" => new JsonArray(), "pk" => "", _ => 0 };
+                });
+            }
+            for (int i = 0; i < sample.Steps.Count; i++)
+                if (sample.Steps[i]?["op"]?.ToString() == "advance")
+                    await TryEdit(input => input["steps"]![i]!["ms"] = 1);
+            foreach (var group in new[] { "tools", "models", "externs" })
+                if (sample.Inputs[group] is JsonObject scripts)
+                    foreach (var name in scripts.Select(s => s.Key))
+                        while (sample.Inputs[group]![name] is JsonArray { Count: > 1 } answers && answers.All(a => a?["pause"] == null))
+                        {
+                            var previous = sample;
+                            await TryEdit(input => input[group]![name]!.AsArray().RemoveAt(answers.Count - 1));
+                            if (ReferenceEquals(sample, previous)) break;
+                        }
         }
         catch (Exception ex) when (ex is not OperationCanceledException)
         {
