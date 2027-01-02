@@ -437,9 +437,17 @@ jobs:
           NO_PROXY=127.0.0.1,localhost no_proxy=127.0.0.1,localhost \
             dotnet run --no-build --project src/core/AutoOrg.Cli -- certify --adapter "python -m autoorg.tck_adapter"
           dotnet run --no-build --project src/core/AutoOrg.Cli -- certify --adapter "python -m autoorg.tck_adapter" --model all
+          python -m unittest discover -s scripts -p test_compare_runtime.py
           for seed in 42 2 2027; do
-            dotnet run --no-build --project src/core/AutoOrg.Cli -- certify --compare --builtin dotnet --adapter "python -m autoorg.tck_adapter" --seed "$seed" --count 128
+            python scripts/compare_runtime.py --seed "$seed" --count 128 --report-dir "$RUNNER_TEMP/comparison"
           done
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: fixed-runtime-comparison
+          path: ${{ runner.temp }}/comparison
+          if-no-files-found: warn
 
       - name: Verify offline Python examples
         run: |

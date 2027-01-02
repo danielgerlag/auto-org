@@ -532,7 +532,6 @@ internal static class ScenarioEvidence
                 if (name != "last_error" && batch[name] != null)
                     batch[name] = batch[name]!.GetValue<DateTimeOffset>().UtcTicks;
             }
-            if (mafVsLangGraph) batch.Remove("never_sent");
             Strings(batch["memory_groups"]!.AsArray());
             Fields(batch["approval_fields"]!.AsObject(), fields);
             foreach (var env in Rows(batch, "replay_envelopes")) Envelope(env);

@@ -45,6 +45,7 @@ internal static class CompareCommand
         string Replay() => "aorg certify --compare " + string.Join(" ", targets.Select(t => t == null ? "--builtin dotnet" : "--adapter " + Quote(t)))
             + $" --seed {seed} --case {index} --timeout-ms {timeout.TotalMilliseconds:0}";
         stdout.WriteLine($"Seed {seed}. Comparing {targets[0] ?? "dotnet"} vs {targets[1] ?? "dotnet"}. Orleans excluded: needs grain scheduling and snapshots.");
+        var coverage = new SortedDictionary<string, int>(StringComparer.Ordinal);
         try
         {
             await using var left = Start(targets[0]);
@@ -88,6 +89,7 @@ internal static class CompareCommand
                     stdout.WriteLine($"Reduced from {sample.Steps.Count} to {reduced.Steps.Count} steps.");
                     return 1;
                 }
+                coverage[sample.Family] = coverage.GetValueOrDefault(sample.Family) + 1;
                 completed++;
                 index++;
             }
@@ -98,6 +100,10 @@ internal static class CompareCommand
         {
             stderr.WriteLine($"Incomplete at case {index}: {ex.Message}\nReplay: {Replay()}");
             return 1;
+        }
+        finally
+        {
+            stdout.WriteLine("Coverage: " + System.Text.Json.JsonSerializer.Serialize(coverage));
         }
     }
 

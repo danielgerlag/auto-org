@@ -110,6 +110,7 @@ RULES = (
       "scripts/verify_inbox_interop.*", "scripts/verify_actor_takeover.py", "tests/ActorTakeover/*"),
      {"persistence"}),
     (("scripts/*verify_persistence_tla.py",), {"persistence_tla"}),
+    (("scripts/*compare_runtime.py", "tests/RecoveryComparison/*", ".github/workflows/runtime-comparison.yml"), {"python"}),
     (("scripts/*verify_examples.py",), {"dotnet_examples", "python", "snippets"}),
     # Both jobs run the whole suite.
     (("tests/desktop/*",), {"desktop", "windows_arm"}),
