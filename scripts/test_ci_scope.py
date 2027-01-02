@@ -19,7 +19,7 @@ class ScopeTests(unittest.TestCase):
         self.assertEqual(set(), select_jobs(["docs/public/logo.svg", "docs/public/auto-org-mark-dark.svg", "docs/package.json"]))
 
     def test_runtime_and_harness_dependencies(self):
-        shared_runtime = set(JOBS) - {"helm", "tlaps", "microsaas_macos", "desktop_safeguards", "messaging"}
+        shared_runtime = set(JOBS) - {"helm", "tlaps", "microsaas_macos", "desktop_safeguards", "messaging", "aws_templates"}
         cases = {
             "src/maf/AutoOrg.Plugin.Postgres/PostgresOrgRegistryStore.cs":
                 {"dotnet", "binaries", "persistence", "desktop", "orleans", "persistence_tla"},
@@ -82,7 +82,12 @@ class ScopeTests(unittest.TestCase):
                 {"helm", "dotnet", "binaries"},
             "infra/scale-test/python-host/server.py":
                 {"dotnet", "python", "persistence"},
-            "infra/aws/ecs/aorg-ecs.yaml": {"dotnet", "binaries"},
+            "infra/aws/ecs/aorg-ecs.yaml": {"dotnet", "binaries", "aws_templates"},
+            "infra/aws/ec2/aorg-ec2.yaml": {"dotnet", "binaries", "aws_templates"},
+            ".github/workflows/release.yml": {"aws_templates"},
+            ".github/workflows/publish-aws-templates.yml": {"aws_templates"},
+            "scripts/publish-aws-templates.sh": {"aws_templates"},
+            "scripts/test_publish_aws_templates.py": {"aws_templates"},
             "examples/ExternContractGate/refund-calculator.aorg":
                 {"dotnet", "dotnet_examples", "python", "snippets"},
             "examples/ExternContractGate/maf/Program.cs":
@@ -119,7 +124,7 @@ class ScopeTests(unittest.TestCase):
 
     def test_safeguard_mutations_run_only_for_safeguards_and_their_tests(self):
         server = {"dotnet", "orleans", "persistence", "persistence_tla", "binaries", "desktop", "windows_arm"}
-        shared_runtime = set(JOBS) - {"helm", "tlaps", "microsaas_macos", "messaging"}
+        shared_runtime = set(JOBS) - {"helm", "tlaps", "microsaas_macos", "messaging", "aws_templates"}
         cases = {
             "src/maf/AutoOrg.Server/Desktop/OwnerGate.cs": server | {"desktop_safeguards"},
             "src/maf/AutoOrg.Server/Desktop/DesktopHost.cs": server | {"desktop_safeguards"},
