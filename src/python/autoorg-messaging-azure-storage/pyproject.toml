@@ -4,12 +4,12 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "autoorg-messaging-azure-storage"
-version = "0.1.0a13"
+version = "0.1.0a14"
 description = "Azure Storage Queues input and output bindings for auto-org"
 readme = "README.md"
 license = "MIT"
 requires-python = ">=3.11"
-dependencies = ["autoorg-core>=0.1.0a13", "azure-storage-queue>=12.12,<13"]
+dependencies = ["autoorg-core>=0.1.0a14", "azure-storage-queue>=12.12,<13"]
 
 [project.entry-points."autoorg.messaging"]
 azure-storage = "autoorg_messaging_azure_storage:AzureStorageFactory"
