@@ -564,6 +564,10 @@ public static partial class RuntimeCertificationHarness
             throw new InvalidOperationException(await FailureAsync(adapter, ex).ConfigureAwait(false), ex);
         }
 
+        var extension = selected.Any(s => s.Number is 4 or 13);
+        if (capabilities.Contains("recovery_v1"))
+            selected = selected.Select(s => s.Number is 4 or 13 ? s with { Count = s.Count + 3 } : s).ToArray();
+
         // Build verified v1 bundle, law-only v2 bundle, and breaking v3 bundle
         var specV1 = AorgParser.Parse(TckSpecV1);
         var proofV1 = OrgModelChecker.Verify(specV1, specV1.Verifications[0]);
@@ -617,6 +621,8 @@ public static partial class RuntimeCertificationHarness
                             15 => RunSuite15RuntimeEventsAsync(adapter, checks, tmpDir, ct),
                             _ => throw new InvalidOperationException($"No runner for suite {suite.Number}")
                         }).ConfigureAwait(false);
+                        if (suite.Number is 4 or 13 && capabilities.Contains("recovery_v1"))
+                            await RecoveryChecksAsync(adapter, suite.Number, checks, ct).ConfigureAwait(false);
                     }
                     catch (Exception ex) when (!ct.IsCancellationRequested)
                     {
@@ -643,7 +649,13 @@ public static partial class RuntimeCertificationHarness
                 passed,
                 total,
                 sw.ElapsedMilliseconds,
-                suites, suiteFilter is not null);
+                suites, suiteFilter is not null)
+            {
+                NotApplicable = extension && !capabilities.Contains("recovery_v1")
+                    ? selected.Where(s => s.Number is 4 or 13).Select(s =>
+                        $"{(s.Number == 4 ? "4.3–4.5" : "13.17–13.19")} unavailable (adapter lacks recovery_v1)").ToArray()
+                    : null
+            };
         }
         finally
         {

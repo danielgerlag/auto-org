@@ -161,6 +161,7 @@ def handle_tck_request(
     runtime_name: str,
     engine_factory: Callable[..., Any] | None = None,
     model_runner: Callable[[dict[str, Any]], dict[str, Any]] | None = None,
+    recovery_runner: Callable[[dict[str, Any]], dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     if op == "hello":
         return {
@@ -168,8 +169,12 @@ def handle_tck_request(
             "protocolVersion": "3.0",
             "capabilities": ["bundle", "kernel", "hot_swap", "crash_recovery", "memory", "bindings", "crypto", "shadow", "topology", "budget", "migration", "actor_features", "ingress_inbox", "internal_delivery", "sandboxes", "runtime_events"]
                             + (["run_scenario"] if engine_factory is not None else [])
+                            + (["recovery_v1"] if recovery_runner is not None else [])
                             + (["run_model"] if model_runner is not None else []),
         }
+
+    if op == "recovery_v1" and recovery_runner is not None:
+        return recovery_runner(p)
 
     if op == "verify_bundle":
         bundle = p["bundle"]
@@ -1397,6 +1402,7 @@ def run_stdio_tck_adapter(
     runtime_name: str = "autoorg-core/python",
     engine_factory: Callable[..., Any] | None = None,
     model_runner: Callable[[dict[str, Any]], dict[str, Any]] | None = None,
+    recovery_runner: Callable[[dict[str, Any]], dict[str, Any]] | None = None,
 ) -> None:
     """Serve `aorg-tck/3.0` JSON-lines requests over stdin/stdout until EOF."""
     for raw_line in sys.stdin:
@@ -1409,7 +1415,7 @@ def run_stdio_tck_adapter(
         params = req.get("params") or {}
         try:
             res = handle_tck_request(op, params, runtime_name=runtime_name, engine_factory=engine_factory,
-                                     model_runner=model_runner)
+                                     model_runner=model_runner, recovery_runner=recovery_runner)
             resp = {"id": req_id, "ok": True, "result": res}
         except Exception as exc:
             resp = {"id": req_id, "ok": False, "error": {"code": _error_code(op, exc), "message": str(exc)}}

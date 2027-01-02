@@ -428,6 +428,23 @@ PRs retain seeds 42, 2 and 2027 with 128 workflows each. The weekly job derives 
 
 The recovery suite injects failures at the batch persistence boundary. It compares the two implementations after reload for pre-dispatch refusal, lost response, repeated attempts, missing checkpoints and advancement to a new failed call. It checks operator confirmation keys, the ordered suffix, execution identity and the original retry window. These histories exercise the codecs and operator decisions. The PostgreSQL takeover suite separately tests process death and real delivery.
 
+### Recovery evidence extension
+
+An adapter may advertise `recovery_v1` in its TCK 3.0 hello. The harness then sends six extra `recovery_v1` requests with parameters `{bundle, mode}`. Run `aorg certify --builtin dotnet --suite 4` and `--suite 13`, or use `--adapter "python -m autoorg.tck_adapter"`. A full run has 118 checks with the extension. Legacy adapters keep the original 112 checks and disclose unavailable IDs under `notApplicable`. Advertising support makes all six checks mandatory for a full pass.
+
+Use the supplied law and a fresh durable store per request. Seed Desk[A] at count 1 with processed ID input and pending batch b containing Bank.pay(1), Bank.pay(2), Bank.pay(3), with keys k1, k2, k3. Inject failures at the store boundary. Times below are Unix seconds and effect indexes are zero-based. Use a clock fixed at 200, a 23-hour retry window and a recording tool. Reopen the store before operator actions and sweep twice after successful actions.
+
+| Check | Mode | Required evidence |
+| --- | --- | --- |
+| 4.3 | unsent | Park effect 0 before dispatch at 90. Confirmation returns `nofailedcall`, eligible is false and pending is 1. |
+| 4.4 | late | Lose the checkpoint before failing effect 1 ambiguously at 100. Record an unsent replay failure on effect 0 at 110, checkpoint through 1, then park effect 1 before dispatch at 120. Return first 100, cutoff 82900, cursor 1, key k2 and attempts 3. |
+| 4.5 | fence | With another owner holding the lease, the previous owner’s checkpoint and acknowledged flags are false and competing confirmation returns `delivering`. After release, stale confirm and discard return `changed` and unchanged is true. |
+| 13.17 | confirm | Return keys [k3] and audit [OUTBOX_CALL_CONFIRMED]. |
+| 13.18 | retry | Authorize repeat and return keys [k2, k3] and audit [OUTBOX_BATCH_REQUEUED]. |
+| 13.19 | discard | Return empty keys and audit [OUTBOX_BATCH_DISCARDED]. |
+
+For fence and all three operator modes, record a retryable unsent failure on effect 0 at 90, advance the cursor to 1 and park effect 1 after a lost response at 100. Each operator mode must also return `eligible: true`, `change: "done"` and `pending: 0`. The harness compares the complete response with independent expectations. See `RuntimeCertificationHarness.Recovery.cs` for exact property names.
+
 ### Fault coverage and known gaps
 
 CI runs `Category=CertificationFault` with a LangGraph venv in the .NET job. Each engine case injects one fault **before or during execution** and leaves the evidence collector alone. Tests check the failed IDs and the evidence, not just a nonzero exit. One fault may affect several related checks. The separate refuse-everything stdio peer must score **0/112**, even advertising all capabilities. It tests error handling, not the semantics of each rule.
