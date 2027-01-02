@@ -46,6 +46,12 @@ public sealed record ActorDeliveryBatch(
 
     public bool ContainsToolCall() => Effects.Any(e => e.Effect is InvokeIrreversibleToolOutbox);
 
+    public bool HasPendingExternalOutput() => Effects.Skip(DeliveredThrough).Any(e => e.Effect is EmitMessageOutbox { Target: "External" });
+
+    /// <summary>A live turn with an output still owns its place, including while an earlier effect retries; a dead turn only holds at its external effect.</summary>
+    public bool OrdersExternalOutput() => HasPendingExternalOutput()
+        && (!Dead || CurrentEffect is EmitMessageOutbox { Target: "External" });
+
     public bool IsDue(DateTimeOffset now) => !Dead && (NextAttemptAtUtc is not { } next || next <= now);
 
     /// <summary>The effect that failed, or else the one to deliver next. Null when it is a replay.</summary>
@@ -123,20 +129,23 @@ public sealed record ActorDeliveryBatch(
             };
 
     /// <summary>
-    /// Which of an actor's batches recovery should try now: old enough, due, and not behind a tool batch that is dead or
-    /// waits for its next attempt. Those couldn't be delivered, so claiming them would only cost store calls.
+    /// Which of an actor's batches recovery should try now: old enough, due, and not behind a tool or external output
+    /// batch that is dead or waits for its next attempt. Those couldn't be delivered, so claiming them would only cost store calls.
     /// </summary>
     public static IReadOnlyList<ActorDeliveryBatch> Recoverable(
         IReadOnlyList<ActorDeliveryBatch> pending, DateTimeOffset createdBefore, DateTimeOffset now)
     {
         var result = new List<ActorDeliveryBatch>();
         var toolsBlocked = false;
+        var outputsBlocked = false;
         foreach (var batch in pending)
         {
             var isTool = batch.ContainsToolCall();
+            var isOutput = batch.HasPendingExternalOutput();
             var due = batch.IsDue(now);
-            if (due && batch.CreatedAtUtc <= createdBefore && !(isTool && toolsBlocked)) result.Add(batch);
+            if (due && batch.CreatedAtUtc <= createdBefore && !(isTool && toolsBlocked) && !(isOutput && outputsBlocked)) result.Add(batch);
             toolsBlocked |= isTool && !due;
+            outputsBlocked |= batch.OrdersExternalOutput() && !due;
         }
         return result;
     }
@@ -216,6 +225,28 @@ public interface IActorStateStore
         if (current is null || !current.PendingBatches.Any(b => b.BatchId == batchId && !b.Dead)) return null;
         return current.PendingBatches.FirstOrDefault(b => b.ContainsToolCall());
     }
+    /// <summary>
+    /// For a batch with an external output, returns the first earlier batch that orders outputs, including a dead output.
+    /// Returns the requested live batch itself when it no longer has an output to deliver; null when it is gone or dead.
+    /// </summary>
+    async Task<ActorDeliveryBatch?> LoadExternalOutputBatchHeadAsync(string actorName, string key, ActorDecl actor, string batchId, CancellationToken ct = default)
+    {
+        var current = await LoadOneAsync(actorName, key, actor, ct).ConfigureAwait(false);
+        return current is null ? null : FindExternalOutputBatchHead(current.PendingBatches, batchId);
+    }
+
+    static ActorDeliveryBatch? FindExternalOutputBatchHead(IReadOnlyList<ActorDeliveryBatch> pending, string batchId)
+    {
+        var requested = pending.FirstOrDefault(b => b.BatchId == batchId && !b.Dead);
+        if (requested is null || !requested.HasPendingExternalOutput()) return requested;
+        foreach (var batch in pending)
+        {
+            if (batch.BatchId == batchId) break;
+            if (batch.OrdersExternalOutput()) return batch;
+        }
+        return requested;
+    }
+
     /// <summary>
     /// Holds the actor's turn against every other writer until the handle is disposed. A store with one writer
     /// process returns <see cref="NoopAsyncDisposable.Instance"/>, because the engine already serializes turns there.
@@ -510,6 +541,16 @@ public sealed class InMemoryActorStateStore : IActorStateStore
                 || !rec.PendingBatches.Any(b => b.BatchId == batchId && !b.Dead))
                 return Task.FromResult<ActorDeliveryBatch?>(null);
             var head = rec.PendingBatches.FirstOrDefault(b => b.ContainsToolCall());
+            return Task.FromResult(head is null ? null : ActorStateCodec.CloneBatch(head));
+        }
+    }
+
+    public Task<ActorDeliveryBatch?> LoadExternalOutputBatchHeadAsync(string actorName, string key, ActorDecl actor, string batchId, CancellationToken ct = default)
+    {
+        lock (_gate)
+        {
+            var head = _store.TryGetValue((actorName, key), out var rec)
+                ? IActorStateStore.FindExternalOutputBatchHead(rec.PendingBatches, batchId) : null;
             return Task.FromResult(head is null ? null : ActorStateCodec.CloneBatch(head));
         }
     }

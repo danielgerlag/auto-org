@@ -99,6 +99,8 @@ On Orleans, a tool turn waiting for retry or dead-lettered holds back later tool
 
 Use `GET /v1/state/{actor}/{key}` to find `heldToolItemId`. [Requeue](/server/http-api#failed-deliveries-on-orleans) the held turn to resume in order, or explicitly release the hold to allow overtaking. A released turn stays dead and any later requeue joins the tail.
 
+In .NET, external emits from a stateful actor are also ordered per actor key. Later outputs wait for the earlier output's confirmation, including across ingress handoffs, retries and startup recovery. A dead external output holds later outputs for that key until it is requeued or explicitly released; unrelated batches and other actor keys can still proceed. Orleans exposes this hold as `heldExternalItemId` on `GET /v1/state/{actor}/{key}`. This order applies to external emits, not to every effect in a turn or to different actor keys.
+
 ### Failed deliveries
 
 When a delivery fails, the actor's state already says that the work was done. So a call that can still succeed is repeated for a long time before it needs a person:

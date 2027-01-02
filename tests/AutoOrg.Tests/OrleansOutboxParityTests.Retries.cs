@@ -24,8 +24,13 @@ public sealed partial class OrleansOutboxParityTests
     {
         private readonly DateTimeOffset _start = DateTimeOffset.UtcNow;
         private long _elapsed;
+        public int Reads;
         public TimeSpan Elapsed { get => TimeSpan.FromTicks(Interlocked.Read(ref _elapsed)); set => Interlocked.Exchange(ref _elapsed, value.Ticks); }
-        public override DateTimeOffset GetUtcNow() => _start + Elapsed;
+        public override DateTimeOffset GetUtcNow()
+        {
+            Interlocked.Increment(ref Reads);
+            return _start + Elapsed;
+        }
         public void MoveTo(DateTimeOffset time) => Elapsed = time - _start;
     }
 
@@ -35,6 +40,8 @@ public sealed partial class OrleansOutboxParityTests
         private readonly ConcurrentDictionary<string, string> _states = new();
         public Func<Task>? NextWrite { get; set; }
         public Exception? WriteError { get; set; }
+
+        public void Seed(GrainId grainId, OrleansActorRecord state) => _states[$"orgActor/{grainId}"] = JsonSerializer.Serialize(state);
 
         public Task ReadStateAsync<T>(string stateName, GrainId grainId, IGrainState<T> grainState)
         {
@@ -261,19 +268,382 @@ public sealed partial class OrleansOutboxParityTests
     {
         public bool IsDown { get; set; } = true;
         public Action? DuringSend { get; set; }
+        public Func<BrokerMessage, CancellationToken, Task>? Sending { get; set; }
         public ConcurrentQueue<string> Ids { get; } = new();
+        public ConcurrentQueue<string> Keys { get; } = new();
         public string Provider => "fixture";
         public IMessagingProvider Create(MessagingConnection connection) => this;
         public Task RunAsync(MessagingInput input, Func<BrokerMessage, CancellationToken, Task<AdmissionDisposition>> admit, CancellationToken cancellationToken) => Task.CompletedTask;
-        public Task SendAsync(MessagingOutput output, BrokerMessage message, CancellationToken cancellationToken)
+        public async Task SendAsync(MessagingOutput output, BrokerMessage message, CancellationToken cancellationToken)
         {
             Ids.Enqueue(message.Id);
+            Keys.Enqueue(message.Key ?? "");
             DuringSend?.Invoke();
+            if (Sending is not null) await Sending(message, cancellationToken);
             cancellationToken.ThrowIfCancellationRequested();
             // Not an error that the shared rules know as temporary by itself.
-            return IsDown ? Task.FromException(new InvalidOperationException("no confirmation")) : Task.CompletedTask;
+            if (IsDown) throw new InvalidOperationException("no confirmation");
         }
         public ValueTask DisposeAsync() => ValueTask.CompletedTask;
+    }
+
+    [Fact]
+    public async Task BrokerOutputFailureHoldsLaterOutputsAndRequeuesTheHeadInOrder()
+    {
+        await using var rig = await RetryRig.StartAsync();
+        var (broker, engine) = (new Broker { IsDown = false }, rig.Silo.Engine);
+        var bindings = OrgRuntimeConfig.FromParsed(OrgBindingsLoader.Parse("""
+            [messaging.bus]
+            provider = "fixture"
+            [outputs.done]
+            connection = "bus"
+            message = "Done"
+            key = "envelope.correlation_id"
+            """), engine.ActiveBundle.Spec, null).Messaging!;
+        await using var messaging = await MessagingHost.OpenAsync(engine.ActiveBundle.Spec, bindings,
+            new Dictionary<string, IMessagingProviderFactory> { ["fixture"] = broker });
+        engine.DeliverExternalOutput += messaging.DeliverAsync;
+        var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var seen = new ConcurrentQueue<string>();
+        var attempts = 0;
+        broker.Sending = async (message, ct) =>
+        {
+            if (message.Key == "first")
+            {
+                entered.TrySetResult();
+                await release.Task.WaitAsync(ct);
+                if (Interlocked.Increment(ref attempts) == 1) throw new IOException("unconfirmed");
+            }
+            seen.Enqueue(message.Key!);
+        };
+        Task Commit(string id) => rig.Desk.CommitEnvelopeAsync(new OrleansEnvelopeDto
+        {
+            EnvelopeId = id, CorrelationId = id, Sender = "Client", Target = "Desk", MsgType = "Done",
+            PayloadJson = new() { ["id"] = "\"K\"" }
+        });
+        await Commit("first");
+        var flush = rig.Desk.FlushPendingOutboxAsync();
+        await entered.Task.WaitAsync(TimeSpan.FromSeconds(10));
+        try
+        {
+            await Commit("second");
+            await Commit("third");
+            Assert.Equal(["first"], broker.Keys.ToArray());
+        }
+        finally { release.TrySetResult(); }
+        var failure = await Record.ExceptionAsync(() => flush);
+        Assert.IsAssignableFrom<ITemporaryFailure>(failure);
+        await rig.FlushAsync();
+        Assert.Empty(seen);
+        var head = (await rig.Desk.InspectStateAsync()).PendingOutbox[0];
+        Assert.Equal("first", head.CorrelationId);
+        Assert.Equal(OutboxItemChange.Done, (await rig.Desk.StopRetryingOutboxItemAsync(head.ItemId)).Change);
+        Assert.Equal(head.ItemId, (await rig.Desk.InspectStateAsync()).HeldExternalItemId);
+        await rig.FlushAsync();
+        Assert.Empty(seen);
+        Assert.Equal(OutboxItemChange.Done, (await rig.Desk.RequeueDeadOutboxAsync(head.ItemId)).Change);
+        await rig.DrainAsync();
+        Assert.Equal(["first", "second", "third"], seen.ToArray());
+        Assert.Equal(["first", "first", "second", "third"], broker.Keys.ToArray());
+        Assert.Equal(broker.Ids.ElementAt(0), broker.Ids.ElementAt(1));
+    }
+
+    [Fact]
+    public async Task ADeadExternalOutputDoesNotPollAnOverdueFollower()
+    {
+        var clock = new Clock();
+        var storage = new CopyingStorage();
+        await using var silo = await FlowSilo.StartAsync(null, storage, clock);
+        var grain = silo.Grain("Desk", "K");
+        var held = Guid.NewGuid();
+        PendingOutboxItemDto Item(string id, Guid itemId) => new()
+        {
+            Kind = "emit", TargetOrTool = "External", OpOrMsgType = "Done", ArgsJson = new() { ["id"] = "\"K\"" },
+            TurnEnvelopeId = id, CorrelationId = id, ItemId = itemId
+        };
+        var follower = Item("follower", Guid.NewGuid());
+        follower.NextAttemptAtUtc = clock.GetUtcNow().AddMinutes(-1);
+        storage.Seed(grain.GetGrainId(), new OrleansActorRecord
+        {
+            Initialized = true, FieldsJson = new() { ["sent"] = "0", ["expired"] = "false" },
+            HeldExternalItemId = held, DeadOutbox = [Item("head", held)], PendingOutbox = [follower]
+        });
+        await Assert.ThrowsAsync<OutboxWaitingException>(() => grain.FlushPendingOutboxAsync());
+        var reads = Volatile.Read(ref clock.Reads);
+        await Task.Delay(350);
+        Assert.InRange(Volatile.Read(ref clock.Reads) - reads, 0, 2);
+        Assert.Equal(follower.ItemId, Assert.Single((await grain.InspectStateAsync()).PendingOutbox).ItemId);
+        Assert.Equal(OutboxItemChange.Done, (await grain.ReleaseDeadToolHoldAsync(held)).Change);
+        await grain.FlushPendingOutboxAsync();
+        Assert.Single(silo.Engine.GetExternalOutputs());
+    }
+
+    [Fact]
+    public async Task RequeuedToolTurnCannotMoveItsOutputAheadOfAnEarlierRetryingOutput()
+    {
+        await using var rig = await RetryRig.StartAsync();
+        var seen = new ConcurrentQueue<string>();
+        var failOutput = true;
+        rig.Silo.Engine.DeliverExternalOutput += (output, _) =>
+        {
+            if (output.CorrelationId == "A" && failOutput) throw new IOException("output not confirmed");
+            seen.Enqueue(output.CorrelationId);
+            return Task.CompletedTask;
+        };
+        Task Commit(string type, string id) => rig.Desk.CommitEnvelopeAsync(new OrleansEnvelopeDto
+        {
+            EnvelopeId = id, CorrelationId = id, Sender = "Client", Target = "Desk", MsgType = type,
+            PayloadJson = new() { ["id"] = "\"K\"" }
+        });
+        await Commit("Done", "A");
+        await rig.FlushAsync();
+        var a = (await rig.Desk.InspectStateAsync()).PendingOutbox.Single();
+        Assert.Equal(1, a.ExternalOutputOrder);
+        rig.Silo.Ledger.During = _ => throw Http(HttpStatusCode.BadRequest);
+        await Commit("Work", "B");
+        await rig.FlushAsync();
+        var parked = await rig.Desk.InspectStateAsync();
+        var b = parked.DeadOutbox.Single(i => i.Kind == "emit");
+        Assert.Equal(2, b.ExternalOutputOrder);
+        Assert.NotNull(parked.HeldToolItemId);
+        rig.Silo.Ledger.During = _ => Task.CompletedTask;
+        Assert.Equal(OutboxItemChange.Done, (await rig.Desk.RequeueDeadOutboxAsync(parked.HeldToolItemId!.Value)).Change);
+        await rig.FlushAsync();
+        Assert.Empty(seen);
+        Assert.Equal(["K first", "K first", "K second"], rig.Silo.Ledger.Calls);
+        failOutput = false;
+        rig.Clock.MoveTo(a.NextAttemptAtUtc!.Value);
+        await rig.DrainAsync();
+        Assert.Equal(["A", "B"], seen.ToArray());
+    }
+
+    [Fact]
+    public async Task LegacyExternalItemsKeepTheirOrderWhenAToolTurnIsRequeued()
+    {
+        var clock = new Clock();
+        var storage = new CopyingStorage();
+        await using var silo = await FlowSilo.StartAsync(null, storage, clock);
+        var grain = silo.Grain("Desk", "K");
+        var a = new PendingOutboxItemDto
+        {
+            Kind = "emit", TargetOrTool = "External", OpOrMsgType = "Done", IdempotencyKey = "a-output",
+            ArgsJson = new() { ["id"] = "\"K\"" }, TurnEnvelopeId = "A", CorrelationId = "A", ItemId = Guid.NewGuid(),
+            FirstFailedAtUtc = clock.GetUtcNow(), Attempts = 1, NextAttemptAtUtc = clock.GetUtcNow().AddHours(1)
+        };
+        var tool = new PendingOutboxItemDto
+        {
+            Kind = "irreversible_tool", TargetOrTool = "Ledger", OpOrMsgType = "charge", IdempotencyKey = "b-tool",
+            ArgsJson = new() { ["id"] = "\"K\"", ["step"] = "\"first\"" }, TurnEnvelopeId = "B", CorrelationId = "B",
+            ItemId = Guid.NewGuid(), TurnCallsTool = true, FirstFailedAtUtc = clock.GetUtcNow(), Attempts = 1
+        };
+        var b = new PendingOutboxItemDto
+        {
+            Kind = "emit", TargetOrTool = "External", OpOrMsgType = "Done", IdempotencyKey = "b-output",
+            ArgsJson = new() { ["id"] = "\"K\"" }, TurnEnvelopeId = "B", CorrelationId = "B", ItemId = Guid.NewGuid(), TurnCallsTool = true
+        };
+        storage.Seed(grain.GetGrainId(), new OrleansActorRecord
+        {
+            Initialized = true, FieldsJson = new() { ["sent"] = "0", ["expired"] = "false" },
+            PendingOutbox = [a], DeadOutbox = [tool, b], HeldToolItemId = tool.ItemId
+        });
+        var state = await grain.InspectStateAsync();
+        Assert.Equal(1, state.DeadOutbox[1].ExternalOutputOrder);
+        Assert.Equal(2, state.PendingOutbox[0].ExternalOutputOrder);
+        Assert.Equal(OutboxItemChange.Done, (await grain.RequeueDeadOutboxAsync(tool.ItemId)).Change);
+        await Assert.ThrowsAsync<OutboxWaitingException>(() => grain.FlushPendingOutboxAsync());
+        Assert.Equal(["B"], silo.Engine.GetExternalOutputs().Select(o => o.CorrelationId));
+        clock.MoveTo(a.NextAttemptAtUtc!.Value);
+        await grain.FlushPendingOutboxAsync();
+        Assert.Equal(["B", "A"], silo.Engine.GetExternalOutputs().Select(o => o.CorrelationId));
+    }
+
+    [Fact]
+    public async Task LegacyHeldToolOutputPrecedesPendingWhileReleasedDeadOutputsStayAtTail()
+    {
+        var clock = new Clock();
+        var storage = new CopyingStorage();
+        await using var silo = await FlowSilo.StartAsync(null, storage, clock);
+        var grain = silo.Grain("Desk", "K");
+        PendingOutboxItemDto Emit(string turn) => new()
+        {
+            Kind = "emit", TargetOrTool = "External", OpOrMsgType = "Done", TurnEnvelopeId = turn, CorrelationId = turn,
+            ItemId = Guid.NewGuid(), ArgsJson = new() { ["id"] = "\"K\"" }
+        };
+        var older = Emit("older"); var pending = Emit("pending"); var released = Emit("released");
+        var tool = new PendingOutboxItemDto
+        {
+            Kind = "irreversible_tool", TargetOrTool = "Ledger", OpOrMsgType = "charge", TurnEnvelopeId = "older",
+            ItemId = Guid.NewGuid(), ArgsJson = new() { ["id"] = "\"K\"", ["step"] = "\"first\"" }, TurnCallsTool = true
+        };
+        storage.Seed(grain.GetGrainId(), new OrleansActorRecord
+        {
+            Initialized = true, FieldsJson = new() { ["sent"] = "0", ["expired"] = "false" },
+            PendingOutbox = [pending], DeadOutbox = [released, tool, older], HeldToolItemId = tool.ItemId
+        });
+        var state = await grain.InspectStateAsync();
+        Assert.Equal(1, state.DeadOutbox.Single(i => i.ItemId == older.ItemId).ExternalOutputOrder);
+        Assert.Equal(2, state.PendingOutbox.Single().ExternalOutputOrder);
+        Assert.Equal(3, state.DeadOutbox.Single(i => i.ItemId == released.ItemId).ExternalOutputOrder);
+    }
+
+    [Fact]
+    public async Task AnExternalHoldCannotOvertakeAConflictingReminderCancellation()
+    {
+        var clock = new Clock();
+        var storage = new CopyingStorage();
+        await using var silo = await FlowSilo.StartAsync(null, storage, clock);
+        var grain = silo.Grain("Desk", "K");
+        var output = new PendingOutboxItemDto
+        {
+            Kind = "emit", TargetOrTool = "External", OpOrMsgType = "Done", TurnEnvelopeId = "output",
+            CorrelationId = "output", ItemId = Guid.NewGuid(), ExternalOutputOrder = 1,
+            FirstFailedAtUtc = clock.GetUtcNow(), Attempts = 1
+        };
+        var register = new PendingOutboxItemDto
+        {
+            Kind = "schedule_reminder", TargetOrTool = "alarm", OpOrMsgType = "1h", TurnEnvelopeId = "output",
+            CorrelationId = "output", ItemId = Guid.NewGuid()
+        };
+        var cancel = new PendingOutboxItemDto
+        {
+            Kind = "cancel_reminder", TargetOrTool = "alarm", TurnEnvelopeId = "cancel", CorrelationId = "cancel",
+            ItemId = Guid.NewGuid(), FirstFailedAtUtc = clock.GetUtcNow(), Attempts = 1, NextAttemptAtUtc = clock.GetUtcNow().AddHours(1)
+        };
+        storage.Seed(grain.GetGrainId(), new OrleansActorRecord
+        {
+            Initialized = true, FieldsJson = new() { ["sent"] = "0", ["expired"] = "false" },
+            PendingOutbox = [cancel], DeadOutbox = [output, register], ExternalOutputOrder = 1
+        });
+        Assert.Equal(OutboxItemChange.Done, (await grain.RequeueDeadOutboxAsync(output.ItemId)).Change);
+        Assert.Equal(OutboxItemChange.WrongStatus, (await grain.StopRetryingOutboxItemAsync(output.ItemId)).Change);
+        var state = await grain.InspectStateAsync();
+        Assert.Equal([cancel.ItemId, output.ItemId, register.ItemId], state.PendingOutbox.Select(i => i.ItemId));
+        Assert.Null(state.HeldExternalItemId);
+    }
+
+    [Fact]
+    public async Task ARetryingToolHoldsAnEarlierOutputAheadOfALaterPureOutput()
+    {
+        await using var rig = await RetryRig.StartAsync();
+        var seen = new ConcurrentQueue<string>();
+        rig.Silo.Engine.DeliverExternalOutput += (output, _) =>
+        {
+            seen.Enqueue(output.CorrelationId);
+            return Task.CompletedTask;
+        };
+        rig.Silo.Ledger.During = _ => throw new TimeoutException("tool unavailable");
+        Task Commit(string type, string id) => rig.Desk.CommitEnvelopeAsync(new OrleansEnvelopeDto
+        {
+            EnvelopeId = id, CorrelationId = id, Sender = "Client", Target = "Desk", MsgType = type,
+            PayloadJson = new() { ["id"] = "\"K\"" }
+        });
+        await Commit("Work", "A");
+        await rig.FlushAsync();
+        await Commit("Done", "B");
+        await rig.FlushAsync();
+        Assert.Empty(seen);
+        rig.Silo.Ledger.During = _ => Task.CompletedTask;
+        rig.Clock.MoveTo((await rig.Desk.InspectStateAsync()).PendingOutbox[0].NextAttemptAtUtc!.Value);
+        await rig.DrainAsync();
+        Assert.Equal(["A", "B"], seen.ToArray());
+    }
+
+    [Fact]
+    public async Task HeldExternalTurnFencesOnlyItsConflictingReminderNames()
+    {
+        var clock = new Clock();
+        var storage = new CopyingStorage();
+        await using var silo = await FlowSilo.StartAsync(null, storage, clock);
+        var grain = silo.Grain("Desk", "K");
+        PendingOutboxItemDto Emit(string turn, string kind, string target, string op = "") => new()
+        {
+            Kind = kind, TargetOrTool = target, OpOrMsgType = op, TurnEnvelopeId = turn, CorrelationId = turn,
+            ItemId = Guid.NewGuid(), ArgsJson = new() { ["id"] = "\"K\"" }
+        };
+        var held = Emit("A", "emit", "External", "Done");
+        held.ExternalOutputOrder = 1;
+        var register = Emit("A", "schedule_reminder", "alarm", "1h");
+        var cancel = Emit("B", "cancel_reminder", "alarm");
+        var unrelated = Emit("C", "schedule_reminder", "other", "1h");
+        storage.Seed(grain.GetGrainId(), new OrleansActorRecord
+        {
+            Initialized = true, FieldsJson = new() { ["sent"] = "0", ["expired"] = "false" },
+            PendingOutbox = [cancel, unrelated], DeadOutbox = [held, register], HeldExternalItemId = held.ItemId, ExternalOutputOrder = 1
+        });
+        await Assert.ThrowsAsync<OutboxWaitingException>(() => grain.FlushPendingOutboxAsync());
+        var state = await grain.InspectStateAsync();
+        Assert.Equal(cancel.ItemId, Assert.Single(state.PendingOutbox).ItemId);
+        Assert.NotNull(await silo.Host.Services.GetRequiredService<IReminderTable>().ReadRow(grain.GetGrainId(), "aorg1:other"));
+        Assert.Null(await silo.Host.Services.GetRequiredService<IReminderTable>().ReadRow(grain.GetGrainId(), "aorg1:alarm"));
+        Assert.Equal(OutboxItemChange.Done, (await grain.RequeueDeadOutboxAsync(held.ItemId)).Change);
+        await grain.FlushPendingOutboxAsync();
+        Assert.Null(await silo.Host.Services.GetRequiredService<IReminderTable>().ReadRow(grain.GetGrainId(), "aorg1:alarm"));
+    }
+
+    [Fact]
+    public async Task ReleasedExternalRequeueGetsATailOrderAndDoesNotDeadlockWithLaterReminder()
+    {
+        var clock = new Clock();
+        var storage = new CopyingStorage();
+        await using var silo = await FlowSilo.StartAsync(null, storage, clock);
+        var grain = silo.Grain("Desk", "K");
+        PendingOutboxItemDto Item(string turn, string kind, string target, string op = "") => new()
+        {
+            Kind = kind, TargetOrTool = target, OpOrMsgType = op, TurnEnvelopeId = turn, CorrelationId = turn,
+            ItemId = Guid.NewGuid(), ArgsJson = new() { ["id"] = "\"K\"" }
+        };
+        var a = Item("A", "emit", "External", "Done"); a.ExternalOutputOrder = 1;
+        var register = Item("A", "schedule_reminder", "alarm", "1h");
+        var b = Item("B", "emit", "External", "Done"); b.ExternalOutputOrder = 2;
+        b.FirstFailedAtUtc = clock.GetUtcNow(); b.Attempts = 1; b.NextAttemptAtUtc = clock.GetUtcNow().AddHours(1);
+        var cancel = Item("B", "cancel_reminder", "alarm");
+        storage.Seed(grain.GetGrainId(), new OrleansActorRecord
+        {
+            Initialized = true, FieldsJson = new() { ["sent"] = "0", ["expired"] = "false" },
+            PendingOutbox = [b, cancel], DeadOutbox = [a, register], ExternalOutputOrder = 2
+        });
+        Assert.Equal(OutboxItemChange.Done, (await grain.RequeueDeadOutboxAsync(a.ItemId)).Change);
+        var state = await grain.InspectStateAsync();
+        Assert.Equal(3, state.PendingOutbox.Single(i => i.ItemId == a.ItemId).ExternalOutputOrder);
+        await Assert.ThrowsAsync<OutboxWaitingException>(() => grain.FlushPendingOutboxAsync());
+        Assert.Empty(silo.Engine.GetExternalOutputs());
+        clock.MoveTo(b.NextAttemptAtUtc!.Value);
+        await grain.FlushPendingOutboxAsync();
+        Assert.Equal(["B", "A"], silo.Engine.GetExternalOutputs().Select(o => o.CorrelationId));
+        Assert.NotNull(await silo.Host.Services.GetRequiredService<IReminderTable>().ReadRow(grain.GetGrainId(), "aorg1:alarm"));
+    }
+
+    [Fact]
+    public async Task FailedTailRequeueDoesNotMutateTheDeadExternalOrder()
+    {
+        var clock = new Clock();
+        var storage = new CopyingStorage();
+        await using var silo = await FlowSilo.StartAsync(null, storage, clock);
+        var grain = silo.Grain("Desk", "K");
+        var held = new PendingOutboxItemDto
+        {
+            Kind = "emit", TargetOrTool = "External", OpOrMsgType = "Done", TurnEnvelopeId = "A", CorrelationId = "A",
+            ItemId = Guid.NewGuid(), ArgsJson = new() { ["id"] = "\"K\"" }, ExternalOutputOrder = 1
+        };
+        storage.Seed(grain.GetGrainId(), new OrleansActorRecord
+        {
+            Initialized = true, FieldsJson = new() { ["sent"] = "0", ["expired"] = "false" },
+            DeadOutbox = [held], HeldExternalItemId = held.ItemId, ExternalOutputOrder = 1
+        });
+        storage.NextWrite = () => Task.FromException(new IOException("cannot persist requeue"));
+        var failure = await Record.ExceptionAsync(() => grain.RequeueDeadOutboxAsync(held.ItemId));
+        Assert.IsType<IOException>(failure?.InnerException);
+        var failed = await grain.InspectStateAsync();
+        Assert.Equal(1, failed.ExternalOutputOrder);
+        Assert.Equal(1, Assert.Single(failed.DeadOutbox).ExternalOutputOrder);
+        Assert.Equal(held.ItemId, failed.HeldExternalItemId);
+        Assert.Empty(failed.PendingOutbox);
+        Assert.Equal(OutboxItemChange.Done, (await grain.RequeueDeadOutboxAsync(held.ItemId)).Change);
+        var requeued = await grain.InspectStateAsync();
+        Assert.Equal(2, requeued.ExternalOutputOrder);
+        Assert.Empty(requeued.DeadOutbox);
+        Assert.True(requeued.PendingOutbox.Count == 0 || requeued.PendingOutbox.Single().ExternalOutputOrder == 2);
     }
 
     /// <summary>Receivers of outputs must recognize repeated messages anyway, so no one has to confirm a late one.</summary>
@@ -460,12 +830,14 @@ public sealed partial class OrleansOutboxParityTests
         // Neither the memory write that follows the first call, nor the calls of the second turn.
         Assert.Single(rig.Silo.Ledger.Calls);
         Assert.Empty(rig.Silo.Engine.Memory.PeekCanonical("Trail"));
-        Assert.Equal(["Done"], rig.Silo.Engine.GetExternalOutputs().Select(o => o.MsgType));
+        // The unrelated turn can commit, but its external emit now waits behind the earlier retrying output.
+        Assert.Empty(rig.Silo.Engine.GetExternalOutputs());
 
         rig.Silo.Ledger.During = _ => Task.CompletedTask;
         rig.Clock.Elapsed += TimeSpan.FromSeconds(2);
         await rig.DrainAsync();
         Assert.Equal(["K first", "K first", "K second", "K first", "K second"], rig.Silo.Ledger.Calls);
+        Assert.Equal(["Done", "Done", "Done"], rig.Silo.Engine.GetExternalOutputs().Select(o => o.MsgType));
     }
 
     /// <summary>The first turn's own call is through, but the turn isn't.</summary>

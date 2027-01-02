@@ -14,13 +14,22 @@ internal sealed class OutboxDeliveryLeases(
     Func<TimeSpan> duration, Action<string, string, string, string> recordFlight)
 {
     private readonly CancellationTokenSource _closing = new();
-    private readonly ConcurrentDictionary<string, byte> _deliveringBatches = new(StringComparer.Ordinal);
+    private readonly ConcurrentDictionary<string, TaskCompletionSource> _deliveringBatches = new(StringComparer.Ordinal);
     private readonly IActorStateStore _store = store;
     private readonly string _owner = owner;
     private readonly string _orgName = orgName;
     private readonly TimeProvider _clock = clock;
     private readonly Func<TimeSpan> _duration = duration;
     private readonly Action<string, string, string, string> _recordFlight = recordFlight;
+
+    public TimeSpan WaitTimeout => _duration();
+
+    private static string LocalId(string actorName, string key, string batchId) => $"{actorName}\n{key}\n{batchId}";
+
+    private void ReleaseLocal(string localId)
+    {
+        if (_deliveringBatches.TryRemove(localId, out var done)) done.TrySetResult();
+    }
 
     /// <summary>
     /// Gives up every lease that is still held, without waiting for its delivery. A call that hangs can't be stopped, but its
@@ -35,30 +44,47 @@ internal sealed class OutboxDeliveryLeases(
     /// </summary>
     public async Task<Lease?> TryAcquireAsync(ActorDecl actor, string key, ActorDeliveryBatch batch, CancellationToken ct)
     {
-        var localId = $"{actor.Name}\n{key}\n{batch.BatchId}";
-        if (!_deliveringBatches.TryAdd(localId, 0)) return null;
+        var localId = LocalId(actor.Name, key, batch.BatchId);
+        if (!_deliveringBatches.TryAdd(localId, new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously))) return null;
         bool claimed = false;
         try
         {
             claimed = await _store.TryClaimBatchAsync(actor.Name, key, batch.BatchId, _owner, _duration(), ct).ConfigureAwait(false);
             if (claimed)
             {
-                // Batches append atomically with the turn. Once a leased batch is the persisted tool head,
-                // later commits can only append behind it. Requeue retains the original position, so a dead
-                // head also fences later writes until an operator requeues or explicitly discards it.
-                var head = batch.ContainsToolCall()
-                    ? await _store.LoadToolBatchHeadAsync(actor.Name, key, actor, batch.BatchId, ct).ConfigureAwait(false)
-                    : await _store.LoadPendingBatchAsync(actor.Name, key, actor, batch.BatchId, ct).ConfigureAwait(false);
-                // A head that waits for its next attempt fences the tool batches behind it too. Recovery finds them again.
-                if (head is not null && head.IsDue(_clock.GetUtcNow()))
+                // Batches append atomically with the turn. A tool or external output at the head can fence later
+                // batches independently; a dead head stays in place until an operator requeues or discards it.
+                var tool = batch.ContainsToolCall()
+                    ? await _store.LoadToolBatchHeadAsync(actor.Name, key, actor, batch.BatchId, ct).ConfigureAwait(false) : null;
+                var output = batch.HasPendingExternalOutput()
+                    ? await _store.LoadExternalOutputBatchHeadAsync(actor.Name, key, actor, batch.BatchId, ct).ConfigureAwait(false) : null;
+                if (output is not null && output.BatchId != batch.BatchId
+                    && !_deliveringBatches.ContainsKey(LocalId(actor.Name, key, output.BatchId)))
                 {
-                    var deferred = head.BatchId != batch.BatchId;
-                    var fresh = deferred ? batch : head;
-                    return new Lease(this, actor.Name, key, fresh, localId, deferred, ct);
+                    // The head may have acknowledged between the store read and the local lookup. Recheck before
+                    // reporting an incomplete inbox cascade; another pod's still-pending head remains a normal deferral.
+                    output = await _store.LoadExternalOutputBatchHeadAsync(actor.Name, key, actor, batch.BatchId, ct).ConfigureAwait(false);
+                }
+                var head = tool ?? output;
+                if (head is null && !batch.ContainsToolCall() && !batch.HasPendingExternalOutput())
+                    head = await _store.LoadPendingBatchAsync(actor.Name, key, actor, batch.BatchId, ct).ConfigureAwait(false);
+                var now = _clock.GetUtcNow();
+                if (head is not null && head.IsDue(now)
+                    && (tool is null || tool.IsDue(now)) && (output is null || output.IsDue(now))
+                    && (!batch.ContainsToolCall() || tool is not null)
+                    && (!batch.HasPendingExternalOutput() || output is not null))
+                {
+                    var toolBlocked = tool is not null && tool.BatchId != batch.BatchId;
+                    var outputBlocked = output is not null && output.BatchId != batch.BatchId;
+                    var reason = toolBlocked ? "earlier_tool_batch" : outputBlocked ? "earlier_external_output_batch" : null;
+                    var fresh = reason is null ? head : batch;
+                    var earlierOutput = outputBlocked && _deliveringBatches.TryGetValue(LocalId(actor.Name, key, output!.BatchId), out var running)
+                        ? running.Task : null;
+                    return new Lease(this, actor.Name, key, fresh, localId, reason, earlierOutput, ct);
                 }
                 await _store.ReleaseBatchClaimAsync(actor.Name, key, batch.BatchId, _owner, CancellationToken.None).ConfigureAwait(false);
             }
-            _deliveringBatches.TryRemove(localId, out _);
+            ReleaseLocal(localId);
             return null;
         }
         catch
@@ -67,7 +93,7 @@ internal sealed class OutboxDeliveryLeases(
             {
                 try { await _store.ReleaseBatchClaimAsync(actor.Name, key, batch.BatchId, _owner, CancellationToken.None).ConfigureAwait(false); } catch { }
             }
-            _deliveringBatches.TryRemove(localId, out _);
+            ReleaseLocal(localId);
             throw;
         }
     }
@@ -103,14 +129,16 @@ internal sealed class OutboxDeliveryLeases(
         private bool _acknowledged;
         private volatile bool _lost;
 
-        internal Lease(OutboxDeliveryLeases leases, string actorName, string key, ActorDeliveryBatch batch, string localId, bool deferred, CancellationToken ct)
+        internal Lease(OutboxDeliveryLeases leases, string actorName, string key, ActorDeliveryBatch batch, string localId,
+            string? deferredReason, Task? earlierExternalOutput, CancellationToken ct)
         {
             _delivery = CancellationTokenSource.CreateLinkedTokenSource(ct);
             _leases = leases;
             _actorName = actorName;
             _key = key;
             Batch = batch;
-            Deferred = deferred;
+            DeferredReason = deferredReason;
+            EarlierExternalOutput = earlierExternalOutput;
             _localId = localId;
             _renewal = RenewAsync(_stopRenewal.Token);
             _onClose = leases._closing.Token.Register(() =>
@@ -122,12 +150,19 @@ internal sealed class OutboxDeliveryLeases(
         }
 
         public ActorDeliveryBatch Batch { get; }
-        public bool Deferred { get; }
+        public string? DeferredReason { get; }
+        public Task? EarlierExternalOutput { get; }
         public CancellationToken Token => _delivery.Token;
         public bool Lost => _lost;
 
         public Task<bool> TryCheckpointAsync(int cursor)
             => _leases._store.TryCheckpointBatchAsync(_actorName, _key, Batch.BatchId, _leases._owner, cursor, Token);
+
+        public Task<ActorDeliveryBatch?> LoadExternalHeadAsync(ActorDecl actor)
+            => _leases._store.LoadExternalOutputBatchHeadAsync(_actorName, _key, actor, Batch.BatchId, Token);
+
+        public Task? LocalHead(string batchId)
+            => _leases._deliveringBatches.TryGetValue(LocalId(_actorName, _key, batchId), out var running) ? running.Task : null;
 
         public Task<ActorDeliveryBatch?> RecordFailureAsync(BatchFailure failure)
             => _leases._store.RecordClaimedBatchFailureAsync(
@@ -193,7 +228,7 @@ internal sealed class OutboxDeliveryLeases(
             catch { /* the lease expires on its own */ }
             finally
             {
-                _leases._deliveringBatches.TryRemove(_localId, out _);
+                _leases.ReleaseLocal(_localId);
             }
         }
     }

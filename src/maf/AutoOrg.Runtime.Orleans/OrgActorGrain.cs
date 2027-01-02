@@ -65,6 +65,8 @@ public sealed class PendingOutboxItemDto
     [Id(17)] public DateTimeOffset? NextAttemptAtUtc { get; set; }
     /// <summary>Whether its turn has a tool call, also when that was delivered already. Later tool calls wait for the whole turn.</summary>
     [Id(18)] public bool TurnCallsTool { get; set; }
+    /// <summary>Original external emit order, independent of a tool turn's requeue position. Zero is a legacy item.</summary>
+    [Id(19)] public long ExternalOutputOrder { get; set; }
 
     /// <summary>Whether this item was sent before, and not delivered.</summary>
     public bool IsRetry => Attempts > 0 || Deferrals > 0;
@@ -88,6 +90,10 @@ public sealed class OrleansActorRecord
     [Id(10)] public HashSet<string> EffectLedger { get; set; } = new(StringComparer.Ordinal);
     /// <summary>Failed item of the tool turn that must be requeued or explicitly released before later calls.</summary>
     [Id(11)] public Guid? HeldToolItemId { get; set; }
+    /// <summary>Dead external output that must be requeued or explicitly released before later external outputs.</summary>
+    [Id(13)] public Guid? HeldExternalItemId { get; set; }
+    /// <summary>Last assigned external emit order; persisted with the turn that introduced it.</summary>
+    [Id(14)] public long ExternalOutputOrder { get; set; }
 }
 
 [GenerateSerializer]
@@ -130,7 +136,7 @@ public interface IOrgActorGrain : IGrainWithStringKey
     /// </summary>
     /// <param name="confirmed">Someone checked that repeating its tool call is safe. The retry window starts again then.</param>
     Task<OutboxItemResult> RequeueDeadOutboxAsync(Guid itemId, bool confirmed = false);
-    /// <summary>Allow later calls to overtake a dead turn. Its items remain dead and can still be inspected.</summary>
+    /// <summary>Allow later calls or external outputs to overtake a dead turn. Its items remain dead and can still be inspected.</summary>
     Task<OutboxItemResult> ReleaseDeadToolHoldAsync(Guid itemId);
     /// <summary>Tries a failed item now instead of at its next attempt.</summary>
     Task<OutboxItemResult> RetryOutboxItemNowAsync(Guid itemId);
@@ -323,6 +329,7 @@ public abstract class OrgActorGrainBase(
 
     public override async Task OnActivateAsync(CancellationToken cancellationToken)
     {
+        await AssignLegacyExternalOrdersAsync().WaitAsync(cancellationToken);
         if (!string.IsNullOrWhiteSpace(storage.State.ActiveBundleJson))
         {
             // Built on the first turn: the overrides may have changed since this bundle was stored. A grain they no longer
@@ -344,6 +351,34 @@ public abstract class OrgActorGrainBase(
         if (storage.State.PendingOutbox.Count > 0)
             ScheduleOutboxFlush(TimeSpan.Zero);
         await base.OnActivateAsync(cancellationToken);
+    }
+
+    private async Task AssignLegacyExternalOrdersAsync()
+    {
+        var state = storage.State;
+        if (state.ExternalOutputOrder != 0) return;
+        var heldExternal = state.DeadOutbox.Find(i => i.ItemId == state.HeldExternalItemId);
+        var heldTool = state.DeadOutbox.Find(i => i.ItemId == state.HeldToolItemId);
+        // A held tool turn can contain an external emit that was parked behind it; it still precedes pending followers.
+        // The held external turn, when different, precedes it if that is the order recorded in the legacy dead list.
+        var held = state.DeadOutbox.Where(i => (heldTool is not null && IsSameTurn(i, heldTool))
+            || (heldExternal is not null && IsSameTurn(i, heldExternal))).ToArray();
+        var legacy = held
+            .Concat(state.PendingOutbox).Concat(state.DeadOutbox)
+            .Where(i => IsExternal(i) && i.ExternalOutputOrder == 0)
+            .DistinctBy(i => i.ItemId).ToArray();
+        if (legacy.Length == 0) return;
+        var before = CloneRecord(state);
+        foreach (var item in legacy)
+        {
+            var ordered = CloneOutboxItem(item);
+            ordered.ExternalOutputOrder = ++state.ExternalOutputOrder;
+            var pending = state.PendingOutbox.IndexOf(item);
+            if (pending >= 0) state.PendingOutbox[pending] = ordered;
+            var dead = state.DeadOutbox.IndexOf(item);
+            if (dead >= 0) state.DeadOutbox[dead] = ordered;
+        }
+        await PersistStateOrRestoreAsync(before);
     }
 
     private OrgStepKernel ActiveKernel
@@ -457,6 +492,8 @@ public abstract class OrgActorGrainBase(
         ResolvedRoleTaskGates = new Dictionary<string, string>(src.ResolvedRoleTaskGates, StringComparer.Ordinal),
         DeadOutbox = [.. src.DeadOutbox],
         HeldToolItemId = src.HeldToolItemId,
+        HeldExternalItemId = src.HeldExternalItemId,
+        ExternalOutputOrder = src.ExternalOutputOrder,
         ReminderTickSeq = src.ReminderTickSeq
     };
 
@@ -480,7 +517,8 @@ public abstract class OrgActorGrainBase(
         LimitedAttempts = item.LimitedAttempts,
         FirstFailedAtUtc = item.FirstFailedAtUtc,
         NextAttemptAtUtc = item.NextAttemptAtUtc,
-        TurnCallsTool = item.TurnCallsTool
+        TurnCallsTool = item.TurnCallsTool,
+        ExternalOutputOrder = item.ExternalOutputOrder
     };
 
     public async Task<string> ReceiveEnvelopeAsync(OrleansEnvelopeDto dto)
@@ -654,6 +692,8 @@ public abstract class OrgActorGrainBase(
 
                             // Phase 2A: Persist NewState + ProcessedEnvelopeId + PendingOutbox ATOMICALLY BEFORE external side effects!
                             var before = CloneRecord(storage.State);
+                            foreach (var item in newOutboxItems.Where(IsExternal))
+                                item.ExternalOutputOrder = ++storage.State.ExternalOutputOrder;
                             storage.State.Initialized = true;
                             storage.State.FieldsJson = SerializeFields(committed.NewState.Fields);
                             storage.State.ProcessedEnvelopeIds = committed.NewState.ProcessedEnvelopeIds;
@@ -877,10 +917,12 @@ public abstract class OrgActorGrainBase(
             ScheduleOutboxFlush(TimeSpan.Zero);
             return;
         }
-        // A dead tool turn can only be released by an operator. Don't poll its followers every 50 ms.
-        var due = storage.State.PendingOutbox.Where(i => !i.TurnCallsTool || storage.State.HeldToolItemId is null)
+        // A dead tool or external output can only be released by an operator. Don't poll its followers every 50 ms.
+        var due = storage.State.PendingOutbox.Where(i => (!i.TurnCallsTool || storage.State.HeldToolItemId is null)
+                && !ExternalBlocked(i) && !HeldReminderConflict(i))
             .Min(i => i.NextAttemptAtUtc);
-        if (due is null && storage.State.HeldToolItemId is not null) return;
+        if (due is null && (storage.State.HeldToolItemId is not null
+            || storage.State.PendingOutbox.Any(i => ExternalBlocked(i) || HeldReminderConflict(i)))) return;
         var wait = due - now ?? TimeSpan.Zero;
         ScheduleOutboxFlush(wait > MinRetryWait ? wait : MinRetryWait);
     }
@@ -950,12 +992,51 @@ public abstract class OrgActorGrainBase(
 
     private static bool IsReminder(PendingOutboxItemDto item) => item.Kind is "schedule_reminder" or "cancel_reminder";
 
+    private static bool IsExternal(PendingOutboxItemDto item) => item.Kind == "emit" && item.TargetOrTool == "External";
+
     private static string TurnOf(PendingOutboxItemDto item) => item.TurnEnvelopeId ?? item.ItemId.ToString();
+
+    private bool OrdersExternal(PendingOutboxItemDto item)
+    {
+        if (!IsExternal(item)) return false;
+        var head = storage.State.PendingOutbox.Find(i => TurnOf(i) == TurnOf(item));
+        return head is null || ReferenceEquals(head, item) || head.FirstFailedAtUtc is not null;
+    }
+
+    private bool HeldReminderConflict(PendingOutboxItemDto item)
+    {
+        if (!IsReminder(item)) return false;
+        return storage.State.DeadOutbox.Any(held =>
+            (held.ItemId == storage.State.HeldToolItemId || held.ItemId == storage.State.HeldExternalItemId)
+            && storage.State.DeadOutbox.Any(i => IsSameTurn(i, held) && IsReminder(i) && i.TargetOrTool == item.TargetOrTool));
+    }
+
+    /// <summary>Tool requeues can move a turn to the front, but never move its external emits ahead of an earlier commit.</summary>
+    private bool ExternalBlocked(PendingOutboxItemDto item)
+    {
+        if (!IsExternal(item)) return false;
+        var pending = storage.State.PendingOutbox;
+        if (storage.State.HeldExternalItemId is { } heldId && heldId != item.ItemId
+            && storage.State.DeadOutbox.Find(i => i.ItemId == heldId) is { } held
+            && (held.ExternalOutputOrder == 0 || item.ExternalOutputOrder > 0 && held.ExternalOutputOrder < item.ExternalOutputOrder))
+            return true;
+        foreach (var earlier in pending.Where(IsExternal))
+        {
+            if (earlier.ItemId == item.ItemId || !OrdersExternal(earlier)) continue;
+            if (earlier.ExternalOutputOrder != item.ExternalOutputOrder)
+            {
+                if (earlier.ExternalOutputOrder < item.ExternalOutputOrder) return true;
+            }
+            else if (earlier.ExternalOutputOrder == 0 && pending.IndexOf(earlier) < pending.IndexOf(item))
+                return true;
+        }
+        return false;
+    }
 
     /// <summary>
     /// The first item that may be delivered now. An item that waits for its next attempt holds back the rest of its turn, and
-    /// later turns with a tool call if it has one too, so that calls keep their order. The same goes for reminders. Other turns
-    /// go on: a webhook that is down for hours must not stop everything else that the actor does.
+    /// later turns with a tool call if it has one too, so that calls keep their order. The same goes for reminders and
+    /// external outputs. Unrelated effects still go on: a webhook that is down for hours must not stop everything else.
     /// </summary>
     /// <param name="tried">Items that this drain tried already.</param>
     private PendingOutboxItemDto? FindDeliverable(DateTimeOffset now, HashSet<Guid> tried)
@@ -970,13 +1051,15 @@ public abstract class OrgActorGrainBase(
         var toolsHeld = storage.State.HeldToolItemId is not null;
         if (toolsHeld && storage.State.DeadOutbox.Find(i => i.ItemId == storage.State.HeldToolItemId) is { } head)
             remindersHeld.UnionWith(storage.State.DeadOutbox.Where(i => IsReminder(i) && IsSameTurn(i, head)).Select(i => i.TargetOrTool));
+        if (storage.State.DeadOutbox.Find(i => i.ItemId == storage.State.HeldExternalItemId) is { } external)
+            remindersHeld.UnionWith(storage.State.DeadOutbox.Where(i => IsReminder(i) && IsSameTurn(i, external)).Select(i => i.TargetOrTool));
         foreach (var item in pending)
         {
             var turn = TurnOf(item);
             if (!held.Add(turn)) continue;
             var names = reminders[turn];
             if (!(item.TurnCallsTool && toolsHeld) && !remindersHeld.Overlaps(names)
-                && !(item.NextAttemptAtUtc > now) && !tried.Contains(item.ItemId))
+                && !ExternalBlocked(item) && !HeldReminderConflict(item) && !(item.NextAttemptAtUtc > now) && !tried.Contains(item.ItemId))
                 return item;
             toolsHeld |= item.TurnCallsTool;
             remindersHeld.UnionWith(names);
@@ -1010,6 +1093,8 @@ public abstract class OrgActorGrainBase(
                 if (failure is not null) throw new EffectFailedException(failure);
                 if (storage.State.HeldToolItemId is { } id && storage.State.PendingOutbox.Exists(i => i.TurnCallsTool))
                     throw new OutboxWaitingException($"{actorName}[{entityKey}] tool turns wait for dead item {id} to be requeued or released.");
+                if (storage.State.HeldExternalItemId is { } output && storage.State.PendingOutbox.Exists(ExternalBlocked))
+                    throw new OutboxWaitingException($"{actorName}[{entityKey}] external outputs wait for dead item {output} to be requeued or released.");
                 var waiting = storage.State.PendingOutbox.Find(item => item.NextAttemptAtUtc is not null);
                 throw new OutboxWaitingException(
                     $"{actorName}[{entityKey}] has {storage.State.PendingOutbox.Count} effects that wait until {Time(waiting?.NextAttemptAtUtc)}: {waiting?.LastError}");
@@ -1217,6 +1302,8 @@ public abstract class OrgActorGrainBase(
         // Persist the hold with the failed turn so later tool calls cannot pass it after restart.
         if (failed.TurnCallsTool)
             storage.State.HeldToolItemId = failed.ItemId;
+        if (IsExternal(failed))
+            storage.State.HeldExternalItemId = failed.ItemId;
         // The rest of the turn may depend on the failed effect. Other turns go on.
         var rest = storage.State.PendingOutbox.Skip(index).Where(item => IsSameTurn(item, failed)).ToList();
         foreach (var later in rest)
@@ -1276,8 +1363,17 @@ public abstract class OrgActorGrainBase(
                 // A pending non-tool turn may also be waiting on a reminder in this turn.
                 index = 0;
             }
+            if (storage.State.HeldExternalItemId == turn[0].ItemId)
+            {
+                storage.State.HeldExternalItemId = null;
+                index = 0;
+            }
+            var requeued = turn.Select(item => Requeued(item, confirmed)).ToList();
+            if (index == storage.State.PendingOutbox.Count)
+                foreach (var item in requeued.Where(IsExternal))
+                    item.ExternalOutputOrder = ++storage.State.ExternalOutputOrder;
             foreach (var item in turn) storage.State.DeadOutbox.Remove(item);
-            storage.State.PendingOutbox.InsertRange(index, turn.Select(item => Requeued(item, confirmed)));
+            storage.State.PendingOutbox.InsertRange(index, requeued);
             await PersistStateOrRestoreAsync(before);
         }
         finally { _stateLock.Release(); }
@@ -1290,15 +1386,16 @@ public abstract class OrgActorGrainBase(
         await _stateLock.WaitAsync();
         try
         {
-            if (storage.State.HeldToolItemId != itemId)
+            if (storage.State.HeldToolItemId != itemId && storage.State.HeldExternalItemId != itemId)
                 return new(storage.State.DeadOutbox.Any(i => i.ItemId == itemId) || storage.State.PendingOutbox.Any(i => i.ItemId == itemId)
                     ? OutboxItemChange.WrongStatus : OutboxItemChange.NotFound);
             var before = CloneRecord(storage.State);
-            storage.State.HeldToolItemId = null;
+            if (storage.State.HeldToolItemId == itemId) storage.State.HeldToolItemId = null;
+            if (storage.State.HeldExternalItemId == itemId) storage.State.HeldExternalItemId = null;
             await PersistStateOrRestoreAsync(before);
         }
         finally { _stateLock.Release(); }
-        _logger?.LogWarning("Released tool order hold for dead item {ItemId} in grain {GrainId}", itemId, this.GetGrainId());
+        _logger?.LogWarning("Released outbox order hold for dead item {ItemId} in grain {GrainId}", itemId, this.GetGrainId());
         ScheduleOutboxFlush(TimeSpan.Zero);
         return new(OutboxItemChange.Done, 1);
     }
@@ -1327,9 +1424,15 @@ public abstract class OrgActorGrainBase(
     {
         var pending = storage.State.PendingOutbox;
         if (storage.State.HeldToolItemId is not null || pending.FindIndex(i => i.TurnCallsTool) != index) return false;
+        return !HasEarlierReminderConflict(index);
+    }
+
+    private bool HasEarlierReminderConflict(int index)
+    {
+        var pending = storage.State.PendingOutbox;
         var names = pending.Skip(index).Where(i => IsSameTurn(i, pending[index]) && IsReminder(i))
             .Select(i => i.TargetOrTool).ToHashSet(StringComparer.Ordinal);
-        return !pending.Take(index).Any(i => IsReminder(i) && names.Contains(i.TargetOrTool));
+        return pending.Take(index).Any(i => IsReminder(i) && names.Contains(i.TargetOrTool));
     }
 
     public async Task<OutboxItemResult> StopRetryingOutboxItemAsync(Guid itemId)
@@ -1339,6 +1442,9 @@ public abstract class OrgActorGrainBase(
         {
             if (FindRetrying(itemId, out var index) is { } refused) return refused;
             if (storage.State.PendingOutbox[index].TurnCallsTool && !CanHoldToolTurn(index))
+                return new(OutboxItemChange.WrongStatus);
+            if (IsExternal(storage.State.PendingOutbox[index])
+                && (ExternalBlocked(storage.State.PendingOutbox[index]) || HasEarlierReminderConflict(index)))
                 return new(OutboxItemChange.WrongStatus);
             var stopped = CloneOutboxItem(storage.State.PendingOutbox[index]);
             stopped.LastError = $"Stopped by an operator. Last error: {stopped.LastError}";

@@ -187,7 +187,7 @@ public sealed class InternalDeliveryController : IAsyncDisposable
     private readonly SemaphoreSlim _internalPool;
     private readonly SemaphoreSlim _retryPool;
     private readonly ConcurrentDictionary<string, int> _retryAttempts = new(StringComparer.Ordinal);
-    private readonly ConcurrentDictionary<string, byte> _scheduledRetries = new(StringComparer.Ordinal);
+    private readonly ConcurrentDictionary<string, TaskCompletionSource> _scheduledRetries = new(StringComparer.Ordinal);
     private readonly ConcurrentDictionary<int, Task> _activeRetryTasks = new();
     private readonly CancellationTokenSource _disposeCts = new();
     private int _taskSeq;
@@ -270,6 +270,14 @@ public sealed class InternalDeliveryController : IAsyncDisposable
     public void MarkAcknowledged(string batchKey)
     {
         _retryAttempts.TryRemove(batchKey, out _);
+        // A later batch that saw this head locally need not wait through its exponential delay after the head moves.
+        // Replicas without a local wakeup still retry from their own timers and recheck the persisted queue.
+        var end = batchKey.LastIndexOf('\n');
+        if (end < 0) return;
+        var prefix = batchKey[..(end + 1)];
+        foreach (var (key, wake) in _scheduledRetries)
+            if (key != batchKey && key.LastIndexOf('\n') == end && key.StartsWith(prefix, StringComparison.Ordinal))
+                wake.TrySetResult();
     }
 
     /// <summary>
@@ -279,7 +287,8 @@ public sealed class InternalDeliveryController : IAsyncDisposable
     public void ScheduleDeferredRetry(string batchKey, Func<CancellationToken, Task> deliverRetryAsync)
     {
         if (!AutomaticDeferredRetries || _disposeCts.IsCancellationRequested) return;
-        if (!_scheduledRetries.TryAdd(batchKey, 0)) return;
+        var wake = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        if (!_scheduledRetries.TryAdd(batchKey, wake)) return;
 
         int attempt = _retryAttempts.AddOrUpdate(batchKey, 1, static (_, prev) => Math.Min(prev + 1, 16));
         var delay = RetryDelay(attempt);
@@ -295,7 +304,8 @@ public sealed class InternalDeliveryController : IAsyncDisposable
                 try
                 {
                     if (delay > TimeSpan.Zero)
-                        await Task.Delay(delay, _timeProvider, token).ConfigureAwait(false);
+                        await Task.WhenAny(Task.Delay(delay, _timeProvider, token), wake.Task).ConfigureAwait(false);
+                    token.ThrowIfCancellationRequested();
                     using var slot = await AcquireDeliverySlotAsync(isRetry: true, token).ConfigureAwait(false);
                     // Allow a subsequent deferral during this retry to re-schedule itself cleanly.
                     _scheduledRetries.TryRemove(batchKey, out _);
