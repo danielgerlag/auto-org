@@ -977,7 +977,7 @@ class AutoOrgLangGraphEngine:
         if receiver_commit_only:
             thread_id = f"{correlation_id}:{env_id}:{uuid.uuid4().hex[:6]}"
         else:
-            thread_id = self._deliveries.gates.select_thread(correlation_id, f"env:{env_id}")
+            thread_id = None
         return self._deliveries.submit(
             OrgEnvelope(env_id, correlation_id, external_sender, target, msg_type, payload, env_id),
             DeliveryContext(hop_count=hop_count, ingress_root=ingress_root, commit_only=receiver_commit_only),
