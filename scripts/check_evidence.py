@@ -11,6 +11,8 @@ SIZES = (10, 8, 4, 5, 5, 6, 5, 4, 2, 3, 15, 7, 19, 12, 13)
 
 
 def required(profile):
+    if profile == "integration":
+        return {"L1", "L2", "L3"}
     if profile in ("distributed", "interoperable"):
         return set(("D1", "D2", "D3") if profile == "distributed" else (f"I{i}" for i in range(1, 7)))
     if profile not in ("portable", "durable"):

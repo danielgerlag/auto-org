@@ -1,0 +1,24 @@
+org LlmMockE2E version "0.1.0"
+budget Limit { max_tokens_per_correlation: 4096 on_exceeded: halt }
+
+msg Ask(prompt: Str)
+msg ModelReply(reply: Str)
+msg Completed(reply: Str)
+
+agent ReplyAgent {
+  model "reply" turns 4
+  receives Ask
+  emits ModelReply -> ResultActor
+  "Answer the request by emitting ModelReply."
+}
+
+actor ResultActor {
+  on r: ModelReply from ReplyAgent {
+    emit Completed(r.reply) -> External
+  }
+}
+
+verify LlmMockFlow {
+  bounds { prompt: {"hello"} reply: {"mock"} max_mailboxes: 2 max_agent_steps: 1 }
+  input Client: Ask -> ReplyAgent
+}

@@ -2212,7 +2212,7 @@ public static class AorgCliRunner
             run = new EvidenceRun(root, args);
             int index = Array.IndexOf(args, "--report-dir");
             args = [..args[..index], ..args[(index+2)..]];
-            if (args.Contains("--interop") || GetOption(args, "--profile") is "interoperable" or "distributed")
+            if (args.Contains("--interop") || GetOption(args, "--profile") is "interoperable" or "distributed" or "integration")
                 args = [..args, "--report-dir", run.ProviderDirectory];
             int exit = await RunCertificationAsync(args, stdout, stderr, t, ct, run);
             run.Finish(exit);
