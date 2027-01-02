@@ -699,3 +699,19 @@ and `runtime_events`. Additional modes use `run_scenario`, `run_model` and
 The inventory lists affected IDs and distinguishes unsupported operations,
 unknown names and unavailable provider settings. Configured settings only
 indicate presence. Package availability and connectivity may remain unknown.
+
+### Certification profiles (aorg.profiles.v1)
+
+Use `aorg certify --profile NAME` with the arguments below. Every listed check is mandatory for its profile. Only the named profile earns a verdict. Model and comparison runs are optional diagnostics and never contribute to these totals.
+
+| Profile | Target and requirements | Mandatory evidence |
+|---|---|---|
+| portable | `--builtin dotnet` or one TCK 4.0 adapter with all portable capabilities above | Suites 1–15, 118 checks |
+| durable | Same target with crash_recovery and internal_delivery | Suites 4 and 13, 24 checks |
+| interoperable | `--builtin dotnet --adapter "python -m autoorg.tck_adapter" --store postgres`, both peers advertise handoff_postgres, same environment as --interop | I1–I3 commit, lost response and partial delivery, I4–I6 reverse direction |
+| distributed | `--builtin orleans --faults`, Python, .NET 10, disposable AUTOORG_ORLEANS_REDIS and an absolute AUTOORG_TCK_ROOT pointing to a trusted checkout of this revision | D1 owner death with ordered tool recovery, D2 deferred approval, D3 reminder on the survivor |
+| integration | Requires shared live provider, sandbox and integration runner tracked in #465 | L1 tools, L2 usage and L3 workspace. Unavailable until that runner exists. |
+
+The distributed command executes the checkout's two-silo verifier, kills its test owner and waits for autonomous recovery. Keep its report directory private. Distributed and interoperable accept `--report-dir` for fresh evidence. Plain `--builtin orleans` runs the separate loopback profile and cannot earn distributed certification.
+
+Use `--json` to inspect profile, registryVersion, verdict, passedChecks, totalChecks, notRunChecks and certified. A missing prerequisite or unsupported mandatory capability is unavailable. An observed violation or interrupted run fails. Both exit 1. A passing selection exits 0. A suite filter on portable or durable always produces a partial result and cannot certify. Invalid profiles, filters and arguments exit 2. Cancellation exits 130.

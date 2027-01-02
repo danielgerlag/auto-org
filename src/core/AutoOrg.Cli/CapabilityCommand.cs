@@ -19,6 +19,9 @@ internal static class CapabilityCommand
         ("runtime_events","runtime_events_test")
     ];
 
+    internal static string[] Required(IEnumerable<int> suites) =>
+        suites.SelectMany(n => Portable[n - 1].Cap.Split(' ')).ToArray();
+
     internal static async Task<int> RunAsync(string? builtin, string? command, string? milliseconds, bool json,
         TextWriter output, CancellationToken ct, Func<TimeSpan, IRuntimeTckAdapter>? server = null)
     {

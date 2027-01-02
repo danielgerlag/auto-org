@@ -51,6 +51,7 @@ public static class AorgCliRunner
         ["redesign"] = RedesignCommand.Usage,
         ["shadow-report"] = "aorg shadow-report <shadow-diff.jsonl> [--json]\n  Summarize primary vs shadow turn divergences, decision deltas, and outbox intent diffs.",
         ["certify"] = "aorg certify (--builtin dotnet | --builtin orleans | --adapter \"<command>\") [--suite <number|id>] [--json]\n"
+            + ProfileCommand.Usage + "\n"
             + CapabilityCommand.Usage + "\n"
             + InteropCommand.Usage + "\n"
             + ModelCommand.Usage + "\n"
@@ -2217,16 +2218,27 @@ public static class AorgCliRunner
         var asJson = args.Contains("--json", StringComparer.Ordinal);
 
         bool orleans = string.Equals(builtin, "orleans", StringComparison.OrdinalIgnoreCase);
-        if (orleans) OrleansCertificationHarness.ValidateSuite(suiteFilter);
-        else RuntimeCertificationHarness.ValidateSuite(suiteFilter);
-        if (GetOptions(args, "--builtin").Count + GetOptions(args, "--adapter").Count != 1
-            || GetOptions(args, "--suite").Count > 1)
-            throw new ArgumentException(CommandUsage["certify"]);
-        if (!orleans && builtin is not null && !builtin.Equals("dotnet", StringComparison.OrdinalIgnoreCase))
-            throw new ArgumentException($"Unknown --builtin adapter '{builtin}'. Supported: dotnet, orleans.");
-
+        var profile = GetOption(args, "--profile");
+        if (profile != null)
+        {
+            if (new[] { "--profile", "--suite", "--store", "--report-dir", "--faults" }.Any(k => args.Count(x => x == k) > 1)
+                || profile != "interoperable" && args.Count(a => a is "--adapter" or "--builtin") > 1)
+                throw new ArgumentException(ProfileCommand.Usage);
+        }
+        else
+        {
+            if (orleans) OrleansCertificationHarness.ValidateSuite(suiteFilter);
+            else RuntimeCertificationHarness.ValidateSuite(suiteFilter);
+            if (GetOptions(args, "--builtin").Count + GetOptions(args, "--adapter").Count != 1
+                || GetOptions(args, "--suite").Count > 1)
+                throw new ArgumentException(CommandUsage["certify"]);
+            if (!orleans && builtin is not null && !builtin.Equals("dotnet", StringComparison.OrdinalIgnoreCase))
+                throw new ArgumentException($"Unknown --builtin adapter '{builtin}'. Supported: dotnet, orleans.");
+        }
         async Task<CertificationReport> RunAsync()
         {
+            if (profile != null)
+                return await ProfileCommand.RunAsync(profile, args, builtin, adapterCmd, suiteFilter, GetOption(args, "--report-dir"), ct);
             if (orleans)
             {
                 await using var server = OrleansAdapter();
@@ -2241,13 +2253,14 @@ public static class AorgCliRunner
         CertificationReport report;
         try
         {
-            var targetLabel = builtin is not null ? $"builtin:{builtin}" : adapterCmd!;
+            var targetLabel = profile ?? (builtin is not null ? $"builtin:{builtin}" : "external");
             report = await t.RunWithSpinnerAsync(
                 $"Running Runtime Certification Harness ({targetLabel})...", RunAsync, ct).ConfigureAwait(false);
         }
         catch (Exception ex) when (ex is not OperationCanceledException and not ArgumentException)
         {
-            return CertifyError(stdout, stderr, asJson, "adapter_error", ex.Message, 1);
+            if (profile == null) return CertifyError(stdout, stderr, asJson, "adapter_error", ex.Message, 1);
+            report = ProfileCommand.Error(profile, ex);
         }
 
         if (asJson)
@@ -2275,9 +2288,13 @@ public static class AorgCliRunner
             if (skipped.Length > 0)
                 stdout.WriteLine($"         [NOT RUN] {string.Join(", ", skipped.Select(c => c.Id))} -- {skipped[0].Detail}");
         }
+        if (report.Evidence != null) stdout.WriteLine(report.Evidence);
+        if (report.Unavailable) stdout.WriteLine(report.Suites.First().Checks.First().Detail);
         foreach (var reason in report.NotApplicable ?? []) stdout.WriteLine($"  [N/A] {reason}");
         var verdict = report switch
         {
+            { Unavailable: true } => "UNAVAILABLE",
+            { Profile: not null and not "orleans", Partial: false } => $"{report.Profile} {report.Verdict}",
             { Partial: true } => report.Passed ? t.Pass("PARTIAL PASS") : t.Fail("PARTIAL FAILED"),
             { Profile: "orleans" } => report.Passed ? t.Pass("ORLEANS PROFILE PASS") : t.Fail("ORLEANS PROFILE FAILED"),
             _ => report.Certified ? t.Pass("CERTIFIED") : t.Fail("FAILED")

@@ -45,7 +45,11 @@ public sealed record CertificationReport(
     public string? Profile { get; init; }
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     public IReadOnlyList<string>? NotApplicable { get; init; }
-    public bool Certified => Passed && !Partial && Profile is null;
+    public string? Evidence { get; init; }
+    public bool Unavailable { get; init; }
+    public string RegistryVersion => "aorg.profiles.v1";
+    public string Verdict => Unavailable ? "unavailable" : !Passed ? "failed" : Partial ? "partial" : "passed";
+    public bool Certified => Passed && !Partial && !Unavailable && Profile is not "orleans" && TotalChecks > 0 && PassedChecks == TotalChecks;
     public int NotRunChecks => Suites.Sum(s => s.Checks.Count(c => c.NotRun));
 }
 
@@ -555,10 +559,15 @@ public static partial class RuntimeCertificationHarness
     public static async Task<CertificationReport> RunAsync(
         IRuntimeTckAdapter adapter,
         string? suiteFilter = null,
-        CancellationToken ct = default)
+        CancellationToken ct = default, string? profile = null, Func<int,string[]>? required = null)
     {
         var sw = Stopwatch.StartNew();
         var selected = SelectSuites(suiteFilter);
+        if (profile == "durable")
+        {
+            selected = selected.Where(s => s.Number is 4 or 13).ToArray();
+            if (selected.Length == 0) throw new ArgumentException("Durable suites are 4 and 13.");
+        }
         string runtimeName;
         HashSet<string> capabilities;
         try
@@ -597,6 +606,14 @@ public static partial class RuntimeCertificationHarness
             {
                 ct.ThrowIfCancellationRequested();
                 var checks = new List<CertificationCheckResult>();
+                var missing = required?.Invoke(suite.Number).FirstOrDefault(name => !capabilities.Contains(name));
+                if (missing != null)
+                {
+                    for (int i = 0; i < suite.Count; i++)
+                        checks.Add(new(suite.CheckId(i), $"Requires {missing}", false, $"hello.capabilities lacks '{missing}'", NotRun: true));
+                    suites.Add(new(suite.Number, suite.Id, suite.Title, false, checks));
+                    continue;
+                }
                 var missingCapability = unavailable is null && suite.Capability is { } capability && !capabilities.Contains(capability);
                 if (missingCapability)
                     checks.Add(new($"{suite.Number}.0", $"Requires {suite.Capability}", false, $"hello.capabilities lacks '{suite.Capability}'"));
