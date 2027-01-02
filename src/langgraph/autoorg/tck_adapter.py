@@ -4,6 +4,11 @@ from .engine import AutoOrgLangGraphEngine
 from .tck_model import run_model
 
 if __name__ == "__main__":
+    import sys
+    if sys.argv[1:2] == ["--handoff-v1"]:
+        from .tck_handoff import run
+        run(sys.argv[2:])
+        sys.exit(0)
     run_stdio_tck_adapter(
         runtime_name="autoorg-langgraph/python",
         engine_factory=AutoOrgLangGraphEngine,

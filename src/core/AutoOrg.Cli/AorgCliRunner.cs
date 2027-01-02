@@ -51,6 +51,7 @@ public static class AorgCliRunner
         ["redesign"] = RedesignCommand.Usage,
         ["shadow-report"] = "aorg shadow-report <shadow-diff.jsonl> [--json]\n  Summarize primary vs shadow turn divergences, decision deltas, and outbox intent diffs.",
         ["certify"] = "aorg certify (--builtin dotnet | --builtin orleans | --adapter \"<command>\") [--suite <number|id>] [--json]\n"
+            + InteropCommand.Usage + "\n"
             + ModelCommand.Usage + "\n"
             + CompareCommand.Usage + "\n"
             + $"  Run TCK {RuntimeCertificationHarness.ProtocolVersion}. Only a full pass is CERTIFIED. --suite runs a partial check.\n"
@@ -2198,6 +2199,7 @@ public static class AorgCliRunner
 
     private static async Task<int> CmdCertifyAsync(string[] args, TextWriter stdout, TextWriter stderr, CliTheme t, CancellationToken ct)
     {
+        if (args.Contains("--interop")) return await InteropCommand.RunAsync(args, stdout, stderr, ct);
         if (args.Contains("--model") || args.Contains("--replay")) return await ModelCommand.RunAsync(args, stdout, ct);
         if (args.Contains("--compare")) return await CompareCommand.RunAsync(args, stdout, stderr, ct);
         var builtin = GetOption(args, "--builtin");
