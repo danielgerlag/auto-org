@@ -14,5 +14,6 @@ if __name__ == "__main__":
         runtime_name="autoorg-langgraph/python",
         engine_factory=AutoOrgLangGraphEngine,
         model_runner=run_model,
+        handoff_postgres=True,
         recovery_runner=run_recovery,
     )

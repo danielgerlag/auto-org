@@ -51,6 +51,7 @@ public static class AorgCliRunner
         ["redesign"] = RedesignCommand.Usage,
         ["shadow-report"] = "aorg shadow-report <shadow-diff.jsonl> [--json]\n  Summarize primary vs shadow turn divergences, decision deltas, and outbox intent diffs.",
         ["certify"] = "aorg certify (--builtin dotnet | --builtin orleans | --adapter \"<command>\") [--suite <number|id>] [--json]\n"
+            + CapabilityCommand.Usage + "\n"
             + InteropCommand.Usage + "\n"
             + ModelCommand.Usage + "\n"
             + CompareCommand.Usage + "\n"
@@ -2199,6 +2200,14 @@ public static class AorgCliRunner
 
     private static async Task<int> CmdCertifyAsync(string[] args, TextWriter stdout, TextWriter stderr, CliTheme t, CancellationToken ct)
     {
+        if (args.Contains("--capabilities"))
+        {
+            if (GetOptions(args, "--builtin").Count + GetOptions(args, "--adapter").Count != 1 ||
+                GetOptions(args, "--timeout-ms").Count > 1 || args.Count(a => a == "--capabilities") != 1)
+                throw new ArgumentException(CapabilityCommand.Usage);
+            return await CapabilityCommand.RunAsync(GetOption(args, "--builtin"), GetOption(args, "--adapter"),
+                GetOption(args, "--timeout-ms"), args.Contains("--json"), stdout, ct);
+        }
         if (args.Contains("--interop")) return await InteropCommand.RunAsync(args, stdout, stderr, ct);
         if (args.Contains("--model") || args.Contains("--replay")) return await ModelCommand.RunAsync(args, stdout, ct);
         if (args.Contains("--compare")) return await CompareCommand.RunAsync(args, stdout, stderr, ct);
