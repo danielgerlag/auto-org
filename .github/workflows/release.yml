@@ -534,6 +534,7 @@ jobs:
             --windows-launcher dist-launcher/aorg-mcp.exe \
             --out-dir dist-agents
           cp dist-agents/aorg-* dist-release/
+          tar -czf dist-agents/marketplace.tar.gz -C dist-agents marketplace
           cd dist-release
           sha256sum aorg-* | sort -k2 > SHA256SUMS.txt
 
@@ -557,7 +558,8 @@ jobs:
             if [[ "$VER" == *-* ]]; then
               PRERELEASE_FLAG="--prerelease"
             fi
-            gh release create "$TAG" --title "$TAG" --generate-notes $PRERELEASE_FLAG
+            # Creating tags with GITHUB_TOKEN would not trigger the versioned image workflow.
+            gh release create "$TAG" --verify-tag --title "$TAG" --generate-notes $PRERELEASE_FLAG
           fi
           gh release upload "$TAG" dist-release/* --clobber
 
@@ -567,8 +569,7 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: agent-marketplace-${{ steps.ver.outputs.tag }}
-          path: dist-agents/marketplace/
-          include-hidden-files: true
+          path: dist-agents/marketplace.tar.gz
           if-no-files-found: error
 
   # The default GITHUB_TOKEN suppresses release events, so call the publisher explicitly.
@@ -578,6 +579,7 @@ jobs:
     permissions:
       contents: read
       id-token: write
+      packages: read
     uses: ./.github/workflows/publish-aws-templates.yml
     with:
       tag: ${{ needs.publish-github-release.outputs.tag }}
@@ -597,7 +599,10 @@ jobs:
         uses: actions/download-artifact@v4
         with:
           name: agent-marketplace-${{ needs.publish-github-release.outputs.tag }}
-          path: dist-agents/marketplace
+          path: dist-agents
+
+      - name: Extract marketplace
+        run: tar -xzf dist-agents/marketplace.tar.gz -C dist-agents
 
       # The committed marketplace files point at this branch, because the plugins embed digests that
       # exist only after the release is built.

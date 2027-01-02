@@ -27,6 +27,7 @@ on:
 permissions:
   id-token: write
   contents: read
+  packages: read
 
 jobs:
   publish:
@@ -36,6 +37,16 @@ jobs:
         with:
           ref: ${{ inputs.tag || github.event.release.tag_name || github.sha }}
           fetch-depth: 0
+
+      - name: Resolve template tag
+        id: version
+        env:
+          TAG: ${{ inputs.tag || github.event.release.tag_name }}
+        run: |
+          if [ -z "$TAG" ]; then
+            TAG="$(git describe --tags --exact-match 2>/dev/null || true)"
+          fi
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
 
       - name: Skip when the OIDC role is not configured
         id: role
@@ -56,9 +67,35 @@ jobs:
           role-to-assume: ${{ secrets.AWS_ROLE_ARN }}
           aws-region: us-west-2
 
+      - name: Log in to GHCR
+        if: steps.role.outputs.configured == 'true' && steps.version.outputs.tag != ''
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ github.token }}
+
+      - name: Verify versioned server image
+        if: steps.role.outputs.configured == 'true' && steps.version.outputs.tag != ''
+        env:
+          IMAGE: ghcr.io/danielgerlag/aorg-server
+          VERSION: ${{ steps.version.outputs.tag }}
+        run: |
+          for attempt in {1..30}; do
+            if docker manifest inspect "$IMAGE:$VERSION" >/dev/null 2>&1; then
+              echo "Found $IMAGE:$VERSION."
+              exit 0
+            fi
+            if [ "$attempt" -lt 30 ]; then sleep 20; fi
+          done
+          echo "Server image $IMAGE:$VERSION is unavailable; templates were not published." >&2
+          docker manifest inspect "$IMAGE:$VERSION" >/dev/null
+          exit 1
+
       - name: Publish templates
         if: steps.role.outputs.configured == 'true'
         env:
           AWS_REGION: us-west-2
-          VERSION: ${{ inputs.tag || github.event.release.tag_name }}
+          VERSION: ${{ steps.version.outputs.tag }}
+          VERSION_ONLY: ${{ github.event_name == 'workflow_dispatch' && (inputs.tag != '' || github.ref_type == 'tag') }}
         run: scripts/publish-aws-templates.sh
